@@ -54,8 +54,9 @@ Most window switchers force a choice: good-looking *or* fast. 4Tab refuses the t
   except a spotlight circle around the cursor, which zooms in and follows the mouse until you
   press any key or click — the same behaviour as the PowerToys utility, from one layered
   window that always covers the whole desktop: following the mouse only rewrites the alpha of
-  the circle's band and pushes a single compositor update, and holding Ctrl, stuttering keys
-  or Ctrl+C, Ctrl+C can never fire it.
+  the circle's band and rewrites just that band, the texture is reused for
+  instant re-shows and freed after a minute unused, and holding Ctrl, stuttering keys or
+  Ctrl+C, Ctrl+C can never fire it.
 - **Multi-monitor**: show the panel on every monitor at once, or only on the active one — and
   optionally list only the windows that live on that monitor.
 - **Number keys 1-9** jump straight to a tile; the mouse wheel cycles; hover selects.
@@ -98,10 +99,11 @@ Most window switchers force a choice: good-looking *or* fast. 4Tab refuses the t
 1. **UI thread** — renders the panel, owns every window, never blocks on other apps. The
    show-path snapshot is strictly message-free: visibility, styles, cloaked state, owner groups
    and z-order are read with plain kernel calls.
-2. **Collector thread** (below normal priority) — fetches titles, real icons (including the
-   Store apps' shell icons) and exe names in short budgeted passes and repaints the affected
-   tiles when data arrives. Hung or elevated (UIPI) applications can slow it down; they can
-   never slow *you* down.
+2. **Collector thread** (below normal priority) — fetches titles and real icons (including the
+   Store apps' shell icons) in short budgeted passes, front windows first, and repaints the
+   affected tiles when data arrives. It sleeps while the panel is closed — no idle polling —
+   and every show refreshes the titles. Hung or elevated (UIPI) applications can slow it
+   down; they can never slow *you* down.
 3. **Hook thread** (highest priority) — owns the low-level keyboard hook, answers within the
    system timeout, and runs a 500 ms watchdog that reconciles the hook with the physical Alt
    state: if an Alt-up is swallowed by another hook or hidden by UIPI, or if Windows silently

@@ -1,4 +1,4 @@
-/* 4Tab.h — Build 1.47 */
+/* 4Tab.h — Build 1.49 */
 #ifndef _4TAB_H_
 #define _4TAB_H_
 
@@ -22,7 +22,7 @@
 #include "resource.h"
 
 #define APP_NAME        L"4Tab"
-#define APP_VERSION     L"1.47"
+#define APP_VERSION     L"1.49"
 #define APP_AUTHOR      L"Javier Gutierrez Chamorro"
 #define APP_YEAR        L"2026"
 #define APP_CLASS       L"4TabMsgWnd"
@@ -65,12 +65,13 @@
 
 #define WM_APP_TRAY     (WM_APP + 1)
 #define WM_APP_HOTKEY   (WM_APP + 2)   /* wParam: 1 = backwards */
+#define WM_APP_WARM     (WM_APP + 3)   /* startup: build the theme, overlay windows and fonts while idle */
 #define WM_APP_HIDE     (WM_APP + 4)   /* wParam: 1 = switch to the selection */
 #define WM_APP_SEARCH   (WM_APP + 5)   /* wParam: character, or VK_BACK */
 #define WM_APP_ACTION   (WM_APP + 6)   /* wParam: ACT_* on the selected tile */
 #define WM_APP_JUMP     (WM_APP + 7)   /* wParam: 0-based tile to switch to */
 #define WM_APP_FMM      (WM_APP + 8)   /* Find My Mouse: wParam 1 = show, 0 = hide */
-#define WM_APP_ASYNC    (WM_APP + 9)   /* collector thread published new data; wParam: 2 = the window set changed */
+#define WM_APP_ASYNC    (WM_APP + 9)   /* collector thread published new data; wParam: 1 = fields changed, 2 = the window set changed */
                                   /* (WM_APP + 10) = WM_APP_UPDATEDONE, see 4TabUpdate.h */
 
 #define ACT_CLOSE       1
@@ -95,16 +96,17 @@ typedef struct {
     HWND   hwnd;
     HMONITOR hMon;
     DWORD  pid;
+    LONG   gen;                       /* collector generation the title was last fetched under */
     HICON  icon;                      /* real icon (collector thread), borrowed or owned */
     HICON  clsIcon;                   /* message-free class icon: shown until icon arrives */
     BYTE   ownIcon;                   /* icon is ours (Store apps): destroy on replacement */
-    BYTE   exeTried;                  /* exe name is fetched once per entry */
-    BYTE   haveTitle;                 /* title fetch settled: 1 = settled or blocked (UIPI) */
+    BYTE   seeded;                    /* exe name + class icon are filled once per entry */
     BYTE   haveIcon;
     BYTE   dirty;                     /* collector changed a field: repaint the tile */
     WCHAR  title[MAX_TITLE];
     WCHAR  exe[64];
     HTHUMBNAIL thumbs[MAX_MONITORS];  /* one DWM thumbnail per overlay slot */
+    RECT   thumbRc[MAX_MONITORS];     /* destination last given to each thumbnail: unchanged = no DWM call */
 } WinInfo;
 
 typedef struct { WCHAR eng[128]; WCHAR tr[256]; } TrPair;

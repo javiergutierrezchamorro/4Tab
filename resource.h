@@ -38,5 +38,6 @@
 #define IDC_PREF_UPDATES        1132
 #define IDC_PREF_CHECKNOW       1133
 #define IDC_PREF_FMM            1134
+#define IDC_PREF_LASTCHECK      1135
 
 #endif

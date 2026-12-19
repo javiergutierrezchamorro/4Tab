@@ -1,4 +1,4 @@
-/* 4TabUpdate.h — background self-update (Build 1.47)
+/* 4TabUpdate.h — background self-update (Build 1.49)
    Port of 4More's proven update logic to 4Tab's C:
    - CHECK: one fetch of the continuous release ZIP for this architecture;
      the running EXE's Windows VERSIONINFO quad is compared against the one
@@ -28,6 +28,7 @@ extern WCHAR g_szUpdVer[32];        /* remote version text; non-empty when stage
 void UpdSetNotifyWindow(HWND hWnd); /* where WM_APP_UPDATEDONE goes */
 int  UpdStart(int bManual);         /* spawn the check worker (1 = tray/prefs, 0 = startup) */
 int  UpdAutoDue(void);              /* enabled + the 7-day throttle */
+long UpdLastCheckTime(void);        /* UTC seconds since 1970 of the last answered check; 0 = never */
 void UpdNoteCheckDone(int bServerAnswered); /* UI thread: burn a throttle day only on a real answer */
 void UpdApplyStaged(void);          /* swap a staged .new before any window exists */
 int  UpdSwappedThisStart(void);     /* was the swap done? (for the one-shot balloon) */

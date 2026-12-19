@@ -1,4 +1,4 @@
-/* 4TabUpdate.c — background self-update (Build 1.47)
+/* 4TabUpdate.c — background self-update (Build 1.49)
    ---------------------------------------------------------------------------------------
    4More's tested update mechanics, ported to 4Tab's C. One fetch, one verdict, one staging:
 
@@ -55,9 +55,7 @@
    Portable core: 32-bit readers, raw DEFLATE (RFC 1951), the ZIP central directory
    (PK\5\6 / PK\1\2 / PK\3\4) and the VERSIONINFO walk. No Win32 here.
    ============================================================================================ */
-typedef unsigned char  BYTE;
-typedef unsigned short WORD;
-typedef unsigned int   U32;    /* the portable core's 32-bit type; windows.h owns DWORD */
+typedef unsigned int   U32;    /* the portable core's 32-bit type; windows.h owns BYTE/WORD/DWORD */
 
 static U32 UpdRd16(const BYTE* p) { return (U32)p[0] | ((U32)p[1] << 8); }
 static U32 UpdRd32(const BYTE* p) { return (U32)p[0] | ((U32)p[1] << 8) | ((U32)p[2] << 16) | ((U32)p[3] << 24); }
@@ -183,7 +181,7 @@ static int InfCodes(Inf* s, const Huff* lit, const Huff* dist)
     static const short lext[29] = { 0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0 };
     static const short dsts[30] = { 1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577 };
     static const short dext[30] = { 0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13 };
-    int symbol, len;
+    int symbol, len, eb;
     do {
         symbol = InfDecode(s, lit);
         if (symbol < 0) return symbol;
@@ -194,10 +192,12 @@ static int InfCodes(Inf* s, const Huff* lit, const Huff* dist)
             unsigned d;
             symbol -= 257;
             if (symbol >= 29) return -10;
-            len = lens[symbol] + InfBits(s, lext[symbol]);
+            if ((eb = InfBits(s, lext[symbol])) < 0) return eb;
+            len = lens[symbol] + eb;
             symbol = InfDecode(s, dist);
             if (symbol < 0 || symbol >= 30) return -10;
-            d = (unsigned)(dsts[symbol] + InfBits(s, dext[symbol]));
+            if ((eb = InfBits(s, dext[symbol])) < 0) return eb;
+            d = (unsigned)(dsts[symbol] + eb);
             if ((size_t)d > s->outpos) return -11;      /* match before the output start */
             while (len--) {
                 if (s->outpos >= s->outlen) return -5;
@@ -243,7 +243,7 @@ static int InfDynamic(Inf* s)
 {
     static const short ORDER[19] = { 16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15 };
     short lengths[286 + 30];
-    int nlen, ndist, ncode, index = 0, symbol;
+    int nlen, ndist, ncode, index = 0, symbol, err;
     Huff lit, dist;
     nlen  = InfBits(s, 5) + 257;
     ndist = InfBits(s, 5) + 1;
@@ -276,8 +276,12 @@ static int InfDynamic(Inf* s)
         }
     }
     if (!lengths[256]) return -9;                       /* no end-of-block code */
-    if (InfConstruct(&lit, lengths, nlen)) return -7;
-    if (InfConstruct(&dist, lengths + nlen, ndist)) return -7;
+    /* an incomplete code is legal only for a lone symbol (zlib/7-Zip emit one distance code when
+       every match shares a distance); anything else incomplete or over-subscribed is corrupt */
+    err = InfConstruct(&lit, lengths, nlen);
+    if (err && (err < 0 || nlen != lit.count[0] + lit.count[1])) return -7;
+    err = InfConstruct(&dist, lengths + nlen, ndist);
+    if (err && (err < 0 || ndist != dist.count[0] + dist.count[1])) return -7;
     return InfCodes(s, &lit, &dist);
 }
 
@@ -564,15 +568,15 @@ static LPCWSTR UpdIniPath(void)
     return szIni;
 }
 
-/* one GET of the release ZIP, capped; 0 = no answer (offline, 404, ...) */
-static DWORD UpdFetch(BYTE** ppBody, DWORD* pcbBody)
+/* one GET of the release ZIP, capped; FALSE = no answer (offline, 404, ...) */
+static BOOL UpdFetch(BYTE** ppBody, DWORD* pcbBody)
 {
     DWORD status = 0, used = 0, cap = 64 * 1024;
     BYTE* body = NULL;
     HINTERNET hSess, hConn, hReq = NULL;
     *ppBody = NULL; *pcbBody = 0;
     hSess = WinHttpOpen(UPD_UA, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSess) return 0;
+    if (!hSess) return FALSE;
     WinHttpSetTimeouts(hSess, UPD_TIMEOUT_MS, UPD_TIMEOUT_MS, UPD_TIMEOUT_MS, UPD_TIMEOUT_MS);
     hConn = WinHttpConnect(hSess, UPD_HOST, INTERNET_DEFAULT_HTTPS_PORT, 0);
     if (hConn) hReq = WinHttpOpenRequest(hConn, L"GET", UPD_ZIPPATH, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
@@ -607,49 +611,26 @@ static DWORD UpdFetch(BYTE** ppBody, DWORD* pcbBody)
     WinHttpCloseHandle(hSess);
     *ppBody = body;
     *pcbBody = used;
-    return status;
+    return TRUE;
 fail:
     if (body) free(body);
     if (hReq) WinHttpCloseHandle(hReq);
     if (hConn) WinHttpCloseHandle(hConn);
     WinHttpCloseHandle(hSess);
-    return 0;
+    return FALSE;
 }
 
-/* the running EXE's embedded quad: one whole-file read and the portable walk */
-static int UpdLocalVer(ULONGLONG* pqVer)
-{
-    HANDLE h;
-    LARGE_INTEGER li;
-    int ok = 0;
-    *pqVer = 0;
-    if (!s_upd.szExe[0]) return 0;
-    h = CreateFileW(s_upd.szExe, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return 0;
-    if (GetFileSizeEx(h, &li) && li.QuadPart > 0 && li.QuadPart <= 256 * 1024 * 1024) {
-        BYTE* p = (BYTE*)malloc((size_t)li.QuadPart);
-        if (p) {
-            DWORD got = 0;
-            if (ReadFile(h, p, (DWORD)li.QuadPart, &got, NULL) && got == (DWORD)li.QuadPart)
-                ok = UpdVerFromMem(p, got, pqVer, NULL, 0);
-            free(p);
-        }
-    }
-    CloseHandle(h);
-    return ok;
-}
-
-/* version quad + text of a file on disk (used on the staged EXE before the swap) */
-static int UpdVerFile(LPCWSTR path, ULONGLONG* pqVer, WCHAR* pszText, int cchText)
+/* whole-file read, capped; the version walk of the running EXE and of the staged one share it */
+static int UpdVerFile(LPCWSTR path, DWORD share, LONGLONG cap, ULONGLONG* pqVer, WCHAR* pszText, int cchText)
 {
     HANDLE h;
     LARGE_INTEGER li;
     int ok = 0;
     *pqVer = 0;
     if (pszText && cchText > 0) pszText[0] = 0;
-    h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    h = CreateFileW(path, GENERIC_READ, share, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return 0;
-    if (GetFileSizeEx(h, &li) && li.QuadPart > 0 && li.QuadPart <= 64 * 1024 * 1024) {
+    if (GetFileSizeEx(h, &li) && li.QuadPart > 0 && li.QuadPart <= cap) {
         BYTE* p = (BYTE*)malloc((size_t)li.QuadPart);
         if (p) {
             DWORD got = 0;
@@ -725,7 +706,7 @@ static DWORD WINAPI UpdThreadProc(LPVOID pv)
 
     lstrcpynW(g_szUpdResult, L"Update check failed (offline or server error).", 512);
     g_szUpdVer[0] = 0;
-    haveLoc = UpdInitPaths() && UpdLocalVer(&qLoc);
+    haveLoc = UpdInitPaths() && UpdVerFile(s_upd.szExe, FILE_SHARE_READ | FILE_SHARE_WRITE, 256LL << 20, &qLoc, NULL, 0);
 
     if (UpdFetch(&pZip, &cbZip)) {
         ZipWalk z;
@@ -801,6 +782,12 @@ int UpdAutoDue(void)
     return last <= 0 || UpdNow() - last >= UPD_THROTTLE;
 }
 
+long UpdLastCheckTime(void)
+{
+    LPCWSTR ini = UpdIniPath();
+    return ini ? (long)GetPrivateProfileIntW(L"Settings", L"LastUpdateCheck", 0, ini) : 0;
+}
+
 /* UI thread: one worker at a time; a real server answer burns the throttle day */
 void UpdNoteCheckDone(int bServerAnswered)
 {
@@ -827,9 +814,9 @@ void UpdApplyStaged(void)
         if (!UpdPeMachineOk(s_upd.szNew)) {
             DeleteFileW(s_upd.szNew);                   /* corrupt while parked: drop it */
         } else {
-            ULONGLONG q = 0;
+            ULONGLONG q;
             WCHAR szVer[32] = L"";
-            UpdVerFile(s_upd.szNew, &q, szVer, 32);
+            UpdVerFile(s_upd.szNew, FILE_SHARE_READ, 64LL << 20, &q, szVer, 32);
             DeleteFileW(s_upd.szOld);                   /* retire the previous update's leftover */
             if (!MoveFileExW(s_upd.szExe, s_upd.szOld, 0))
                 return;                                 /* AV holding the running EXE: keep both */

@@ -18,7 +18,7 @@ BEGIN
     DEFPUSHBUTTON   "OK",IDOK,234,128,50,14
 END
 
-IDD_PREFERENCES DIALOGEX 0, 0, 350, 258
+IDD_PREFERENCES DIALOGEX 0, 0, 350, 268
 STYLE DS_SETFONT | DS_MODALFRAME | DS_FIXEDSYS | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "4Tab Settings"
 FONT 9, "Segoe UI"
@@ -43,21 +43,22 @@ BEGIN
     CONTROL         "Dark",IDC_PREF_CLR_DARK,"Button",BS_AUTORADIOBUTTON,190,103,140,12
     CONTROL         "Light",IDC_PREF_CLR_LIGHT,"Button",BS_AUTORADIOBUTTON,190,117,140,12
 
-    GROUPBOX        "General",-1,10,144,330,72
+    GROUPBOX        "General",-1,10,144,330,82
     LTEXT           "Language:",IDC_PREF_LANG_LABEL,20,159,60,12
     COMBOBOX        IDC_PREF_LANG,84,156,200,120,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
     CONTROL         "Start with Windows",IDC_PREF_STARTUP,"Button",BS_AUTOCHECKBOX,20,175,150,12
     CONTROL         "Check for updates",IDC_PREF_UPDATES,"Button",BS_AUTOCHECKBOX,20,191,150,12
     CONTROL         "Find My Mouse",IDC_PREF_FMM,"Button",BS_AUTOCHECKBOX,190,175,140,12
     PUSHBUTTON      "Check now",IDC_PREF_CHECKNOW,252,189,78,14
+    LTEXT           "",IDC_PREF_LASTCHECK,34,207,296,10
 
-    DEFPUSHBUTTON   "OK",IDOK,232,224,50,14
-    PUSHBUTTON      "Cancel",IDCANCEL,290,224,50,14
+    DEFPUSHBUTTON   "OK",IDOK,232,234,50,14
+    PUSHBUTTON      "Cancel",IDCANCEL,290,234,50,14
 END
 
 1 VERSIONINFO
-FILEVERSION 1,4,7,0
-PRODUCTVERSION 1,4,7,0
+FILEVERSION 1,4,9,0
+PRODUCTVERSION 1,4,9,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -70,12 +71,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Javier Gutierrez Chamorro"
             VALUE "FileDescription", "4Tab - Alt-Tab task switcher"
-            VALUE "FileVersion", "1.47"
+            VALUE "FileVersion", "1.49"
             VALUE "InternalName", "4Tab"
             VALUE "LegalCopyright", "Copyright (c) 2026 Javier Gutierrez Chamorro (MIT)"
             VALUE "OriginalFilename", "4Tab.exe"
             VALUE "ProductName", "4Tab"
-            VALUE "ProductVersion", "1.47"
+            VALUE "ProductVersion", "1.49"
         END
     END
     BLOCK "VarFileInfo"

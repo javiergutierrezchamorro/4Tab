@@ -11,6 +11,4 @@ ARM64/
 *.ilk
 *.exp
 *.lib
-*.exe
-*.zip
 !4Tab.ico

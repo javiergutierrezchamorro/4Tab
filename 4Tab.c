@@ -1,0 +1,2089 @@
+/* 4Tab — Build 1.44
+   Windows 11 look (panel sized to its tiles, large thumbnails, close button on rollover),
+   keyboard hook on its own thread + 500 ms watchdog, cached icons/fonts/theme,
+   double-buffered partial repaints painted immediately (no round-trip through the queue).
+   The window list is a persistent cache: a strictly message-free filter+snapshot runs at every
+   show (hung or elevated UIPI apps can never delay the panel); titles and real icons are
+   fetched only by the collector thread, which repaints the affected tiles when data arrives.
+   Store (UWP) apps answer the generic frame-host icon over WM_GETICON; their real icon is
+   resolved from the window's AppUserModelID through the shell's AppsFolder, on the collector
+   thread. Thumbnails get the Windows 11 hairline frame, and when DWM cannot deliver one the
+   app icon is drawn centred instead.
+   Committing a switch hides the panel first (instant feedback) and then repairs the system Alt
+   state with a synthetic Alt-up, so the keyboard can never get stuck on the switched-to app.
+   Releasing Alt always commits (hook, poll and watchdog all agree, each one sees the truth even
+   if another link of the chain missed the event).
+   Tray: Open... (default/bold, opens the panel), Preferences, About, Check for updates, Pause,
+   Exit. The updater (4TabUpdate.c) checks the GitHub continuous release in the background and
+   stages the new EXE and language INIs; they are swapped in before anything runs at next start.
+   Keys 1-9, mouse wheel, min/max/close/end-task. */
+
+#include "4Tab.h"
+#include "4TabUpdate.h"
+
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "shcore.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "uuid.lib")
+
+#define W2(x) L##x
+#define W1(x) W2(x)
+
+#if defined(_M_ARM64) || defined(__aarch64__)
+#define APP_ARCH L"ARM64"
+#elif defined(_M_X64) || defined(__x86_64__)
+#define APP_ARCH L"x64"
+#else
+#define APP_ARCH L"x86"
+#endif
+
+/* ---- per-architecture tuning (x86 / x64 / ARM64) ----
+   The hot paths are Win32/DWM/GDI syscalls, which dominate any codegen difference, so the
+   per-arch work is deliberately small and factual:
+   - x64/ARM64: the big sequential tables (window cache, snapshot scratch buffers) are 64-byte
+     aligned so the snapshot copy walks whole cache lines. On x86 it buys nothing and is skipped.
+   - all architectures: Sc() replaces the MulDiv library call with bounded 32-bit math, the
+     flags shared with the hook thread go through volatile/Interlocked accesses, and no struct
+     is packed in a way that would create unaligned 64-bit accesses.
+   - The toolset covers the rest: /O2 + /GL + /LTCG per platform in the vcxproj, SSE2 baseline
+     on x86, native load/store pairing on ARM64. Hand-written SIMD would not help: the pixel
+     work lives in DWM and GDI, not in this code. */
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+#define CACHEALIGN __declspec(align(64))
+#else
+#define CACHEALIGN
+#endif
+
+#define TM_POLL         1
+#define TM_REFRESH      2
+#define TM_ALTCHK       3                  /* hook-thread watchdog: Alt state every 500 ms */
+#define KEY_COLOR       RGB(255, 0, 255)   /* transparent colour of the front window */
+#define RING_INFLATE(dpi) (Sc(RING_GAP_D + RING_DARK_D + RING_W_D, dpi) + 3)  /* tile clear-out margin */
+#define COLLECT_BUDGET_MS 150              /* collector-thread budget per pass (ms) */
+#define TITLE_TIMEOUT_MS  40               /* collector: WM_GETTEXT timeout per window (ms) */
+#define ICON_TIMEOUT_MS   10               /* collector: WM_GETICON timeout per attempt (ms) */
+#define AUMID_ICON_PX     32               /* shell icon size fetched for Store apps */
+#define HK_MAGIC        ((ULONG_PTR)0x54414234)   /* marker on our own injected input */
+
+/* DWM attributes newer than some SDKs */
+#define K_DWM_TRANSITIONS   3
+#define K_DWM_DARK          20
+#define K_DWM_CORNER        33
+#define K_DWM_BACKDROP      38
+
+typedef struct { int AccentState, AccentFlags; DWORD GradientColor; int AnimationId; } ACCENTPOLICY;
+typedef struct { int Attribute; PVOID Data; ULONG DataSize; } WCADATA;
+typedef BOOL (WINAPI *PFN_SetWCA)(HWND, WCADATA*);
+typedef void (WINAPI *PFN_SwitchToThisWindow)(HWND, BOOL);
+typedef BOOL (WINAPI *PFN_IsWow64Process2)(HANDLE, USHORT*, USHORT*);
+typedef LONG (WINAPI *PFN_RtlGetVersion)(OSVERSIONINFOW*);
+
+typedef struct { int cw, ch, cols, rows, pw, ph, ox, oy; } Layout;
+
+typedef struct {
+    HWND hBack, hFront;
+    HMONITOR hMon;
+    RECT rcWork;
+    int dpi, backKind;          /* backKind: 0 alpha, 1 opaque, 2 system backdrop, 3 accent */
+    int cnt, tracking, full;
+    Layout L;
+    short list[MAX_WINDOWS];    /* position -> index into g_tile */
+    short jOf[MAX_WINDOWS];     /* index into g_tile -> position, or -1 */
+    RECT  tr[MAX_WINDOWS];
+    BYTE  dirty[MAX_WINDOWS];
+    BYTE  noThumb[MAX_WINDOWS]; /* DWM gave no thumbnail: draw the app icon centred */
+    HDC hdc; HBITMAP hbm, hbmOld; int bw, bh;
+    HFONT fTitle, fSmall, fSearch, fGlyph; int fontDpi;
+} Overlay;
+
+typedef struct { HMONITOR hMon; RECT rcWork; int dpi; } MonInfo;
+
+typedef struct {
+    int light;
+    COLORREF panel, tileSel, tileUnsel, stroke, text, textDim, accent, thumbStroke;
+    HBRUSH bPanel, bSel, bUnsel, bClose, bThumb;
+} Theme;
+
+static HINSTANCE g_hInst;
+static HWND      g_hMsgWnd;
+static Settings  g_cfg = { 0, 1, 1, 0, 0, 0, 0, 1, L"" };
+static WCHAR     g_szIniPath[MAX_PATH], g_szExeDir[MAX_PATH];
+static NOTIFYICONDATAW g_nid;
+static int       g_bTray;
+static UINT      g_uTaskbarCreated;
+static PFN_SwitchToThisWindow pSwitchToThisWindow;
+static PFN_SetWCA pSetWCA;
+
+static volatile LONG g_bVisible;
+static int       g_iSelected, g_iHot, g_bHotX, g_iActiveMon, g_bBigIcons, g_nRefresh;
+static int       g_cWin, g_cTile, g_cMon, g_cOv;
+static CACHEALIGN WinInfo g_win[MAX_WINDOWS];
+static int       g_tile[MAX_WINDOWS];
+static MonInfo   g_mons[MAX_MONITORS];
+static Overlay   g_ov[MAX_MONITORS];
+static WCHAR     g_szSearch[MAX_SEARCH];
+static POINT     g_ptMouse;
+static Theme     g_th;
+static HBRUSH    g_brKey;
+static int       g_pressP = -1, g_pressX;
+static int       g_themeDirty = 1;      /* rebuild the theme at the next show */
+static int       g_bAltShown;           /* panel was opened by the Alt+Tab hotkey */
+static HWND      g_hFgAtShow;           /* foreground window when the tray opened the panel */
+
+/* collector thread: titles/icons/exe are fetched off the critical path */
+static CRITICAL_SECTION g_csWin;
+static HANDLE    g_hColThread, g_hColWake;
+static volatile LONG g_bRun = 1;
+static volatile LONG g_bShuttingDown;
+
+static TrPair    g_tr[MAX_TR];
+static int       g_cTr;
+
+/* state shared with the keyboard-hook thread */
+static volatile LONG g_hkActive, g_hkSearch, g_hkMenu, g_hkAlt;
+static volatile LONG g_hkVis;           /* 1 while the panel is visible (Alt+Tab or tray) */
+static HANDLE    g_hHookThread;
+static DWORD     g_dwHookTid;
+static HHOOK     g_hHook;
+
+static LRESULT CALLBACK MsgWndProc(HWND, UINT, WPARAM, LPARAM);
+static LRESULT CALLBACK OverlayProc(HWND, UINT, WPARAM, LPARAM);
+static LRESULT CALLBACK BackdropProc(HWND, UINT, WPARAM, LPARAM);
+static LRESULT CALLBACK LLKeyboardProc(int, WPARAM, LPARAM);
+static INT_PTR CALLBACK AboutProc(HWND, UINT, WPARAM, LPARAM);
+static INT_PTR CALLBACK PrefsProc(HWND, UINT, WPARAM, LPARAM);
+static void HideSwitcher(int doSwitch);
+static void RelayoutAll(void);
+static void ShowSwitcher(int reverse, int forcePanel);
+static void RenderFull(const Overlay* o);
+
+/* Scale a design-pixel length by the monitor DPI. MulDiv's 64-bit intermediate is not needed:
+   every input is bounded (<= ~500 dp, dpi <= 480), so one 32-bit imul plus a rounded division
+   is exact — a single instruction sequence on x86, x64 and ARM64, no library call. */
+#if defined(_MSC_VER) && !defined(__clang__)
+#define SC_INLINE __forceinline
+#else
+#define SC_INLINE inline
+#endif
+static SC_INLINE int Sc(int v, int dpi) { return (v * dpi + 48) / 96; }
+
+/* ---- i18n ---- */
+static void LangListCatalogs(WCHAR codes[][8], int* pCount)
+{
+    *pCount = 0;
+    WCHAR pat[MAX_PATH];
+    PathCombineW(pat, g_szExeDir, L"4Tab-*.ini");
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        WCHAR* p = fd.cFileName;
+        if (_wcsnicmp(p, L"4Tab-", 5)) continue;
+        WCHAR* dot = wcsrchr(p, L'.');
+        if (!dot || lstrcmpiW(dot, L".ini")) continue;
+        int n = (int)(dot - (p + 5));
+        if (n < 2 || n > 6 || *pCount >= MAX_LANGS) continue;
+        lstrcpynW(codes[*pCount], p + 5, n + 1);
+        (*pCount)++;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+static void LangReload(void)
+{
+    WCHAR lang[16] = L"", path[MAX_PATH];
+    static WCHAR buf[16384];
+    WCHAR* p;
+    g_cTr = 0;
+    if (!lstrcmpiW(g_cfg.lang, L"en")) return;
+    if (g_cfg.lang[0] && lstrcmpiW(g_cfg.lang, L"auto"))
+        lstrcpynW(lang, g_cfg.lang, 16);
+    else {
+        switch (PRIMARYLANGID(GetUserDefaultUILanguage())) {
+        case LANG_SPANISH:    lstrcpyW(lang, L"es"); break;
+        case LANG_FRENCH:     lstrcpyW(lang, L"fr"); break;
+        case LANG_GERMAN:     lstrcpyW(lang, L"de"); break;
+        case LANG_ITALIAN:    lstrcpyW(lang, L"it"); break;
+        case LANG_PORTUGUESE: lstrcpyW(lang, L"pt"); break;
+        case LANG_DUTCH:      lstrcpyW(lang, L"nl"); break;
+        case LANG_RUSSIAN:    lstrcpyW(lang, L"ru"); break;
+        case LANG_JAPANESE:   lstrcpyW(lang, L"ja"); break;
+        case LANG_CHINESE:    lstrcpyW(lang, L"zh"); break;
+        }
+    }
+    if (!lang[0]) return;
+    PathCombineW(path, g_szExeDir, L"4Tab-");
+    lstrcatW(path, lang); lstrcatW(path, L".ini");
+    if (!GetPrivateProfileSectionW(L"UI", buf, 16384, path)) return;
+    for (p = buf; *p && g_cTr < MAX_TR; p += lstrlenW(p) + 1) {
+        WCHAR* eq = wcschr(p, L'=');
+        if (!eq || eq == p) continue;
+        *eq = 0;
+        lstrcpynW(g_tr[g_cTr].eng, p, 128);
+        lstrcpynW(g_tr[g_cTr].tr, eq + 1, 256);
+        g_cTr++;
+    }
+}
+
+static LPCWSTR Tr(LPCWSTR eng)
+{
+    int i;
+    for (i = 0; i < g_cTr; i++)
+        if (!lstrcmpW(g_tr[i].eng, eng)) return g_tr[i].tr;
+    return eng;
+}
+
+static void LangDialog(HWND hDlg)
+{
+    WCHAR t[256];
+    HWND c;
+    for (c = GetWindow(hDlg, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
+        if (GetWindowTextW(c, t, 256) > 0) {
+            LPCWSTR tr = Tr(t);
+            if (tr != t) SetWindowTextW(c, tr);
+        }
+    if (GetWindowTextW(hDlg, t, 256) > 0) {
+        LPCWSTR tr = Tr(t);
+        if (tr != t) SetWindowTextW(hDlg, tr);
+    }
+}
+
+/* ---- settings ---- */
+static void BuildIniPath(void)
+{
+    GetModuleFileNameW(NULL, g_szExeDir, MAX_PATH);
+    PathRemoveFileSpecW(g_szExeDir);
+    PathCombineW(g_szIniPath, g_szExeDir, INI_NAME);
+}
+
+static int IniInt(LPCWSTR key, int def, int hi)
+{
+    int v = (int)GetPrivateProfileIntW(L"Settings", key, def, g_szIniPath);
+    return v < 0 || v > hi ? def : v;
+}
+
+static void LoadSettings(void)
+{
+    g_cfg.showOnAllMonitors = IniInt(L"ShowOnAllMonitors", 0, 1);
+    g_cfg.activeIsCursor    = IniInt(L"ActiveIsCursor", 1, 1);
+    g_cfg.onlyOnThisMonitor = IniInt(L"OnlyOnThisMonitor", 1, 1);
+    g_cfg.startWithWindows  = IniInt(L"StartWithWindows", 0, 1);
+    g_cfg.background        = IniInt(L"Background", 0, 2);
+    g_cfg.colours           = IniInt(L"Colours", 0, 2);
+    g_cfg.updates           = IniInt(L"UpdateCheck", 1, 1);
+    GetPrivateProfileStringW(L"Settings", L"Language", L"auto", g_cfg.lang, 16, g_szIniPath);
+}
+
+static void SaveSettings(void)
+{
+    WCHAR b[16];
+#define WINT(k,v) wsprintfW(b,L"%d",(v)); WritePrivateProfileStringW(L"Settings",k,b,g_szIniPath)
+    WINT(L"ShowOnAllMonitors", g_cfg.showOnAllMonitors);
+    WINT(L"ActiveIsCursor",    g_cfg.activeIsCursor);
+    WINT(L"OnlyOnThisMonitor", g_cfg.onlyOnThisMonitor);
+    WINT(L"StartWithWindows",  g_cfg.startWithWindows);
+    WINT(L"Background",        g_cfg.background);
+    WINT(L"Colours",           g_cfg.colours);
+    WINT(L"UpdateCheck",       g_cfg.updates);
+#undef WINT
+    WritePrivateProfileStringW(L"Settings", L"Language", g_cfg.lang[0] ? g_cfg.lang : L"auto", g_szIniPath);
+}
+
+#define RUN_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+
+static int IsAutostart(void)
+{
+    DWORD t = 0, cb = 0;
+    return RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, APP_NAME, RRF_RT_REG_SZ, &t, NULL, &cb) == ERROR_SUCCESS;
+}
+
+static void ApplyAutostart(int on)
+{
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE, &k)) return;
+    if (on) {
+        WCHAR path[MAX_PATH + 2];
+        path[0] = L'"';
+        GetModuleFileNameW(NULL, path + 1, MAX_PATH);
+        lstrcatW(path, L"\"");
+        RegSetValueExW(k, APP_NAME, 0, REG_SZ, (BYTE*)path, (DWORD)((lstrlenW(path) + 1) * sizeof(WCHAR)));
+    } else RegDeleteValueW(k, APP_NAME);
+    RegCloseKey(k);
+    g_cfg.startWithWindows = on;
+    SaveSettings();
+}
+
+/* ---- tray ---- */
+static int TrayAdd(void)
+{
+    if (g_bTray) return 1;
+    ZeroMemory(&g_nid, sizeof(g_nid));
+    g_nid.cbSize = sizeof(g_nid);
+    g_nid.hWnd = g_hMsgWnd; g_nid.uID = 1;
+    g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    g_nid.uCallbackMessage = WM_APP_TRAY;
+    g_nid.hIcon = (HICON)LoadImageW(g_hInst, MAKEINTRESOURCEW(IDI_4TAB), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+    lstrcpynW(g_nid.szTip, APP_NAME L" " APP_VERSION, ARRAYSIZE(g_nid.szTip));
+    if (Shell_NotifyIconW(NIM_ADD, &g_nid)) { g_bTray = 1; return 1; }
+    if (g_nid.hIcon) { DestroyIcon(g_nid.hIcon); g_nid.hIcon = NULL; }
+    return 0;
+}
+
+/* one tray balloon; the info flag only matters at call time and is cleared right after, so a
+   later re-add (explorer restart) never replays the balloon */
+static void TrayBalloon(LPCWSTR text, LPCWSTR title)
+{
+    if (!g_bTray) return;
+    g_nid.uFlags |= NIF_INFO;
+    lstrcpynW(g_nid.szInfo, text, ARRAYSIZE(g_nid.szInfo));
+    lstrcpynW(g_nid.szInfoTitle, title, ARRAYSIZE(g_nid.szInfoTitle));
+    g_nid.dwInfoFlags = NIIF_INFO;
+    Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+    g_nid.uFlags &= ~NIF_INFO;
+}
+
+static void TrayRemove(void)
+{
+    if (!g_bTray) return;
+    Shell_NotifyIconW(NIM_DELETE, &g_nid);
+    if (g_nid.hIcon) { DestroyIcon(g_nid.hIcon); g_nid.hIcon = NULL; }
+    g_bTray = 0;
+}
+
+/* ---- monitors ---- */
+static BOOL CALLBACK EnumMonCb(HMONITOR hMon, HDC hdc, LPRECT prc, LPARAM lp)
+{
+    MONITORINFO mi = { sizeof(mi) };
+    UINT dx = 96, dy = 96;
+    (void)hdc; (void)prc; (void)lp;
+    if (g_cMon >= MAX_MONITORS) return FALSE;
+    if (!GetMonitorInfoW(hMon, &mi)) return TRUE;
+    GetDpiForMonitor(hMon, MDT_EFFECTIVE_DPI, &dx, &dy);
+    g_mons[g_cMon].hMon = hMon;
+    g_mons[g_cMon].rcWork = mi.rcWork;
+    g_mons[g_cMon].dpi = dx ? (int)dx : 96;
+    g_cMon++;
+    return TRUE;
+}
+
+static HMONITOR MonitorFromCursor(void)
+{
+    POINT pt; GetCursorPos(&pt);
+    return MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+}
+
+static HMONITOR MonitorFromForeground(void)
+{
+    HWND fg = GetForegroundWindow();
+    HMONITOR m = fg ? MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) : NULL;
+    return m ? m : MonitorFromCursor();
+}
+
+/* ---- windows (Windows Alt-Tab rules: owner groups, last active popup, cloaked, tool windows) ---- */
+static HWND GroupOf(HWND h)
+{
+    int d;
+    for (d = 0; d < 64; d++) {
+        HWND o;
+        if (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_APPWINDOW) return h;
+        o = GetWindow(h, GW_OWNER);
+        if (!o) return h;
+        h = o;
+    }
+    return h;
+}
+
+/* No GetWindowTextLength here: it sends WM_GETTEXTLENGTH to the target and blocks on hung or
+   elevated (UIPI) windows. Untitled windows stay candidates; the exe name is shown as fallback. */
+static int CanBeTile(HWND h)
+{
+    LONG_PTR ex;
+    int cloaked = 0;
+    DWORD pid;
+    if (!IsWindowVisible(h)) return 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (!pid || pid == GetCurrentProcessId()) return 0;
+    ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    if (!(ex & WS_EX_APPWINDOW) && (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE))) return 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return 0;
+    return 1;
+}
+
+static int IsTile(HWND h)
+{
+    HWND g, p;
+    if (!CanBeTile(h)) return 0;
+    g = GroupOf(h);
+    p = GetLastActivePopup(g);
+    if (p != g && CanBeTile(p) && GroupOf(p) == g) return h == p;
+    return h == g;
+}
+
+static HICON GetWinIcon(HWND h)
+{
+    static const WPARAM bigFirst[3] = { ICON_BIG, ICON_SMALL2, ICON_SMALL };
+    static const WPARAM smallFirst[3] = { ICON_SMALL2, ICON_SMALL, ICON_BIG };
+    const WPARAM* o = g_bBigIcons ? bigFirst : smallFirst;
+    DWORD_PTR r = 0;
+    int i;
+    for (i = 0; i < 3; i++)
+        if (SendMessageTimeoutW(h, WM_GETICON, o[i], 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, ICON_TIMEOUT_MS, &r) && r)
+            return (HICON)r;
+    r = GetClassLongPtrW(h, g_bBigIcons ? GCLP_HICON : GCLP_HICONSM);
+    if (!r) r = GetClassLongPtrW(h, g_bBigIcons ? GCLP_HICONSM : GCLP_HICON);
+    return r ? (HICON)r : LoadIconW(NULL, IDI_APPLICATION);
+}
+
+/* ---- Microsoft Store (UWP) icons ----
+   Store apps run inside ApplicationFrameHost.exe: WM_GETICON and the process image answer the
+   generic frame icon there. The real icon belongs to the package, reached through the window's
+   AppUserModelID and the shell's AppsFolder. GetProp is tried first (the frame host publishes
+   the AUMID as a window property), then the documented property store. Collector thread only.
+   SHGetPropertyStoreForWindow is bound dynamically so no import beyond COM is added. */
+static const PROPERTYKEY kAumidKey = { { 0x9F4C2855, 0x935B, 0x4320, { 0x9B, 0x4A, 0xD7, 0x30, 0xC5, 0x04, 0x81, 0xF4 } }, 5 };  /* PKEY_AppUserModel_ID */
+
+typedef HRESULT (WINAPI *PFN_SHGetPropStore)(HWND, REFIID, void**);
+static PFN_SHGetPropStore pSHGetPropStore;
+
+static BOOL GetWindowAumid(HWND h, WCHAR* aumid, int cch)
+{
+    LPCWSTR p = (LPCWSTR)GetPropW(h, L"AppUserModelId");
+    IPropertyStore* ps;
+    PROPVARIANT v;
+    if (p && *p && lstrlenW(p) < cch) { lstrcpynW(aumid, p, cch); return TRUE; }
+    if (!pSHGetPropStore || FAILED(pSHGetPropStore(h, &IID_IPropertyStore, (void**)&ps)))
+        return FALSE;
+    PropVariantInit(&v);
+    if (SUCCEEDED(ps->lpVtbl->GetValue(ps, &kAumidKey, &v)) && v.vt == VT_LPWSTR) {
+        lstrcpynW(aumid, v.pwszVal, cch);
+        CoTaskMemFree(v.pwszVal);                   /* VT_LPWSTR is CoTaskMemAlloc'ed */
+    }
+    ps->lpVtbl->Release(ps);
+    return aumid[0] != 0;
+}
+
+/* the shell hands out 32 bpp ARGB bitmaps; an icon with an empty mask carries the alpha */
+static HICON IconFromAlphaBitmap(HBITMAP hbm)
+{
+    BITMAP bm;
+    BITMAPINFO bi;
+    HBITMAP hbmColor, hbmMask;
+    HICON hIcon = NULL;
+    HDC hdc;
+    void* bits;
+    HGDIOBJ old;
+    if (!GetObjectW(hbm, sizeof(bm), &bm)) return NULL;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = bm.bmWidth;
+    bi.bmiHeader.biHeight = -bm.bmHeight;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    hbmColor = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!hbmColor) return NULL;
+    hdc = CreateCompatibleDC(NULL);
+    old = SelectObject(hdc, hbmColor);
+    if (GetDIBits(hdc, hbm, 0, bm.bmHeight, bits, &bi, DIB_RGB_COLORS)) {
+        SelectObject(hdc, old);
+        DeleteDC(hdc);
+        hbmMask = CreateBitmap(bm.bmWidth, bm.bmHeight, 1, 1, NULL);
+        if (hbmMask) {
+            ICONINFO ii;
+            ZeroMemory(&ii, sizeof(ii));
+            ii.fIcon = TRUE;
+            ii.hbmMask = hbmMask;
+            ii.hbmColor = hbmColor;
+            hIcon = CreateIconIndirect(&ii);
+            DeleteObject(hbmMask);
+        }
+    } else {
+        SelectObject(hdc, old);
+        DeleteDC(hdc);
+    }
+    DeleteObject(hbmColor);
+    return hIcon;
+}
+
+static HICON GetAumidIcon(HWND h, int cx)
+{
+    WCHAR aumid[128], item[160];
+    IShellItem* psi;
+    IShellItemImageFactory* f;
+    HICON hIcon = NULL;
+    if (!GetWindowAumid(h, aumid, 128)) return NULL;
+    lstrcpynW(item, L"shell:AppsFolder\\", 160);
+    lstrcatW(item, aumid);
+    if (FAILED(SHCreateItemFromParsingName(item, NULL, &IID_IShellItem, (void**)&psi)))
+        return NULL;
+    if (SUCCEEDED(psi->lpVtbl->QueryInterface(psi, &IID_IShellItemImageFactory, (void**)&f))) {
+        HBITMAP hbm = NULL;
+        SIZE sz;
+        sz.cx = cx; sz.cy = cx;
+        if (SUCCEEDED(f->lpVtbl->GetImage(f, sz, SIIGBF_ICONONLY, &hbm)) && hbm) {
+            hIcon = IconFromAlphaBitmap(hbm);
+            DeleteObject(hbm);
+        }
+        f->lpVtbl->Release(f);
+    }
+    psi->lpVtbl->Release(psi);
+    return hIcon;
+}
+
+/* ---- window collection ----
+   g_win is a persistent cache. A cheap message-free filter (visibility, styles, cloaked state,
+   owner groups) runs at every show; titles/icons/exe are reused from the cache and only fetched
+   for unknown windows, within a small time budget. A collector thread does the rest in the
+   background, so hung or elevated (UIPI) apps can never delay the panel. */
+typedef struct { HWND* v; int n, cap; } EnumCtx;
+
+static BOOL CALLBACK FastEnumCb(HWND hwnd, LPARAM lp)
+{
+    EnumCtx* c = (EnumCtx*)lp;
+    WCHAR cls[16];
+    DWORD pid;
+    if (c->n >= c->cap) return FALSE;
+    if (!IsTile(hwnd)) return TRUE;
+    if (GetClassNameW(hwnd, cls, 16) && !lstrcmpW(cls, L"Progman")) return TRUE;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (!pid || pid == GetCurrentProcessId()) return TRUE;
+    c->v[c->n++] = hwnd;
+    return TRUE;
+}
+
+typedef struct {
+    HWND   h;
+    int    tOk, iOk, exeOk, ownIcon;
+    WCHAR  title[MAX_TITLE];
+    WCHAR  exe[64];
+    HICON  icon;
+} FetchRes;
+
+/* messaging part: runs on the collector thread only — never on the UI thread */
+static void FetchOne(HWND h, FetchRes* r)
+{
+    DWORD pid;
+    HANDLE hp;
+    DWORD_PTR got = 0;
+    WCHAR buf[MAX_TITLE], cls[40];
+    r->h = h; r->tOk = 0; r->iOk = 0; r->exeOk = 0; r->ownIcon = 0;
+    r->title[0] = 0; r->exe[0] = 0; r->icon = NULL;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid && (hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) != NULL) {
+        WCHAR path[MAX_PATH];
+        DWORD cch = MAX_PATH;
+        if (QueryFullProcessImageNameW(hp, 0, path, &cch)) { lstrcpynW(r->exe, PathFindFileNameW(path), 64); r->exeOk = 1; }
+        CloseHandle(hp);
+    }
+    if (SendMessageTimeoutW(h, WM_GETTEXT, MAX_TITLE, (LPARAM)buf, SMTO_ABORTIFHUNG | SMTO_BLOCK, TITLE_TIMEOUT_MS, &got) && got > 0) {
+        if (got > MAX_TITLE - 1) got = MAX_TITLE - 1;
+        memcpy(r->title, buf, (size_t)got * sizeof(WCHAR));
+        r->title[got] = 0;
+        r->tOk = 1;
+    }
+    /* Store apps: skip the classic chain (it only answers the frame host's generic icon) */
+    GetClassNameW(h, cls, 40);
+    if (!lstrcmpW(cls, L"ApplicationFrameWindow") || !lstrcmpW(cls, L"Windows.UI.Core.CoreWindow"))
+        r->icon = GetAumidIcon(h, AUMID_ICON_PX);
+    r->ownIcon = r->icon != NULL;
+    if (!r->icon) r->icon = GetWinIcon(h);
+    r->iOk = r->icon != NULL;
+}
+
+static void DestroyThumbs(void)
+{
+    int i, s;
+    EnterCriticalSection(&g_csWin);
+    for (i = 0; i < g_cWin; i++)
+        for (s = 0; s < MAX_MONITORS; s++)
+            if (g_win[i].thumbs[s]) { DwmUnregisterThumbnail(g_win[i].thumbs[s]); g_win[i].thumbs[s] = NULL; }
+    LeaveCriticalSection(&g_csWin);
+}
+
+/* exe name + class icon without sending a single message: safe next to hung and elevated
+   (UIPI) windows, and cheap enough for the show path. Titles and per-window icons are left to
+   the collector thread. */
+static void FastExeIcon(HWND h, DWORD pid, WCHAR* exe, HICON* cls)
+{
+    HANDLE hp;
+    ULONG_PTR r;
+    exe[0] = 0;
+    *cls = NULL;
+    if (pid && (hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) != NULL) {
+        WCHAR path[MAX_PATH];
+        DWORD cch = MAX_PATH;
+        if (QueryFullProcessImageNameW(hp, 0, path, &cch)) lstrcpynW(exe, PathFindFileNameW(path), 64);
+        CloseHandle(hp);
+    }
+    r = GetClassLongPtrW(h, GCLP_HICON);
+    if (!r) r = GetClassLongPtrW(h, GCLP_HICONSM);
+    *cls = r ? (HICON)r : LoadIconW(NULL, IDI_APPLICATION);
+}
+
+/* UI thread. Rebuilds g_win in z-order reusing the persistent cache. Strictly message-free:
+   the show can never block on a foreign window. New windows get exe name + class icon here;
+   titles and real icons arrive from the collector thread, which is woken right after the
+   panel becomes visible and repaints the affected tiles. */
+static void FastCollect(void)
+{
+    static CACHEALIGN WinInfo nw[MAX_WINDOWS];
+    HWND zlist[MAX_WINDOWS];
+    int nz, nn = 0, i, k, s;
+    EnumCtx ctx;
+    ctx.v = zlist; ctx.n = 0; ctx.cap = MAX_WINDOWS;
+    EnumWindows(FastEnumCb, (LPARAM)&ctx);
+    nz = ctx.n;
+    EnterCriticalSection(&g_csWin);
+    for (i = 0; i < nz; i++) {
+        WinInfo* src = NULL;
+        for (k = 0; k < g_cWin; k++) if (g_win[k].hwnd == zlist[i]) { src = &g_win[k]; break; }
+        if (src) nw[nn++] = *src;
+        else {
+            WinInfo* w = &nw[nn++];
+            ZeroMemory(w, sizeof(*w));
+            w->hwnd = zlist[i];
+            w->hMon = MonitorFromWindow(zlist[i], MONITOR_DEFAULTTONEAREST);
+            GetWindowThreadProcessId(zlist[i], &w->pid);
+        }
+    }
+    for (i = 0; i < g_cWin; i++) {
+        BOOL live = FALSE;
+        for (k = 0; k < nz && !live; k++) if (g_win[i].hwnd == zlist[k]) live = TRUE;
+        if (!live) {
+            if (g_win[i].ownIcon && g_win[i].icon) { DestroyIcon(g_win[i].icon); g_win[i].icon = NULL; }
+            for (s = 0; s < MAX_MONITORS; s++)
+                if (g_win[i].thumbs[s]) { DwmUnregisterThumbnail(g_win[i].thumbs[s]); g_win[i].thumbs[s] = NULL; }
+        }
+    }
+    LeaveCriticalSection(&g_csWin);
+    for (i = 0; i < nn; i++)                          /* message-free enrichment of new windows */
+        if (!nw[i].exeTried) {
+            nw[i].exeTried = 1;
+            FastExeIcon(nw[i].hwnd, nw[i].pid, nw[i].exe, &nw[i].clsIcon);
+        }
+    EnterCriticalSection(&g_csWin);
+    memcpy(g_win, nw, sizeof(WinInfo) * (size_t)nn);
+    g_cWin = nn;
+    for (i = 0; i < g_cWin; i++) g_win[i].dirty = 0;
+    LeaveCriticalSection(&g_csWin);
+}
+
+/* collector-thread pass: refresh the cached fields of the windows already in g_win.
+   Structural changes (add/drop) are left to the UI thread, which detects set differences
+   and runs FastCollect on its own. Returns 1 if fields changed, 2 if the window set differs. */
+static int CollectStep(void)
+{
+    static CACHEALIGN FetchRes res[MAX_WINDOWS];
+    HWND zlist[MAX_WINDOWS];
+    HWND workH[MAX_WINDOWS];
+    int nz, changed = 0, diff = 0, i, k, n, nWork = 0, nDone = 0;
+    DWORD t0 = GetTickCount();
+    EnumCtx ctx;
+    ctx.v = zlist; ctx.n = 0; ctx.cap = MAX_WINDOWS;
+    EnumWindows(FastEnumCb, (LPARAM)&ctx);
+    nz = ctx.n;
+    EnterCriticalSection(&g_csWin);
+    if (g_cWin != nz) diff = 2;
+    else {
+        for (i = 0; i < nz && !diff; i++) {
+            BOOL known = FALSE;
+            for (k = 0; k < g_cWin && !known; k++) if (g_win[k].hwnd == zlist[i]) known = TRUE;
+            if (!known) diff = 2;
+        }
+    }
+    for (i = 0; i < nz; i++)
+        for (k = 0; k < g_cWin; k++)
+            if (g_win[k].hwnd == zlist[i] && (!g_win[k].haveTitle || !g_win[k].haveIcon || !g_win[k].exeTried)) {
+                if (nWork < MAX_WINDOWS) workH[nWork++] = zlist[i];
+                break;
+            }
+    if (!g_bVisible)                                     /* warm the cache while idle */
+        for (k = 0; k < g_cWin && nWork < MAX_WINDOWS; k++) {
+            BOOL listed = FALSE;
+            for (n = 0; n < nWork && !listed; n++) if (workH[n] == g_win[k].hwnd) listed = TRUE;
+            if (!listed) workH[nWork++] = g_win[k].hwnd;
+        }
+    LeaveCriticalSection(&g_csWin);
+    for (i = 0; i < nWork; i++) {
+        FetchOne(workH[i], &res[i]);
+        nDone = i + 1;
+        if (GetTickCount() - t0 > COLLECT_BUDGET_MS) break;
+    }
+    EnterCriticalSection(&g_csWin);
+    for (i = 0; i < nDone; i++) {
+        for (k = 0; k < g_cWin; k++) {
+            if (g_win[k].hwnd != res[i].h) continue;
+            g_win[k].exeTried = 1;
+            if (res[i].exeOk && lstrcmpW(g_win[k].exe, res[i].exe)) { lstrcpynW(g_win[k].exe, res[i].exe, 64); changed = 1; }
+            if (!g_win[k].haveTitle) {
+                g_win[k].haveTitle = 1;
+                if (res[i].tOk) { lstrcpynW(g_win[k].title, res[i].title, MAX_TITLE); changed = 1; }
+                g_win[k].dirty = 1;
+            } else if (res[i].tOk && lstrcmpW(g_win[k].title, res[i].title)) {
+                lstrcpynW(g_win[k].title, res[i].title, MAX_TITLE);
+                changed = 1;
+                g_win[k].dirty = 1;
+            }
+            if (!g_win[k].haveIcon && res[i].iOk) {
+                if (g_win[k].ownIcon && g_win[k].icon) DestroyIcon(g_win[k].icon);
+                g_win[k].icon = res[i].icon;
+                g_win[k].ownIcon = (BYTE)res[i].ownIcon;
+                g_win[k].haveIcon = 1;
+                g_win[k].dirty = 1;
+                changed = 1;
+            }
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_csWin);
+    return changed | diff;
+}
+
+static DWORD WINAPI CollectorThread(LPVOID p)
+{
+    (void)p;
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);       /* Store icons resolve through the shell */
+    for (;;) {
+        DWORD w = WaitForSingleObject(g_hColWake, 1200);
+        if (!g_bRun) break;
+        if (w != WAIT_OBJECT_0 && g_bVisible) continue;   /* idle tick with the panel open: nothing to do */
+        if (CollectStep()) PostMessageW(g_hMsgWnd, WM_APP_ASYNC, 0, 0);
+        if (!g_bRun) break;
+    }
+    CoUninitialize();
+    return 0;
+}
+
+static void StartCollector(void)
+{
+    g_hColWake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    g_hColThread = CreateThread(NULL, 0, CollectorThread, NULL, 0, NULL);
+    if (g_hColThread) SetThreadPriority(g_hColThread, THREAD_PRIORITY_BELOW_NORMAL);
+}
+
+static void StopCollector(void)
+{
+    g_bRun = 0;
+    if (g_hColWake) SetEvent(g_hColWake);
+    if (g_hColThread) { WaitForSingleObject(g_hColThread, 2000); CloseHandle(g_hColThread); g_hColThread = NULL; }
+    if (g_hColWake) { CloseHandle(g_hColWake); g_hColWake = NULL; }
+}
+
+/* exe names are filled by FastCollect/CollectStep; elevated or blocked titles fall back to them */
+static int MatchSearch(const WinInfo* w)
+{
+    if (!g_szSearch[0]) return 1;
+    if (StrStrIW(w->title, g_szSearch)) return 1;
+    return w->exe[0] && StrStrIW(w->exe, g_szSearch) != NULL;
+}
+
+/* tiles are the collected windows that pass the monitor restriction and the search filter */
+static void RebuildTiles(void)
+{
+    int i;
+    HMONITOR only = (g_cfg.onlyOnThisMonitor && !g_cfg.showOnAllMonitors && g_iActiveMon < g_cMon)
+                    ? g_mons[g_iActiveMon].hMon : NULL;
+    g_cTile = 0;
+    EnterCriticalSection(&g_csWin);
+    for (i = 0; i < g_cWin; i++)
+        if ((!only || g_win[i].hMon == only) && MatchSearch(&g_win[i]))
+            g_tile[g_cTile++] = i;
+    LeaveCriticalSection(&g_csWin);
+}
+
+/* ---- theme ---- */
+static int RegDword(LPCWSTR sub, LPCWSTR name, DWORD* out)
+{
+    DWORD cb = sizeof(DWORD), t = 0;
+    return RegGetValueW(HKEY_CURRENT_USER, sub, name, RRF_RT_REG_DWORD, &t, out, &cb) == ERROR_SUCCESS;
+}
+
+static void DeleteTheme(void)
+{
+    if (g_th.bPanel) {
+        DeleteObject(g_th.bPanel);
+        DeleteObject(g_th.bSel);
+        DeleteObject(g_th.bUnsel);
+        DeleteObject(g_th.bClose);
+        DeleteObject(g_th.bThumb);
+    }
+    ZeroMemory(&g_th, sizeof(g_th));
+}
+
+/* Colours measured on Windows 11 (dark) and the matching WinUI light tokens. */
+static void BuildTheme(void)
+{
+    static const WCHAR pers[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+    BYTE pal[32]; DWORD cb = sizeof(pal), v = 0;
+    COLORREF light2 = RGB(76, 194, 255), dark1 = RGB(0, 103, 192);
+    DeleteTheme();
+    if (g_cfg.colours == 1) g_th.light = 0;
+    else if (g_cfg.colours == 2) g_th.light = 1;
+    else g_th.light = (RegDword(pers, L"SystemUsesLightTheme", &v) || RegDword(pers, L"AppsUseLightTheme", &v)) && v;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent",
+                     L"AccentPalette", RRF_RT_REG_BINARY, NULL, pal, &cb) == ERROR_SUCCESS && cb >= 20) {
+        light2 = RGB(pal[4], pal[5], pal[6]);     /* AccentLight2 */
+        dark1  = RGB(pal[16], pal[17], pal[18]);  /* AccentDark1 */
+    }
+    if (g_th.light) {
+        g_th.panel = RGB(243, 243, 243); g_th.tileSel = RGB(249, 249, 249); g_th.tileUnsel = RGB(218, 218, 218);
+        g_th.stroke = RGB(218, 218, 218); g_th.text = RGB(26, 26, 26); g_th.textDim = RGB(95, 95, 95);
+        g_th.thumbStroke = RGB(213, 213, 213);
+        g_th.accent = dark1;
+    } else {
+        g_th.panel = RGB(32, 32, 32); g_th.tileSel = RGB(40, 40, 40); g_th.tileUnsel = RGB(11, 11, 11);
+        g_th.stroke = RGB(10, 10, 10); g_th.text = RGB(255, 255, 255); g_th.textDim = RGB(197, 197, 197);
+        g_th.thumbStroke = RGB(66, 66, 66);
+        g_th.accent = light2;
+    }
+    g_th.bPanel = CreateSolidBrush(g_th.panel);
+    g_th.bSel = CreateSolidBrush(g_th.tileSel);
+    g_th.bUnsel = CreateSolidBrush(g_th.tileUnsel);
+    g_th.bClose = CreateSolidBrush(RGB(193, 21, 36));
+    g_th.bThumb = CreateSolidBrush(g_th.thumbStroke);
+}
+
+/* ---- layout (pure) ---- */
+static void ComputeLayout(int workW, int workH, int dpi, int count, int strip, Layout* L)
+{
+    int gap = Sc(GAP_D, dpi), mx = Sc(MARGIN_X_D, dpi), my = Sc(MARGIN_Y_D, dpi);
+    int availW = workW * PANEL_MAX_W_PCT / 100 - 2 * mx;
+    int availH = workH * PANEL_MAX_H_PCT / 100 - 2 * my - strip;
+    int maxW = Sc(TILE_W_D, dpi), minPW = Sc(EMPTY_W_D, dpi);
+    int c, bestC = 1, bestW = 0, rows, used;
+    ZeroMemory(L, sizeof(*L));
+    if (count < 1) {
+        L->pw = minPW; L->ph = 2 * my + strip + Sc(EMPTY_H_D, dpi);
+        return;
+    }
+    for (c = 1; c <= count; c++) {                    /* biggest tile wins; ties prefer fewer rows */
+        int r = (count + c - 1) / c;
+        int w1 = (availW - (c - 1) * gap) / c;
+        int w2 = (availH - (r - 1) * gap) / r * TILE_W_D / TILE_H_D;
+        int w = w1 < w2 ? w1 : w2;
+        if (w > maxW) w = maxW;
+        if (w >= bestW) { bestW = w; bestC = c; }
+    }
+    if (bestW < 24) bestW = 24;
+    rows = (count + bestC - 1) / bestC;
+    L->cw = bestW; L->ch = bestW * TILE_H_D / TILE_W_D;
+    L->cols = bestC; L->rows = rows;
+    used = bestC * L->cw + (bestC - 1) * gap;
+    L->pw = used + 2 * mx; L->ph = 2 * my + strip + rows * L->ch + (rows - 1) * gap;
+    if (L->pw < minPW) L->pw = minPW;
+    L->ox = (L->pw - used) / 2;
+    L->oy = my + strip;
+}
+
+static void TilePos(const Layout* L, int cnt, int j, int dpi, int* px, int* py)
+{
+    int gap = Sc(GAP_D, dpi), row = j / L->cols, col = j % L->cols, off = 0;
+    int last = cnt - (L->rows - 1) * L->cols;
+    if (row == L->rows - 1 && last < L->cols) off = (L->cols - last) * (L->cw + gap) / 2;
+    *px = L->ox + off + col * (L->cw + gap);
+    *py = L->oy + row * (L->ch + gap);
+}
+
+/* ---- DWM thumbnails ---- */
+static void UpdateThumbs(Overlay* o)
+{
+    BYTE on[MAX_WINDOWS];
+    int s = (int)(o - g_ov), j, i;
+    int hdr = Sc(HDR_H_D, o->dpi), ins = Sc(THUMB_INSET_D, o->dpi);
+    ZeroMemory(on, sizeof(on));
+    for (j = 0; j < o->cnt; j++) {
+        int wi = g_tile[o->list[j]];
+        WinInfo* w = &g_win[wi];
+        const RECT* t = &o->tr[j];
+        int bx = t->left + ins, by = t->top + hdr;
+        int bw = t->right - t->left - 2 * ins, bh = t->bottom - by - ins;
+        int dw = bw, dh = bh;
+        SIZE src = { 0, 0 };
+        DWM_THUMBNAIL_PROPERTIES pr;
+        on[wi] = 1;
+        o->noThumb[j] = 0;
+        if (!w->thumbs[s] && FAILED(DwmRegisterThumbnail(o->hFront, w->hwnd, &w->thumbs[s]))) {
+            w->thumbs[s] = NULL;
+            o->noThumb[j] = 1;              /* Windows falls back to the centred app icon */
+            continue;
+        }
+        DwmQueryThumbnailSourceSize(w->thumbs[s], &src);
+        if (src.cx > 0 && src.cy > 0 && bw > 0 && bh > 0) {
+            if ((LONGLONG)src.cx * bh > (LONGLONG)src.cy * bw) dh = (int)((LONGLONG)bw * src.cy / src.cx);
+            else dw = (int)((LONGLONG)bh * src.cx / src.cy);
+        }
+        ZeroMemory(&pr, sizeof(pr));
+        pr.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE;
+        pr.fVisible = TRUE;
+        pr.rcDestination.left = bx + (bw - dw) / 2;
+        pr.rcDestination.top = by + (bh - dh) / 2;
+        pr.rcDestination.right = pr.rcDestination.left + dw;
+        pr.rcDestination.bottom = pr.rcDestination.top + dh;
+        DwmUpdateThumbnailProperties(w->thumbs[s], &pr);
+    }
+    for (i = 0; i < g_cWin; i++)
+        if (!on[i] && g_win[i].thumbs[s]) { DwmUnregisterThumbnail(g_win[i].thumbs[s]); g_win[i].thumbs[s] = NULL; }
+}
+
+/* ---- overlay windows ---- */
+static void EnsureFonts(Overlay* o)
+{
+    if (o->fTitle && o->fontDpi == o->dpi) return;
+    if (o->fTitle) { DeleteObject(o->fTitle); DeleteObject(o->fSmall); DeleteObject(o->fSearch); DeleteObject(o->fGlyph); }
+    o->fTitle  = CreateFontW(-Sc(15, o->dpi), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    o->fSmall  = CreateFontW(-Sc(11, o->dpi), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    o->fSearch = CreateFontW(-Sc(14, o->dpi), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    o->fGlyph  = CreateFontW(-Sc(10, o->dpi), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe MDL2 Assets");
+    o->fontDpi = o->dpi;
+}
+
+static void EnsureBackbuffer(Overlay* o)
+{
+    HDC sdc;
+    if (o->hbm && o->bw == o->L.pw && o->bh == o->L.ph) return;
+    if (!o->hdc) { o->hdc = CreateCompatibleDC(NULL); SetBkMode(o->hdc, TRANSPARENT); }
+    if (o->hbm) { SelectObject(o->hdc, o->hbmOld); DeleteObject(o->hbm); }
+    sdc = GetDC(NULL);
+    o->hbm = CreateCompatibleBitmap(sdc, o->L.pw, o->L.ph);
+    ReleaseDC(NULL, sdc);
+    o->hbmOld = (HBITMAP)SelectObject(o->hdc, o->hbm);
+    o->bw = o->L.pw; o->bh = o->L.ph;
+}
+
+static void FreeBackbuffer(Overlay* o, int force)
+{
+    if (!o->hbm || (!force && (LONGLONG)o->bw * o->bh < 2000000)) return;
+    SelectObject(o->hdc, o->hbmOld);
+    DeleteObject(o->hbm);
+    o->hbm = NULL; o->bw = o->bh = 0;
+}
+
+/* push the backbuffer (or one rect of it) to the screen right now: no WM_PAINT round trip */
+static void BltOverlay(const Overlay* o, const RECT* r)
+{
+    HDC wdc;
+    if (!o->hbm || !o->hFront) return;
+    wdc = GetDC(o->hFront);
+    if (!wdc) return;
+    if (r) BitBlt(wdc, r->left, r->top, r->right - r->left, r->bottom - r->top, o->hdc, r->left, r->top, SRCCOPY);
+    else BitBlt(wdc, 0, 0, o->bw, o->bh, o->hdc, 0, 0, SRCCOPY);
+    ReleaseDC(o->hFront, wdc);
+}
+
+static int CreateOverlayWindows(Overlay* o)
+{
+    DWORD ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    int off = 1, round = 2;
+    if (o->hBack) { DestroyWindow(o->hBack); o->hBack = NULL; }    /* never leak a partial pair */
+    if (o->hFront) { DestroyWindow(o->hFront); o->hFront = NULL; }
+    o->hBack = CreateWindowExW(ex | (g_cfg.background == 0 ? WS_EX_LAYERED : 0), APP_BACKDROP, L"", WS_POPUP,
+        0, 0, 100, 100, NULL, NULL, g_hInst, o);
+    o->hFront = CreateWindowExW(ex | WS_EX_LAYERED, APP_OVERLAY, L"", WS_POPUP,
+        0, 0, 100, 100, NULL, NULL, g_hInst, o);
+    if (!o->hBack || !o->hFront) {
+        if (o->hBack) DestroyWindow(o->hBack);
+        if (o->hFront) DestroyWindow(o->hFront);
+        o->hBack = o->hFront = NULL;
+        return 0;
+    }
+    SetLayeredWindowAttributes(o->hFront, KEY_COLOR, 0, LWA_COLORKEY);
+    DwmSetWindowAttribute(o->hBack, K_DWM_TRANSITIONS, &off, sizeof(off));
+    DwmSetWindowAttribute(o->hFront, K_DWM_TRANSITIONS, &off, sizeof(off));
+    DwmSetWindowAttribute(o->hBack, K_DWM_CORNER, &round, sizeof(round));
+    o->backKind = g_cfg.background == 0 ? 0 : 1;
+    if (g_cfg.background == 0) SetLayeredWindowAttributes(o->hBack, 0, 235, LWA_ALPHA);
+    else if (g_cfg.background == 1) {
+        MARGINS m = { -1, -1, -1, -1 };
+        int t = 3;
+        DwmExtendFrameIntoClientArea(o->hBack, &m);
+        if (SUCCEEDED(DwmSetWindowAttribute(o->hBack, K_DWM_BACKDROP, &t, sizeof(t)))) o->backKind = 2;
+        else if (pSetWCA) o->backKind = 3;
+        else {
+            SetWindowLongPtrW(o->hBack, GWL_EXSTYLE, GetWindowLongPtrW(o->hBack, GWL_EXSTYLE) | WS_EX_LAYERED);
+            SetLayeredWindowAttributes(o->hBack, 0, 235, LWA_ALPHA);
+            o->backKind = 0;
+        }
+    }
+    return 1;
+}
+
+static void DestroyOverlayWindows(void)
+{
+    int i;
+    DestroyThumbs();
+    for (i = 0; i < MAX_MONITORS; i++) {
+        Overlay* o = &g_ov[i];
+        if (o->hFront) DestroyWindow(o->hFront);
+        if (o->hBack) DestroyWindow(o->hBack);
+        o->hFront = o->hBack = NULL;
+        FreeBackbuffer(o, 1);
+        if (o->hdc) { DeleteDC(o->hdc); o->hdc = NULL; }
+        if (o->fTitle) { DeleteObject(o->fTitle); DeleteObject(o->fSmall); DeleteObject(o->fSearch); DeleteObject(o->fGlyph); o->fTitle = NULL; }
+    }
+}
+
+/* per-show backdrop tweaks that depend on the theme */
+static void PrepareBackdrop(Overlay* o)
+{
+    if (o->backKind == 2) {
+        BOOL dark = !g_th.light;
+        DwmSetWindowAttribute(o->hBack, K_DWM_DARK, &dark, sizeof(dark));
+    } else if (o->backKind == 3) {
+        ACCENTPOLICY ap = { 4, 2, 0xCC000000u | g_th.panel, 0 };
+        WCADATA d = { 19, &ap, sizeof(ap) };
+        pSetWCA(o->hBack, &d);
+    }
+}
+
+static void LayoutOverlay(Overlay* o)
+{
+    int p, j, strip = g_szSearch[0] ? Sc(STRIP_D, o->dpi) : 0;
+    int workW = o->rcWork.right - o->rcWork.left, workH = o->rcWork.bottom - o->rcWork.top;
+    int px, py;
+    o->cnt = 0;
+    for (p = 0; p < g_cTile; p++) {
+        o->jOf[p] = -1;
+        if (g_cfg.onlyOnThisMonitor && g_win[g_tile[p]].hMon != o->hMon) continue;
+        o->jOf[p] = (short)o->cnt;
+        o->list[o->cnt++] = (short)p;
+    }
+    ComputeLayout(workW, workH, o->dpi, o->cnt, strip, &o->L);
+    for (j = 0; j < o->cnt; j++) {
+        int x, y;
+        TilePos(&o->L, o->cnt, j, o->dpi, &x, &y);
+        o->tr[j].left = x; o->tr[j].top = y;
+        o->tr[j].right = x + o->L.cw; o->tr[j].bottom = y + o->L.ch;
+    }
+    ZeroMemory(o->noThumb, sizeof(o->noThumb));
+    px = o->rcWork.left + (workW - o->L.pw) / 2;
+    py = o->rcWork.top + (workH - o->L.ph) / 2;
+    SetWindowPos(o->hBack, NULL, px, py, o->L.pw, o->L.ph, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS);
+    SetWindowPos(o->hFront, NULL, px, py, o->L.pw, o->L.ph, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS);
+    EnsureBackbuffer(o);
+    UpdateThumbs(o);
+    EnterCriticalSection(&g_csWin);
+    RenderFull(o);                                     /* the first frame is ready before the panel shows */
+    LeaveCriticalSection(&g_csWin);
+    o->full = 0;
+    ZeroMemory(o->dirty, sizeof(o->dirty));
+    BltOverlay(o, NULL);
+}
+
+static void RelayoutAll(void)
+{
+    int i;
+    for (i = 0; i < g_cOv; i++) LayoutOverlay(&g_ov[i]);
+}
+
+/* elevated (UIPI-blocked) or not-yet-fetched titles fall back to the exe name */
+static LPCWSTR TileTitle(const WinInfo* w)
+{
+    if (w->title[0]) return w->title;
+    return w->exe[0] ? w->exe : w->title;
+}
+
+/* icon shown on a tile: the collector's real icon once fetched, else the message-free class icon */
+static HICON TileIcon(const WinInfo* w)
+{
+    if (w->icon) return w->icon;
+    return w->clsIcon ? w->clsIcon : LoadIconW(NULL, IDI_APPLICATION);
+}
+
+/* ---- paint ---- */
+static void PaintTile(const Overlay* o, int j)
+{
+    HDC hdc = o->hdc;
+    RECT t = o->tr[j], clr, xr, tr, br;
+    int p = o->list[j], dpi = o->dpi, sel = (p == g_iSelected), hot = (p == g_iHot);
+    int hdr = Sc(HDR_H_D, dpi), R = Sc(CORNER_D, dpi), ic = Sc(ICON_D, dpi);
+    int ins = Sc(THUMB_INSET_D, dpi);
+    int gap = Sc(RING_GAP_D, dpi), dk = Sc(RING_DARK_D, dpi), rw = Sc(RING_W_D, dpi);
+    const WinInfo* w = &g_win[g_tile[p]];
+    HRGN rg;
+
+    clr = t; InflateRect(&clr, gap + dk + rw + 2, gap + dk + rw + 2);
+    FillRect(hdc, &clr, g_brKey);
+
+    if (sel) {
+        HPEN pa = CreatePen(PS_INSIDEFRAME, rw, g_th.accent), pd = CreatePen(PS_INSIDEFRAME, dk, g_th.stroke);
+        HGDIOBJ ob = SelectObject(hdc, GetStockObject(NULL_BRUSH)), op;
+        RECT r = t;
+        int e = gap + dk;
+        InflateRect(&r, e, e);
+        op = SelectObject(hdc, pd);
+        RoundRect(hdc, r.left, r.top, r.right, r.bottom, 2 * (R + e), 2 * (R + e));
+        InflateRect(&r, rw, rw);
+        SelectObject(hdc, pa);
+        RoundRect(hdc, r.left, r.top, r.right, r.bottom, 2 * (R + e + rw), 2 * (R + e + rw));
+        SelectObject(hdc, op); SelectObject(hdc, ob);
+        DeleteObject(pa); DeleteObject(pd);
+    }
+
+    rg = CreateRoundRectRgn(t.left, t.top, t.right + 1, t.bottom + 1, 2 * R, 2 * R);
+    SelectClipRgn(hdc, rg);
+    FillRect(hdc, &t, sel ? g_th.bSel : g_th.bUnsel);
+
+    /* Windows 11 frames the thumbnail area with a hairline, and when DWM cannot deliver a
+       thumbnail it centres the app icon instead — both stay inside the rounded clip. */
+    br.left = t.left + ins; br.top = t.top + hdr; br.right = t.right - ins; br.bottom = t.bottom - ins;
+    if (o->noThumb[j]) {
+        int fb = Sc(THUMB_FALLBACK_D, dpi);
+        DrawIconEx(hdc, (br.left + br.right - fb) / 2, (br.top + br.bottom - fb) / 2,
+                   TileIcon(w), fb, fb, 0, NULL, DI_NORMAL);
+    }
+    InflateRect(&br, 1, 1);
+    FrameRect(hdc, &br, g_th.bThumb);
+
+    xr.left = t.right - hdr; xr.top = t.top; xr.right = t.right; xr.bottom = t.top + hdr;
+    if (hot && g_bHotX) FillRect(hdc, &xr, g_th.bClose);
+    SelectClipRgn(hdc, NULL);
+    DeleteObject(rg);
+
+    DrawIconEx(hdc, t.left + Sc(ICON_X_D, dpi), t.top + (hdr - ic) / 2, TileIcon(w), ic, ic, 0, NULL, DI_NORMAL);
+
+    tr.left = t.left + Sc(TEXT_X_D, dpi); tr.top = t.top; tr.right = t.right - hdr; tr.bottom = t.top + hdr;
+    if (p < 9) {
+        WCHAR num[2];
+        RECT nr = tr;
+        num[0] = (WCHAR)(L'1' + p); num[1] = 0;
+        nr.left = tr.right - Sc(16, dpi);
+        SelectObject(hdc, o->fSmall);
+        SetTextColor(hdc, g_th.textDim);
+        DrawTextW(hdc, num, 1, &nr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        tr.right = nr.left - Sc(4, dpi);
+    }
+    SelectObject(hdc, o->fTitle);
+    SetTextColor(hdc, g_th.text);
+    DrawTextW(hdc, TileTitle(w), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+    if (hot) {
+        SelectObject(hdc, o->fGlyph);
+        SetTextColor(hdc, g_bHotX ? RGB(255, 255, 255) : g_th.text);
+        DrawTextW(hdc, L"\xE8BB", 1, &xr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+}
+
+static void RenderFull(const Overlay* o)
+{
+    HDC hdc = o->hdc;
+    RECT all = { 0, 0, o->bw, o->bh };
+    int j, mx = Sc(MARGIN_X_D, o->dpi);
+    FillRect(hdc, &all, g_brKey);
+    if (g_szSearch[0]) {
+        WCHAR bar[MAX_SEARCH + 32];
+        RECT sr = { mx, Sc(8, o->dpi), o->bw - mx, Sc(STRIP_D, o->dpi) };
+        wsprintfW(bar, L"%s: %s", Tr(L"Search"), g_szSearch);
+        SelectObject(hdc, o->fSearch);
+        SetTextColor(hdc, g_th.text);
+        DrawTextW(hdc, bar, -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+    if (!o->cnt) {
+        RECT mr = { 0, g_szSearch[0] ? Sc(STRIP_D, o->dpi) : 0, o->bw, o->bh };
+        SelectObject(hdc, o->fSearch);
+        SetTextColor(hdc, g_th.textDim);
+        DrawTextW(hdc, g_szSearch[0] ? Tr(L"No windows match") : Tr(L"No windows on this monitor"), -1, &mr,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        return;
+    }
+    for (j = 0; j < o->cnt; j++) PaintTile(o, j);
+}
+
+static void RenderDirty(Overlay* o)
+{
+    int j;
+    if (o->full) { RenderFull(o); o->full = 0; ZeroMemory(o->dirty, sizeof(o->dirty)); return; }
+    for (j = 0; j < o->cnt; j++)
+        if (o->dirty[j]) { PaintTile(o, j); o->dirty[j] = 0; }
+}
+
+/* repaint the given tile positions and blit each overlay's changed area exactly once: one
+   critical-section pass and one BitBlt per overlay instead of one per tile, so cycling stays
+   instant even on busy machines. Callers hold g_csWin. */
+static void RepaintTiles(const int* ps, int n)
+{
+    int k, i;
+    for (k = 0; k < g_cOv; k++) {
+        Overlay* o = &g_ov[k];
+        RECT u = { 0, 0, 0, 0 };
+        int any = 0;
+        for (i = 0; i < n; i++) {
+            int p = ps[i], j;
+            RECT r;
+            if (p < 0 || p >= g_cTile) continue;
+            j = o->jOf[p];
+            if (j < 0 || j >= o->cnt) continue;
+            r = o->tr[j];
+            InflateRect(&r, RING_INFLATE(o->dpi), RING_INFLATE(o->dpi));
+            if (o->hbm && g_bVisible) {                /* paint now: cycling stays instant */
+                o->dirty[j] = 0;
+                PaintTile(o, j);
+                if (!any) { u = r; any = 1; } else UnionRect(&u, &u, &r);
+            } else {
+                o->dirty[j] = 1;
+                InvalidateRect(o->hFront, &r, FALSE);
+            }
+        }
+        if (any) BltOverlay(o, &u);
+    }
+}
+
+static void SetSel(int p)
+{
+    int old = g_iSelected;
+    int ps[2];
+    if (p == old) return;
+    g_iSelected = p;
+    ps[0] = old; ps[1] = p;
+    EnterCriticalSection(&g_csWin);
+    RepaintTiles(ps, 2);
+    LeaveCriticalSection(&g_csWin);
+}
+
+static void SetHot(int p, int onX)
+{
+    int old = g_iHot;
+    int ps[2];
+    if (p == g_iHot && onX == g_bHotX) return;
+    g_iHot = p; g_bHotX = onX;
+    ps[0] = old; ps[1] = p;
+    EnterCriticalSection(&g_csWin);
+    RepaintTiles(ps, 2);
+    LeaveCriticalSection(&g_csWin);
+}
+
+static int HitTest(const Overlay* o, int x, int y, int* onX)
+{
+    int j, hdr = Sc(HDR_H_D, o->dpi);
+    *onX = 0;
+    for (j = 0; j < o->cnt; j++) {
+        const RECT* r = &o->tr[j];
+        if (x >= r->left && x < r->right && y >= r->top && y < r->bottom) {
+            *onX = x >= r->right - hdr && y < r->top + hdr;
+            return o->list[j];
+        }
+    }
+    return -1;
+}
+
+/* ---- window actions ---- */
+static int IsInFront(HWND hwnd)
+{
+    HWND fg = GetForegroundWindow();
+    if (fg == hwnd) return 1;
+    if (!fg) return 0;
+    return GetAncestor(fg, GA_ROOTOWNER) == GetAncestor(hwnd, GA_ROOTOWNER);
+}
+
+static void WaitFront(HWND hwnd, int ms)
+{
+    DWORD t0 = GetTickCount();
+    while (!IsInFront(hwnd) && GetTickCount() - t0 < (DWORD)ms) Sleep(2);
+}
+
+/* a synthetic Alt tap grants this process the right to SetForegroundWindow; both events carry
+   HK_MAGIC so our own hook lets them through untouched */
+static void SendAltTap(void)
+{
+    INPUT in[2];
+    ZeroMemory(in, sizeof(in));
+    in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = VK_MENU; in[0].ki.dwExtraInfo = HK_MAGIC;
+    in[1].type = INPUT_KEYBOARD; in[1].ki.wVk = VK_MENU; in[1].ki.dwFlags = KEYEVENTF_KEYUP; in[1].ki.dwExtraInfo = HK_MAGIC;
+    SendInput(2, in, sizeof(INPUT));
+}
+
+/* restore the system Alt state. Our hook swallows the physical Alt-up on commit, and an event
+   eaten by a low-level hook never updates the system key state: without this repair the OS
+   would keep believing Alt is held and the app we just switched to would treat every key as an
+   Alt combination (the keyboard "stops working"). Injecting an up fixes it; HK_MAGIC keeps our
+   own hook out of the way, and the old app never sees it, so no menu bar flashes. */
+static void RepairAltState(void)
+{
+    INPUT in;
+    if (!(GetAsyncKeyState(VK_MENU) & 0x8000)) return;
+    ZeroMemory(&in, sizeof(in));
+    in.type = INPUT_KEYBOARD; in.ki.wVk = VK_MENU; in.ki.dwFlags = KEYEVENTF_KEYUP; in.ki.dwExtraInfo = HK_MAGIC;
+    SendInput(1, &in, sizeof(INPUT));
+}
+
+static void SwitchToWindow(HWND hwnd)
+{
+    DWORD fg, us;
+    if (IsWindow(hwnd)) {
+        if (IsIconic(hwnd)) ShowWindowAsync(hwnd, SW_RESTORE);
+        /* 1) historical fast path */
+        if (pSwitchToThisWindow) {
+            pSwitchToThisWindow(hwnd, TRUE);
+            if (!IsInFront(hwnd)) WaitFront(hwnd, 60);
+        }
+        /* 2) nudge the foreground lock away, then SetForegroundWindow */
+        if (!IsInFront(hwnd)) {
+            SendAltTap();
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+            WaitFront(hwnd, 80);
+        }
+        /* 3) attach to the foreground thread's input queue (guarded against hung windows) */
+        if (!IsInFront(hwnd)) {
+            fg = GetWindowThreadProcessId(GetForegroundWindow(), NULL);
+            us = GetCurrentThreadId();
+            if (fg && fg != us && !IsHungAppWindow(GetForegroundWindow())) {
+                BOOL ok = AttachThreadInput(us, fg, TRUE);
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
+                if (ok) AttachThreadInput(us, fg, FALSE);
+                WaitFront(hwnd, 50);
+            }
+        }
+    }
+    RepairAltState();                                 /* every commit ends here: key state clean */
+}
+
+static void DoWindowAction(HWND hwnd, DWORD pid, int act)
+{
+    if (!IsWindow(hwnd)) return;
+    switch (act) {
+    case ACT_CLOSE: PostMessageW(hwnd, WM_SYSCOMMAND, SC_CLOSE, 0); break;
+    case ACT_MIN:   ShowWindowAsync(hwnd, SW_MINIMIZE); break;
+    case ACT_MAX:   ShowWindowAsync(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE); break;
+    case ACT_ENDTASK:
+        if (pid) {
+            HANDLE hp = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+            if (hp) { TerminateProcess(hp, 1); CloseHandle(hp); }
+        }
+        break;
+    }
+    g_nRefresh = 4;                                   /* closing is asynchronous: poll the list a few times */
+    SetTimer(g_hMsgWnd, TM_REFRESH, 200, NULL);
+}
+
+static void ActionOnTile(int p, int act)
+{
+    if (p < 0 || p >= g_cTile) return;
+    DoWindowAction(g_win[g_tile[p]].hwnd, g_win[g_tile[p]].pid, act);
+}
+
+static void RefreshList(void)
+{
+    HWND oldH[MAX_WINDOWS], selH = NULL;
+    int i, n = g_cTile, same, oldSel = g_iSelected;
+    if (!g_bVisible) return;
+    EnterCriticalSection(&g_csWin);
+    for (i = 0; i < n; i++) oldH[i] = g_win[g_tile[i]].hwnd;
+    LeaveCriticalSection(&g_csWin);
+    if (oldSel >= 0 && oldSel < n) selH = oldH[oldSel];
+    FastCollect();
+    RebuildTiles();
+    if (!g_cWin) { HideSwitcher(0); return; }
+    same = (n == g_cTile);
+    for (i = 0; same && i < n; i++) same = g_win[g_tile[i]].hwnd == oldH[i];
+    if (same) return;
+    g_iSelected = -1;
+    for (i = 0; i < g_cTile; i++) if (g_win[g_tile[i]].hwnd == selH) { g_iSelected = i; break; }
+    if (g_iSelected < 0) g_iSelected = g_cTile ? (oldSel < g_cTile ? oldSel : g_cTile - 1) : -1;
+    g_iHot = -1; g_bHotX = 0;
+    RelayoutAll();
+    SetEvent(g_hColWake);                             /* panel open: collector only completes fields */
+}
+
+static void TileMenu(HWND owner, int p)
+{
+    POINT pt;
+    HMENU m;
+    int cmd;
+    WinInfo* w;
+    HWND target;
+    DWORD pid;
+    if (p < 0 || p >= g_cTile) return;
+    w = &g_win[g_tile[p]];
+    target = w->hwnd; pid = w->pid;
+    SetSel(p);
+    GetCursorPos(&pt);
+    m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, ACT_CLOSE,   Tr(L"Close"));
+    AppendMenuW(m, MF_STRING, ACT_MIN,     Tr(L"Minimize"));
+    AppendMenuW(m, MF_STRING, ACT_MAX,     Tr(L"Maximize"));
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING, ACT_ENDTASK, Tr(L"End Task"));
+    InterlockedExchange(&g_hkMenu, 1);
+    cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, owner, NULL);
+    InterlockedExchange(&g_hkMenu, 0);
+    DestroyMenu(m);
+    if (cmd && g_bVisible) DoWindowAction(target, pid, cmd);
+}
+
+/* ---- switcher ---- */
+static void ShowOverlay(Overlay* o)
+{
+    SetWindowPos(o->hBack, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    SetWindowPos(o->hFront, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+}
+
+static void ShowSwitcher(int reverse, int forcePanel)
+{
+    int m, n;
+    if (g_cfg.paused) return;
+    if (g_bVisible) {
+        if (g_hkMenu) EndMenu();                      /* another Tab closes an open context menu */
+        if (!g_cTile) return;
+        SetSel(reverse ? (g_iSelected - 1 + g_cTile) % g_cTile : (g_iSelected + 1) % g_cTile);
+        return;
+    }
+    g_szSearch[0] = 0; g_hkSearch = 0; g_iHot = -1; g_bHotX = 0;
+    g_cMon = 0; EnumDisplayMonitors(NULL, NULL, EnumMonCb, 0);
+    if (!g_cMon) { g_hkActive = 0; return; }
+    {
+        HMONITOR act = g_cfg.activeIsCursor ? MonitorFromCursor() : MonitorFromForeground();
+        g_iActiveMon = 0;
+        for (m = 0; m < g_cMon; m++) if (g_mons[m].hMon == act) { g_iActiveMon = m; break; }
+    }
+    g_bBigIcons = g_mons[g_iActiveMon].dpi >= 120;
+    FastCollect();                                    /* message-free snapshot from the persistent cache */
+    RebuildTiles();
+    if (!g_cWin) { g_hkActive = 0; return; }
+    n = g_cTile;
+    g_iSelected = n > 1 ? (reverse ? n - 1 : 1) : (n ? 0 : -1);
+    /* quick tap: switch without ever showing the panel. The hook's belief (g_hkAlt) is checked
+       too: it saw the Alt-up even if the system key state has not caught up yet. */
+    if (!forcePanel && n && (!(GetAsyncKeyState(VK_MENU) & 0x8000) || !g_hkAlt)) {
+        SwitchToWindow(g_win[g_tile[g_iSelected]].hwnd);
+        g_hkActive = 0;
+        return;
+    }
+    if (!g_th.bPanel || g_themeDirty) { BuildTheme(); g_themeDirty = 0; }
+    g_hkVis = 1;                                      /* hook, poll and collector see a consistent state */
+    g_bVisible = 1;
+    g_bAltShown = !forcePanel;
+    g_hFgAtShow = forcePanel ? GetForegroundWindow() : NULL;
+    g_cOv = 0;
+    for (m = 0; m < g_cMon; m++) {
+        Overlay* o;
+        if (!g_cfg.showOnAllMonitors && m != g_iActiveMon) continue;
+        o = &g_ov[g_cOv];
+        if (!o->hFront && !CreateOverlayWindows(o)) continue;
+        o->hMon = g_mons[m].hMon; o->rcWork = g_mons[m].rcWork; o->dpi = g_mons[m].dpi;
+        EnsureFonts(o);
+        PrepareBackdrop(o);
+        g_cOv++;
+    }
+    if (!g_cOv) { g_hkVis = 0; g_bVisible = 0; g_hkActive = 0; g_bAltShown = 0; return; }
+    for (m = 0; m < g_cOv; m++) LayoutOverlay(&g_ov[m]);   /* sizes, thumbnails, render + blit */
+    for (m = 0; m < g_cOv; m++) ShowOverlay(&g_ov[m]);     /* the first frame is already on screen */
+    SetEvent(g_hColWake);                             /* refine titles/icons asynchronously */
+    GetCursorPos(&g_ptMouse);
+    SetTimer(g_hMsgWnd, TM_POLL, 15, NULL);
+}
+
+static void HideSwitcher(int doSwitch)
+{
+    int i;
+    if (!g_bVisible) { g_hkActive = 0; return; }
+    if (g_hkMenu) EndMenu();
+    KillTimer(g_hMsgWnd, TM_POLL);
+    KillTimer(g_hMsgWnd, TM_REFRESH);
+    g_nRefresh = 0;
+    g_bVisible = 0;
+    g_bAltShown = 0;
+    g_hkVis = 0;
+    g_hkActive = 0; g_hkSearch = 0;
+    for (i = 0; i < g_cOv; i++) {                     /* dismiss first: instant visual feedback,
+                                                         then do the (possibly slow) switch work */
+        ShowWindow(g_ov[i].hFront, SW_HIDE);
+        ShowWindow(g_ov[i].hBack, SW_HIDE);
+    }
+    if (doSwitch && g_iSelected >= 0 && g_iSelected < g_cTile) SwitchToWindow(g_win[g_tile[g_iSelected]].hwnd);
+    /* thumbnails stay registered: re-showing only updates their properties */
+    for (i = 0; i < g_cOv; i++) FreeBackbuffer(&g_ov[i], 0);
+    g_szSearch[0] = 0; g_iHot = -1; g_bHotX = 0; g_pressP = -1;
+    RepairAltState();                                 /* Esc/abort paths also swallow the Alt-up */
+    SetEvent(g_hColWake);                             /* warm the cache for the next show */
+}
+
+/* ---- overlay window procedures ---- */
+static LRESULT CALLBACK BackdropProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_CREATE:
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA, (LONG_PTR)((CREATESTRUCTW*)lp)->lpCreateParams);
+        return 0;
+    case WM_ERASEBKGND: {
+        Overlay* o = (Overlay*)GetWindowLongPtrW(hWnd, GWLP_USERDATA);
+        RECT rc; GetClientRect(hWnd, &rc);
+        if (o && o->backKind >= 2) FillRect((HDC)wp, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));   /* black = glass */
+        else if (g_th.bPanel) FillRect((HDC)wp, &rc, g_th.bPanel);
+        return 1;
+    }
+    case WM_PAINT: ValidateRect(hWnd, NULL); return 0;
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_DPICHANGED: return 0;
+    }
+    return DefWindowProcW(hWnd, msg, wp, lp);
+}
+
+static LRESULT CALLBACK OverlayProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    Overlay* o = (Overlay*)GetWindowLongPtrW(hWnd, GWLP_USERDATA);
+    switch (msg) {
+    case WM_CREATE:
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA, (LONG_PTR)((CREATESTRUCTW*)lp)->lpCreateParams);
+        return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hWnd, &ps);
+        if (o && g_bVisible && o->hbm) {
+            EnterCriticalSection(&g_csWin);
+            RenderDirty(o);
+            LeaveCriticalSection(&g_csWin);
+            BitBlt(hdc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left,
+                ps.rcPaint.bottom - ps.rcPaint.top, o->hdc, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+        }
+        EndPaint(hWnd, &ps);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        POINT pt, sp;
+        int onX, p;
+        if (!o || !g_bVisible) return 0;
+        pt.x = GET_X_LPARAM(lp); pt.y = GET_Y_LPARAM(lp);
+        sp = pt; ClientToScreen(hWnd, &sp);
+        if (!o->tracking) {
+            TRACKMOUSEEVENT te = { sizeof(te), TME_LEAVE, hWnd, 0 };
+            TrackMouseEvent(&te);
+            o->tracking = 1;
+        }
+        if (sp.x == g_ptMouse.x && sp.y == g_ptMouse.y) return 0;   /* synthetic move when the panel appears */
+        g_ptMouse = sp;
+        p = HitTest(o, pt.x, pt.y, &onX);
+        SetHot(p, onX);
+        if (p >= 0) SetSel(p);            /* Windows keeps the selection outside the tiles */
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        if (o) o->tracking = 0;
+        if (g_bVisible) SetHot(-1, 0);
+        return 0;
+    case WM_MOUSEWHEEL:
+        if (g_bVisible && g_cTile > 0)
+            SetSel(GET_WHEEL_DELTA_WPARAM(wp) < 0 ? (g_iSelected + 1) % g_cTile : (g_iSelected - 1 + g_cTile) % g_cTile);
+        return 0;
+    case WM_LBUTTONDOWN:
+        if (o && g_bVisible) {
+            g_pressP = HitTest(o, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), &g_pressX);
+            SetCapture(hWnd);
+        }
+        return 0;
+    case WM_LBUTTONUP:
+        if (GetCapture() == hWnd) ReleaseCapture();
+        if (o && g_bVisible && g_pressP >= 0) {
+            int onX, p = HitTest(o, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), &onX);
+            if (p == g_pressP && onX == g_pressX) {
+                if (onX) ActionOnTile(p, ACT_CLOSE);
+                else { g_iSelected = p; HideSwitcher(1); }
+            }
+        }
+        g_pressP = -1;
+        return 0;
+    case WM_MBUTTONUP:
+        if (o && g_bVisible) {
+            int onX, p = HitTest(o, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), &onX);
+            if (p >= 0) ActionOnTile(p, ACT_CLOSE);
+        }
+        return 0;
+    case WM_RBUTTONUP:
+        if (o && g_bVisible) {
+            int onX, p = HitTest(o, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), &onX);
+            TileMenu(hWnd, p);
+        }
+        return 0;
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_DPICHANGED: return 0;
+    }
+    return DefWindowProcW(hWnd, msg, wp, lp);
+}
+
+/* ---- keyboard hook (own thread: the hook must answer within the system timeout) ---- */
+static UINT KeyChar(UINT vk)
+{
+    HKL hkl = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), NULL));
+    UINT c = MapVirtualKeyExW(vk, MAPVK_VK_TO_CHAR, hkl);
+    return (c & 0x80000000u) ? 0 : c;
+}
+
+static LRESULT CALLBACK LLKeyboardProc(int code, WPARAM wp, LPARAM lp)
+{
+    const KBDLLHOOKSTRUCT* k = (const KBDLLHOOKSTRUCT*)lp;
+    UINT vk;
+    int isAlt, ctx;
+    if (code != HC_ACTION || g_cfg.paused) return CallNextHookEx(NULL, code, wp, lp);
+    if ((k->flags & LLKHF_INJECTED) && k->dwExtraInfo == HK_MAGIC) return CallNextHookEx(NULL, code, wp, lp);
+    vk = k->vkCode;
+    isAlt = vk == VK_LMENU || vk == VK_RMENU || vk == VK_MENU;
+    ctx = (g_hkActive || g_hkVis) != 0;               /* panel open: own the keyboard (Alt or tray) */
+
+    if (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) {
+        int shift = GetAsyncKeyState(VK_SHIFT) < 0;
+        int ctrl = GetAsyncKeyState(VK_CONTROL) < 0;
+        if (isAlt) g_hkAlt = 1;
+        if (vk == VK_TAB && ((k->flags & LLKHF_ALTDOWN) || ctx) && !ctrl) {
+            InterlockedExchange(&g_hkActive, 1);
+            PostMessageW(g_hMsgWnd, WM_APP_HOTKEY, shift, 0);
+            return 1;
+        }
+        if (ctx) {
+            if (vk == VK_ESCAPE) {
+                if (!g_hkMenu) g_hkActive = 0;     /* with a menu open Esc only closes the menu */
+                PostMessageW(g_hMsgWnd, WM_APP_HIDE, 0, 0);
+                return 1;
+            }
+            if (g_hkMenu) return CallNextHookEx(NULL, code, wp, lp);
+            if (vk == VK_RETURN) { g_hkActive = 0; PostMessageW(g_hMsgWnd, WM_APP_HIDE, 1, 0); return 1; }
+            if (vk == VK_RIGHT || vk == VK_DOWN || (vk == VK_TAB && !shift)) { PostMessageW(g_hMsgWnd, WM_APP_HOTKEY, 0, 0); return 1; }
+            if (vk == VK_LEFT || vk == VK_UP || (vk == VK_TAB && shift))     { PostMessageW(g_hMsgWnd, WM_APP_HOTKEY, 1, 0); return 1; }
+            if (vk == VK_DELETE || vk == VK_F4) { PostMessageW(g_hMsgWnd, WM_APP_ACTION, ACT_CLOSE, 0); return 1; }
+            if (vk == VK_F5) { PostMessageW(g_hMsgWnd, WM_APP_ACTION, ACT_MIN, 0); return 1; }
+            if (vk == VK_F6) { PostMessageW(g_hMsgWnd, WM_APP_ACTION, ACT_MAX, 0); return 1; }
+            if (vk == VK_F9) { PostMessageW(g_hMsgWnd, WM_APP_ACTION, ACT_ENDTASK, 0); return 1; }
+            if (!g_hkSearch && ((vk >= '1' && vk <= '9') || (vk >= VK_NUMPAD1 && vk <= VK_NUMPAD9))) {
+                g_hkActive = 0;
+                PostMessageW(g_hMsgWnd, WM_APP_JUMP, vk <= '9' ? vk - '1' : vk - VK_NUMPAD1, 0);
+                return 1;
+            }
+            if (vk == VK_BACK) { PostMessageW(g_hMsgWnd, WM_APP_SEARCH, VK_BACK, 0); return 1; }
+            if (!ctrl && !(k->flags & LLKHF_ALTDOWN) &&
+                (vk == VK_SPACE || (vk >= 0x30 && vk <= 0x5A) || (vk >= 0x60 && vk <= 0x6F) || (vk >= 0xBA && vk <= 0xE2))) {
+                UINT c = KeyChar(vk);
+                if (c >= 0x20) {
+                    g_hkSearch = 1;
+                    PostMessageW(g_hMsgWnd, WM_APP_SEARCH, c, 0);
+                    return 1;
+                }
+            }
+        }
+    } else if (wp == WM_KEYUP || wp == WM_SYSKEYUP) {
+        if (isAlt) {
+            g_hkAlt = 0;
+            if ((g_hkActive || g_hkVis) && !g_hkMenu) {
+                g_hkActive = 0;
+                PostMessageW(g_hMsgWnd, WM_APP_HIDE, 1, 0);
+                return 1;      /* commit: swallow the up (no bare Alt tap in the app behind);
+                                  the UI thread repairs the system key state after the switch */
+            }
+        }
+    }
+    return CallNextHookEx(NULL, code, wp, lp);
+}
+
+/* watchdog, every 500 ms on the hook thread; reconciles the hook with physical reality:
+   - Alt physically up but the hook still believes it down: the Alt-up was missed (another hook
+     ate it, or UIPI hid it while an elevated window had focus) — commit now.
+   - Alt physically down but never reported: Windows silently removed the hook — reinstall it. */
+static BYTE g_altMiss;
+
+static void AltWatchdog(void)
+{
+    int down, seen;
+    if (g_cfg.paused) return;
+    down = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+    seen = g_hkAlt != 0;
+    if (down == seen) { g_altMiss = 0; return; }
+    if (!down && seen) {
+        g_altMiss = 0;
+        g_hkAlt = 0;
+        if ((g_hkActive || g_hkVis) && !g_hkMenu) {
+            g_hkActive = 0;
+            PostMessageW(g_hMsgWnd, WM_APP_HIDE, 1, 0);
+        }
+        return;
+    }
+    if (++g_altMiss < 2) return;                      /* debounce input-queue races */
+    g_altMiss = 0;
+    if (g_hHook) UnhookWindowsHookEx(g_hHook);
+    g_hHook = SetWindowsHookExW(WH_KEYBOARD_LL, LLKeyboardProc, g_hInst, 0);
+}
+
+static DWORD WINAPI HookThread(LPVOID ev)
+{
+    MSG msg;
+    PeekMessageW(&msg, NULL, WM_USER, WM_USER, PM_NOREMOVE);   /* create the message queue */
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    g_hHook = SetWindowsHookExW(WH_KEYBOARD_LL, LLKeyboardProc, g_hInst, 0);
+    SetEvent((HANDLE)ev);
+    if (!g_hHook) return 1;
+    SetTimer(NULL, TM_ALTCHK, 500, NULL);             /* thread timer: drives AltWatchdog */
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (msg.message == WM_TIMER && msg.wParam == TM_ALTCHK) { AltWatchdog(); continue; }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    KillTimer(NULL, TM_ALTCHK);
+    UnhookWindowsHookEx(g_hHook);
+    g_hHook = NULL;
+    return 0;
+}
+
+static void InstallHook(void)
+{
+    HANDLE ev;
+    if (g_hHookThread) return;
+    ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_hHookThread = CreateThread(NULL, 0, HookThread, ev, 0, &g_dwHookTid);
+    if (g_hHookThread) WaitForSingleObject(ev, 3000);
+    CloseHandle(ev);
+}
+
+static void UninstallHook(void)
+{
+    if (!g_hHookThread) return;
+    PostThreadMessageW(g_dwHookTid, WM_QUIT, 0, 0);
+    WaitForSingleObject(g_hHookThread, 2000);
+    CloseHandle(g_hHookThread);
+    g_hHookThread = NULL;
+}
+
+/* ---- dialogs ---- */
+static void ShowAbout(HWND owner)
+{
+    DialogBoxParamW(g_hInst, MAKEINTRESOURCEW(IDD_ABOUTBOX), owner, AboutProc, 0);
+}
+
+/* Visual C++ toolset that built this binary (compile-time) */
+#if defined(_MSC_VER)
+#if _MSC_VER >= 1950
+#define VS_NAME L"Visual Studio 2026"
+#elif _MSC_VER >= 1930
+#define VS_NAME L"Visual Studio 2022"
+#elif _MSC_VER >= 1920
+#define VS_NAME L"Visual Studio 2019"
+#elif _MSC_VER >= 1910
+#define VS_NAME L"Visual Studio 2017"
+#else
+#define VS_NAME L"Visual Studio 2015"
+#endif
+#endif
+
+static void AboutText(HWND h)
+{
+    static const WCHAR built[] = W1(__DATE__) L" " W1(__TIME__);
+    WCHAR b[256], host[96] = L"", os[96], cc[128];
+    USHORT pm = 0, nm = 0;
+    OSVERSIONINFOW vi = { sizeof(vi) };
+    PFN_IsWow64Process2 pIW2 = (PFN_IsWow64Process2)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "IsWow64Process2");
+    PFN_RtlGetVersion pRGV = (PFN_RtlGetVersion)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+
+    if (pIW2 && pIW2(GetCurrentProcess(), &pm, &nm)) {
+        if (nm == IMAGE_FILE_MACHINE_ARM64 && lstrcmpW(APP_ARCH, L"ARM64")) wsprintfW(host, L" (%s)", Tr(L"emulated on ARM64"));
+        else if (pm != IMAGE_FILE_MACHINE_UNKNOWN) wsprintfW(host, L" (%s)", Tr(L"32-bit on 64-bit Windows"));
+    }
+    wsprintfW(b, L"%s %s \x2014 %s%s", Tr(L"Version"), APP_VERSION, APP_ARCH, host);
+    SetDlgItemTextW(h, IDC_ABOUT_VER, b);
+    SetDlgItemTextW(h, IDC_ABOUT_DESC, Tr(L"Compact Alt-Tab task switcher"));
+    wsprintfW(b, L"Copyright \xA9 %s %s", APP_YEAR, APP_AUTHOR);
+    SetDlgItemTextW(h, IDC_ABOUT_COPY, b);
+    if (pRGV && pRGV(&vi) == 0)
+        wsprintfW(os, L"Windows %d (build %lu)", vi.dwBuildNumber >= 22000 ? 11 : vi.dwMajorVersion, vi.dwBuildNumber);
+    else lstrcpyW(os, L"Windows");
+#if defined(_MSC_VER)
+    wsprintfW(cc, L"Microsoft Visual C++ %d.%02d.%05d (%s)", _MSC_VER / 100, _MSC_VER % 100, _MSC_FULL_VER % 100000, VS_NAME);
+#else
+    lstrcpyW(cc, W1(__VERSION__));
+#endif
+    wsprintfW(b, L"%s: %s\r\n%s: %s", Tr(L"Built"), built, Tr(L"Running on"), os);
+    SetDlgItemTextW(h, IDC_ABOUT_SYS, b);
+    wsprintfW(b, L"%s: %s", Tr(L"Compiler"), cc);
+    SetDlgItemTextW(h, IDC_ABOUT_CC, b);
+}
+
+static INT_PTR CALLBACK AboutProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    static HFONT hf;
+    (void)lp;
+    if (msg == WM_INITDIALOG) {
+        LOGFONTW lf;
+        LangDialog(h);
+        AboutText(h);
+        GetObjectW((HFONT)SendMessageW(h, WM_GETFONT, 0, 0), sizeof(lf), &lf);
+        lf.lfWeight = FW_BOLD; lf.lfHeight = lf.lfHeight * 3 / 2;
+        hf = CreateFontIndirectW(&lf);
+        SendDlgItemMessageW(h, IDC_ABOUT_TITLE, WM_SETFONT, (WPARAM)hf, TRUE);
+        return TRUE;
+    }
+    if (msg == WM_DESTROY) { if (hf) { DeleteObject(hf); hf = NULL; } return FALSE; }
+    if (msg == WM_COMMAND && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)) { EndDialog(h, 0); return TRUE; }
+    return FALSE;
+}
+
+static void OpenPreferences(HWND owner)
+{
+    DialogBoxParamW(g_hInst, MAKEINTRESOURCEW(IDD_PREFERENCES), owner, PrefsProc, 0);
+}
+
+static WCHAR s_codes[MAX_LANGS][8];
+static int   s_nCodes;
+
+static void PrefsFillLang(HWND hDlg)
+{
+    HWND cb = GetDlgItem(hDlg, IDC_PREF_LANG);
+    int i, sel = 0;
+    static const struct { LPCWSTR code, label; } names[] = {
+        { L"es", L"Espa\xF1ol (es)" }, { L"fr", L"Fran\xE7" L"ais (fr)" }, { L"de", L"Deutsch (de)" },
+        { L"it", L"Italiano (it)" }, { L"pt", L"Portugu\xEAs (pt)" }, { L"ru", L"\x420\x443\x441\x441\x43A\x438\x439 (ru)" },
+        { L"ja", L"\x65E5\x672C\x8A9E (ja)" }, { L"zh", L"\x4E2D\x6587 (zh)" } };
+    SendMessageW(cb, CB_RESETCONTENT, 0, 0);
+    SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)Tr(L"Auto"));
+    SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)Tr(L"English (Builtin)"));
+    LangListCatalogs(s_codes, &s_nCodes);
+    if (!lstrcmpiW(g_cfg.lang, L"en")) sel = 1;
+    for (i = 0; i < s_nCodes; i++) {
+        LPCWSTR lab = s_codes[i];
+        int k, idx;
+        for (k = 0; k < (int)ARRAYSIZE(names); k++) if (!lstrcmpiW(s_codes[i], names[k].code)) { lab = names[k].label; break; }
+        idx = (int)SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)lab);
+        SendMessageW(cb, CB_SETITEMDATA, idx, i);
+        if (!lstrcmpiW(g_cfg.lang, s_codes[i])) sel = idx;
+    }
+    SendMessageW(cb, CB_SETCURSEL, sel, 0);
+}
+
+static INT_PTR CALLBACK PrefsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    (void)lp;
+    if (msg == WM_INITDIALOG) {
+        CheckRadioButton(h, IDC_PREF_SHOWALL, IDC_PREF_SHOWACTIVE, g_cfg.showOnAllMonitors ? IDC_PREF_SHOWALL : IDC_PREF_SHOWACTIVE);
+        CheckRadioButton(h, IDC_PREF_CURSOR, IDC_PREF_FOREGROUND, g_cfg.activeIsCursor ? IDC_PREF_CURSOR : IDC_PREF_FOREGROUND);
+        CheckDlgButton(h, IDC_PREF_ONLYTHIS, g_cfg.onlyOnThisMonitor ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(h, IDC_PREF_STARTUP, IsAutostart() ? BST_CHECKED : BST_UNCHECKED);
+        CheckRadioButton(h, IDC_PREF_BG_SEETHRU, IDC_PREF_BG_SOLID, IDC_PREF_BG_SEETHRU + g_cfg.background);
+        CheckRadioButton(h, IDC_PREF_CLR_FOLLOW, IDC_PREF_CLR_LIGHT, IDC_PREF_CLR_FOLLOW + g_cfg.colours);
+        CheckDlgButton(h, IDC_PREF_UPDATES, g_cfg.updates ? BST_CHECKED : BST_UNCHECKED);
+        PrefsFillLang(h);
+        LangDialog(h);
+        return TRUE;
+    }
+    if (msg == WM_COMMAND) {
+        if (LOWORD(wp) == IDOK) {
+            HWND cb = GetDlgItem(h, IDC_PREF_LANG);
+            int sel = (int)SendMessageW(cb, CB_GETCURSEL, 0, 0), st;
+            g_cfg.showOnAllMonitors = IsDlgButtonChecked(h, IDC_PREF_SHOWALL) == BST_CHECKED;
+            g_cfg.activeIsCursor    = IsDlgButtonChecked(h, IDC_PREF_CURSOR) == BST_CHECKED;
+            g_cfg.onlyOnThisMonitor = IsDlgButtonChecked(h, IDC_PREF_ONLYTHIS) == BST_CHECKED;
+            g_cfg.background = IsDlgButtonChecked(h, IDC_PREF_BG_BLUR) == BST_CHECKED ? 1
+                             : IsDlgButtonChecked(h, IDC_PREF_BG_SOLID) == BST_CHECKED ? 2 : 0;
+            g_cfg.colours = IsDlgButtonChecked(h, IDC_PREF_CLR_DARK) == BST_CHECKED ? 1
+                          : IsDlgButtonChecked(h, IDC_PREF_CLR_LIGHT) == BST_CHECKED ? 2 : 0;
+            g_cfg.updates = IsDlgButtonChecked(h, IDC_PREF_UPDATES) == BST_CHECKED;
+            st = IsDlgButtonChecked(h, IDC_PREF_STARTUP) == BST_CHECKED;
+            if (st != IsAutostart()) ApplyAutostart(st);
+            if (sel <= 0) lstrcpyW(g_cfg.lang, L"auto");
+            else if (sel == 1) lstrcpyW(g_cfg.lang, L"en");
+            else {
+                int i = (int)SendMessageW(cb, CB_GETITEMDATA, sel, 0);
+                lstrcpynW(g_cfg.lang, s_codes[i < s_nCodes ? i : 0], 16);
+            }
+            SaveSettings(); LangReload();
+            g_themeDirty = 1;
+            DestroyOverlayWindows();                  /* recreated with the new background mode */
+            EndDialog(h, 1); return TRUE;
+        }
+        if (LOWORD(wp) == IDCANCEL) { EndDialog(h, 0); return TRUE; }
+        if (LOWORD(wp) == IDC_PREF_CHECKNOW) UpdStart(1);
+    }
+    return FALSE;
+}
+
+/* ---- message window ---- */
+static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == g_uTaskbarCreated && g_bTray) { TrayRemove(); TrayAdd(); return 0; }
+    if (msg == WM_SETTINGCHANGE && lp && !lstrcmpiW((LPCWSTR)lp, L"ImmersiveColorSet")) { g_themeDirty = 1; return 0; }
+    switch (msg) {
+    case WM_APP_TRAY:
+        if (lp == WM_LBUTTONDBLCLK) { OpenPreferences(hWnd); return 0; }
+        if (lp == WM_RBUTTONUP || lp == WM_LBUTTONUP) {
+            POINT pt; HMENU m = CreatePopupMenu();
+            GetCursorPos(&pt);
+            AppendMenuW(m, MF_STRING, ID_OPEN, Tr(L"Open..."));
+            AppendMenuW(m, MF_STRING, ID_PREFS, Tr(L"Settings..."));
+            AppendMenuW(m, MF_STRING, ID_ABOUT, Tr(L"About 4Tab"));
+            AppendMenuW(m, MF_STRING, ID_UPDATE, Tr(L"Check for updates..."));
+            AppendMenuW(m, MF_STRING | (g_cfg.paused ? MF_CHECKED : 0), ID_PAUSE, Tr(L"Pause 4Tab"));
+            AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+            AppendMenuW(m, MF_STRING, ID_EXIT, Tr(L"Exit"));
+            SetMenuDefaultItem(m, ID_OPEN, FALSE);     /* bold: opens the Alt-Tab panel */
+            SetForegroundWindow(hWnd);
+            TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hWnd, NULL);
+            DestroyMenu(m);
+            PostMessageW(hWnd, WM_NULL, 0, 0);
+        }
+        return 0;
+    case WM_APP_HOTKEY: ShowSwitcher((int)wp, 0); return 0;
+    case WM_APP_HIDE:
+        if (wp == 0 && g_hkMenu) { EndMenu(); return 0; }
+        HideSwitcher((int)wp);
+        return 0;
+    case WM_APP_ACTION:
+        if (g_bVisible) ActionOnTile(g_iSelected, (int)wp);
+        return 0;
+    case WM_APP_JUMP:
+        if (g_bVisible && (int)wp < g_cTile) { g_iSelected = (int)wp; HideSwitcher(1); }
+        else HideSwitcher(0);
+        return 0;
+    case WM_APP_UPDATEDONE:
+        UpdNoteCheckDone((int)lp == 1);
+        if (g_szUpdResult[0]) {
+            WCHAR b[512];
+            wsprintfW(b, Tr(g_szUpdResult), g_szUpdVer);
+            if ((int)wp == 2) MessageBoxW(hWnd, b, APP_NAME, MB_OK | MB_ICONINFORMATION);
+            else if (g_szUpdVer[0]) TrayBalloon(b, APP_NAME);   /* auto: only real news surfaces */
+        }
+        return 0;
+    case WM_APP_SEARCH:
+        if (!g_bVisible) return 0;
+        if (wp == VK_BACK) {
+            int n = lstrlenW(g_szSearch);
+            if (n) g_szSearch[n - 1] = 0;
+        } else {
+            int n = lstrlenW(g_szSearch);
+            if (n < MAX_SEARCH - 1) {                 /* StrStrIW matches case-insensitively */
+                g_szSearch[n] = (WCHAR)wp;
+                g_szSearch[n + 1] = 0;
+            }
+        }
+        g_hkSearch = g_szSearch[0] != 0;
+        RebuildTiles();
+        g_iSelected = g_cTile ? 0 : -1;
+        g_iHot = -1; g_bHotX = 0;
+        RelayoutAll();
+        return 0;
+    case WM_APP_ASYNC: {
+        int p, nd = 0;
+        static int dirtyP[MAX_WINDOWS];
+        if (g_bShuttingDown) return 0;
+        if (!g_bVisible) {
+            FastCollect();                            /* structural refresh on the UI thread */
+            return 0;
+        }
+        if (g_szSearch[0]) {                          /* a retitled window may match or stop matching */
+            RebuildTiles();
+            if (g_iSelected >= g_cTile) g_iSelected = g_cTile ? g_cTile - 1 : -1;
+            RelayoutAll();
+            return 0;
+        }
+        EnterCriticalSection(&g_csWin);
+        for (p = 0; p < g_cTile; p++)
+            if (g_win[g_tile[p]].dirty) { g_win[g_tile[p]].dirty = 0; dirtyP[nd++] = p; }
+        LeaveCriticalSection(&g_csWin);
+        if (nd) {
+            EnterCriticalSection(&g_csWin);
+            RepaintTiles(dirtyP, nd);                 /* one blit per overlay for all dirty tiles */
+            LeaveCriticalSection(&g_csWin);
+        }
+        return 0;
+    }
+    case WM_TIMER:
+        if (wp == TM_POLL) {
+            if (g_bVisible && !g_hkMenu) {
+                if (g_bAltShown && (!(GetAsyncKeyState(VK_MENU) & 0x8000) || !g_hkAlt)) {
+                    g_hkAlt = 0;
+                    HideSwitcher(1);                  /* safety net: release Alt always commits */
+                } else if (!g_bAltShown) {
+                    HWND fg = GetForegroundWindow();
+                    if (fg && fg != g_hFgAtShow) HideSwitcher(0);   /* tray panel: click-away dismisses */
+                }
+            }
+        } else if (wp == TM_REFRESH) {
+            if (--g_nRefresh <= 0) KillTimer(hWnd, TM_REFRESH);
+            RefreshList();
+        }
+        return 0;
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case ID_OPEN:  ShowSwitcher(0, 1); break;
+        case ID_EXIT:  DestroyWindow(hWnd); break;
+        case ID_PREFS: OpenPreferences(hWnd); break;
+        case ID_ABOUT: ShowAbout(hWnd); break;
+        case ID_UPDATE: UpdStart(1); break;
+        case ID_PAUSE:
+            g_cfg.paused = !g_cfg.paused;
+            if (g_cfg.paused && g_bVisible) HideSwitcher(0);
+            break;
+        }
+        return 0;
+    case WM_DESTROY:
+        g_bShuttingDown = 1;
+        StopCollector();
+        UninstallHook();
+        HideSwitcher(0);
+        DestroyOverlayWindows();          /* also unregisters the thumbnails */
+        DeleteTheme();
+        TrayRemove(); SaveSettings();
+        DeleteCriticalSection(&g_csWin);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hWnd, msg, wp, lp);
+}
+
+int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmd, int show)
+{
+    HANDLE mx;
+    WNDCLASSEXW wc = { sizeof(wc) }, wo = { sizeof(wo) }, wb = { sizeof(wb) };
+    MSG msg;
+    (void)hp; (void)cmd; (void)show;
+    g_hInst = hi;
+
+    mx = CreateMutexW(NULL, TRUE, L"Global\\4Tab_SingleInstance");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) { if (mx) CloseHandle(mx); return 0; }
+
+    UpdApplyStaged();                                 /* swap a staged update before anything reads it */
+
+    pSwitchToThisWindow = (PFN_SwitchToThisWindow)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SwitchToThisWindow");
+    pSetWCA = (PFN_SetWCA)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute");
+    pSHGetPropStore = (PFN_SHGetPropStore)GetProcAddress(GetModuleHandleW(L"shell32.dll"), "SHGetPropertyStoreForWindow");
+
+    BuildIniPath(); LoadSettings(); LangReload();
+    if (g_cfg.startWithWindows && !IsAutostart()) ApplyAutostart(1);
+    g_brKey = CreateSolidBrush(KEY_COLOR);
+    InitializeCriticalSection(&g_csWin);
+
+    wc.lpfnWndProc = MsgWndProc; wc.hInstance = hi; wc.lpszClassName = APP_CLASS;
+    wc.hIcon = LoadIconW(hi, MAKEINTRESOURCEW(IDI_4TAB));
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    RegisterClassExW(&wc);
+
+    wo.lpfnWndProc = OverlayProc; wo.hInstance = hi; wo.lpszClassName = APP_OVERLAY;
+    wo.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    RegisterClassExW(&wo);
+
+    wb.lpfnWndProc = BackdropProc; wb.hInstance = hi; wb.lpszClassName = APP_BACKDROP;
+    wb.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    RegisterClassExW(&wb);
+
+    g_uTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    g_hMsgWnd = CreateWindowExW(0, APP_CLASS, APP_NAME, WS_OVERLAPPED, 0, 0, 0, 0, HWND_MESSAGE, NULL, hi, NULL);
+    if (!g_hMsgWnd) { DeleteCriticalSection(&g_csWin); return 1; }
+
+    TrayAdd(); InstallHook(); StartCollector();
+    SetEvent(g_hColWake);                             /* prime the window cache for the first show */
+    UpdSetNotifyWindow(g_hMsgWnd);
+    if (UpdSwappedThisStart()) {
+        WCHAR b[128];
+        wsprintfW(b, Tr(L"4Tab updated to %s."), UpdSwappedVer());
+        TrayBalloon(b, APP_NAME);
+    }
+    if (UpdAutoDue()) UpdStart(0);                    /* throttled background check */
+
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    UninstallHook(); TrayRemove();
+    if (g_brKey) DeleteObject(g_brKey);
+    if (mx) { ReleaseMutex(mx); CloseHandle(mx); }
+    return (int)msg.wParam;
+}

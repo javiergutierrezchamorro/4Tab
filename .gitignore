@@ -1,0 +1,16 @@
+## Visual Studio
+.vs/
+*.user
+*.suo
+[Dd]ebug/
+[Rr]elease/
+x64/
+ARM64/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.exe
+*.zip
+!4Tab.ico

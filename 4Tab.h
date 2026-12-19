@@ -1,0 +1,108 @@
+/* 4Tab.h — Build 1.44 */
+#ifndef _4TAB_H_
+#define _4TAB_H_
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include <windows.h>
+#include <windowsx.h>
+#include <shellapi.h>
+#include <shlwapi.h>
+#include <shellscalingapi.h>
+#include <dwmapi.h>
+#include <wchar.h>
+#include <shobjidl.h>                /* IShellItem / IShellItemImageFactory: Store app icons */
+#include <propsys.h>                 /* IPropertyStore: the Store apps' AppUserModelID */
+
+#include "resource.h"
+
+#define APP_NAME        L"4Tab"
+#define APP_VERSION     L"1.44"
+#define APP_AUTHOR      L"Javier Gutierrez Chamorro"
+#define APP_YEAR        L"2026"
+#define APP_CLASS       L"4TabMsgWnd"
+#define APP_OVERLAY     L"4TabOverlay"
+#define APP_BACKDROP    L"4TabBackdrop"
+#define INI_NAME        L"4Tab.ini"
+
+#define MAX_WINDOWS     256
+#define MAX_MONITORS    16
+#define MAX_TITLE       256
+#define MAX_SEARCH      128
+#define MAX_TR          256
+#define MAX_LANGS       32
+
+/* Windows 11 Alt-Tab geometry, in device-independent pixels (96 dpi = 1.0).
+   Measured on a 150 % Windows 11 capture: tile 477x307 px, header 49 px, gap 32 px,
+   header icon ~30 px and title text ~24 px — 20 dp and -15 at 96 dpi. */
+#define TILE_W_D        318
+#define TILE_H_D        205
+#define HDR_H_D         33
+#define GAP_D           21
+#define MARGIN_X_D      46
+#define MARGIN_Y_D      11
+#define CORNER_D        8
+#define ICON_D          20
+#define ICON_X_D        12
+#define TEXT_X_D        40
+#define THUMB_INSET_D   3
+#define THUMB_FALLBACK_D 48        /* centred icon when DWM gives no thumbnail */
+#define RING_GAP_D      4
+#define RING_DARK_D     2
+#define RING_W_D        3
+#define STRIP_D         40
+#define EMPTY_W_D       360
+#define EMPTY_H_D       80
+#define PANEL_MAX_W_PCT 84
+#define PANEL_MAX_H_PCT 74
+
+#define WM_APP_TRAY     (WM_APP + 1)
+#define WM_APP_HOTKEY   (WM_APP + 2)   /* wParam: 1 = backwards */
+#define WM_APP_HIDE     (WM_APP + 4)   /* wParam: 1 = switch to the selection */
+#define WM_APP_SEARCH   (WM_APP + 5)   /* wParam: character, or VK_BACK */
+#define WM_APP_ACTION   (WM_APP + 6)   /* wParam: ACT_* on the selected tile */
+#define WM_APP_JUMP     (WM_APP + 7)   /* wParam: 0-based tile to switch to */
+#define WM_APP_ASYNC    (WM_APP + 9)   /* collector thread published new data */
+                                  /* (WM_APP + 10) = WM_APP_UPDATEDONE, see 4TabUpdate.h */
+
+#define ACT_CLOSE       1
+#define ACT_MIN         2
+#define ACT_MAX         3
+#define ACT_ENDTASK     4
+
+typedef struct {
+    int   showOnAllMonitors;
+    int   activeIsCursor;
+    int   onlyOnThisMonitor;
+    int   startWithWindows;
+    int   paused;
+    int   background;   /* 0 see-through, 1 blurred (acrylic), 2 solid */
+    int   colours;      /* 0 follow Windows, 1 dark, 2 light */
+    int   updates;      /* check GitHub for a newer build in the background */
+    WCHAR lang[16];
+} Settings;
+
+typedef struct {
+    HWND   hwnd;
+    HMONITOR hMon;
+    DWORD  pid;
+    HICON  icon;                      /* real icon (collector thread), borrowed or owned */
+    HICON  clsIcon;                   /* message-free class icon: shown until icon arrives */
+    BYTE   ownIcon;                   /* icon is ours (Store apps): destroy on replacement */
+    BYTE   exeTried;                  /* exe name is fetched once per entry */
+    BYTE   haveTitle;                 /* title fetch settled: 1 = settled or blocked (UIPI) */
+    BYTE   haveIcon;
+    BYTE   dirty;                     /* collector changed a field: repaint the tile */
+    WCHAR  title[MAX_TITLE];
+    WCHAR  exe[64];
+    HTHUMBNAIL thumbs[MAX_MONITORS];  /* one DWM thumbnail per overlay slot */
+} WinInfo;
+
+typedef struct { WCHAR eng[128]; WCHAR tr[256]; } TrPair;
+
+#endif

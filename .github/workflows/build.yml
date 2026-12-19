@@ -1,0 +1,154 @@
+# 4Tab — CI: three Windows targets (x86 / x64 / ARM64), UPX, 7-Zip release.
+# No miniz. No vendoring steps.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: x86
+            exe: 4Tab32.exe
+          - platform: x64
+            exe: 4Tab64.exe
+          - platform: ARM64
+            exe: 4TabA64.exe
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Update the Visual Studio toolset (best effort)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $setup = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\setup.exe"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -property installationPath
+          if (-not $vsPath) { throw "no Visual Studio instance found" }
+          Push-Location $env:RUNNER_TEMP
+          & $setup update --installPath $vsPath --quiet --norestart
+          $rc = $LASTEXITCODE
+          Pop-Location
+          if ($rc -eq 0 -or $rc -eq 3010) { Write-Host "VS toolset updated (exit $rc)" }
+          else { Write-Warning "VS update exit $rc — building with the image toolset" }
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build ${{ matrix.platform }} (Release)
+        run: msbuild 4Tab.sln /m /p:Configuration=Release /p:Platform=${{ matrix.platform }}
+
+      - name: Install the latest UPX
+        id: upx
+        shell: pwsh
+        run: |
+          $headers = @{ 'User-Agent' = '4Tab-CI' }
+          if ($env:GITHUB_TOKEN) { $headers['Authorization'] = "Bearer $env:GITHUB_TOKEN" }
+          $rel = Invoke-RestMethod 'https://api.github.com/repos/upx/upx/releases/latest' -Headers $headers
+          $asset = $rel.assets | Where-Object { $_.name -match 'upx-.*-win64\.zip$' } | Select-Object -First 1
+          if (-not $asset) { throw "UPX win64 zip not found" }
+          $zip = "$env:RUNNER_TEMP\upx.zip"
+          Invoke-WebRequest $asset.browser_download_url -OutFile $zip
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\upx" -Force
+          $upx = Get-ChildItem "$env:RUNNER_TEMP\upx" -Recurse -Filter upx.exe | Select-Object -First 1
+          if (-not $upx) { throw "upx.exe not found after extract" }
+          echo "upx=$($upx.FullName)" >> $env:GITHUB_OUTPUT
+          & $upx.FullName --version
+
+      - name: Pack executable with UPX
+        shell: pwsh
+        run: |
+          $built = if ('${{ matrix.platform }}' -eq 'x86') { 'Release\4Tab.exe' }
+                   elseif ('${{ matrix.platform }}' -eq 'x64') { 'x64\Release\4Tab.exe' }
+                   else { 'ARM64\Release\4Tab.exe' }
+          if (-not (Test-Path $built)) { throw "Built exe missing: $built" }
+          Copy-Item $built '${{ matrix.exe }}'
+          & '${{ steps.upx.outputs.upx }}' --ultra-brute --no-lzma --overlay=strip '${{ matrix.exe }}'
+          if ($LASTEXITCODE -ne 0) { Write-Warning "UPX exit $LASTEXITCODE — shipping uncompressed" }
+
+      - name: Install the latest 7-Zip
+        id: seven
+        shell: pwsh
+        run: |
+          $headers = @{ 'User-Agent' = '4Tab-CI' }
+          if ($env:GITHUB_TOKEN) { $headers['Authorization'] = "Bearer $env:GITHUB_TOKEN" }
+          $rel = Invoke-RestMethod 'https://api.github.com/repos/ip7z/7zip/releases/latest' -Headers $headers
+          $asset = $rel.assets | Where-Object { $_.name -match '7z.*-x64\.exe$' -or $_.name -match '7z.*-x64\.msi$' } | Select-Object -First 1
+          if (-not $asset) {
+            # fallback: chocolatey
+            choco install 7zip -y
+            echo "seven=7z" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          $installer = "$env:RUNNER_TEMP\$($asset.name)"
+          Invoke-WebRequest $asset.browser_download_url -OutFile $installer
+          if ($installer -like '*.msi') {
+            Start-Process msiexec.exe -ArgumentList "/i `"$installer`" /qn" -Wait
+          } else {
+            Start-Process $installer -ArgumentList '/S' -Wait
+          }
+          $seven = @(
+            "${env:ProgramFiles}\7-Zip\7z.exe",
+            "${env:ProgramFiles(x86)}\7-Zip\7z.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $seven) { $seven = '7z' }
+          echo "seven=$seven" >> $env:GITHUB_OUTPUT
+
+      - name: Make the distribution ZIP
+        id: pack
+        shell: pwsh
+        run: |
+          $name = '4Tab-${{ matrix.platform }}.zip'
+          $files = @('${{ matrix.exe }}', '4Tab.ini', 'README.md', 'LICENSE') + (Get-ChildItem '4Tab-*.ini' -ErrorAction SilentlyContinue | ForEach-Object Name)
+          & '${{ steps.seven.outputs.seven }}' a -tzip -mx=9 -mfb=258 -mm=Deflate $name @files
+          if ($LASTEXITCODE -ne 0) { throw "7z failed" }
+          echo "archive=$name" >> $env:GITHUB_OUTPUT
+          Get-Item $name | Format-List Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 4Tab-${{ matrix.platform }}
+          path: ${{ steps.pack.outputs.archive }}
+
+  release:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Collect the three archives
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: dist
+
+      - name: Publish continuous release (push to main)
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: continuous
+          name: Continuous build
+          body: |
+            Auto-built from the latest commit on `main`.
+            Commit: ${{ github.sha }}
+          files: dist/*.zip
+          prerelease: true
+          make_latest: 'false'
+
+      - name: Publish versioned release (tag v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          make_latest: 'true'

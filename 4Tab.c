@@ -1,4 +1,4 @@
-/* 4Tab — Build 1.60
+/* 4Tab — Build 1.64
    Windows 11 look (panel sized to its tiles, large thumbnails, close button on rollover),
    keyboard hook on the UI thread + 500 ms watchdog, cached icons/fonts/theme,
    double-buffered partial repaints painted immediately (no round-trip through the queue).
@@ -33,7 +33,7 @@
    presses dim every monitor except a circle around the cursor, which zooms in, follows the
    mouse, and ends at the first key press or mouse click. An 8 ms timer drives continuous
    tracking via TM_FMMTRACK on the message window; only the changed band of the texture is rewritten.
-   Build 1.60: tray dialogs no longer need a real Alt press (no synthetic Alt; LockSetForeground
+   Build 1.64: tray dialogs no longer need a real Alt press (no synthetic Alt; LockSetForeground
    + brief TOPMOST; owner=NULL); FMM circle moves again; chrome-before-thumbs show path;
    updater fails fast offline. Keys 1-9, mouse wheel, min/max/close/end-task. */
 
@@ -200,7 +200,7 @@ static INT_PTR CALLBACK AboutProc(HWND, UINT, WPARAM, LPARAM);
 static INT_PTR CALLBACK PrefsProc(HWND, UINT, WPARAM, LPARAM);
 static void HideSwitcher(int doSwitch);
 static void RelayoutAll(void);
-static void ShowSwitcher(int reverse, int forcePanel);
+static void ShowSwitcher(int dir, int forcePanel);
 static void RenderFull(const Overlay* o);
 
 /* Scale a design-pixel length by the monitor DPI. MulDiv's 64-bit intermediate is not needed:
@@ -342,25 +342,48 @@ static void SaveSettings(void)
 }
 
 #define RUN_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+#define STARTUP_APPROVED_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+
+/* Task Manager can disable a Run entry via StartupApproved (odd first byte = off) while leaving
+   the Run value in place — treat that as "not starting with Windows", like OmniTab. */
+static void ClearStartupApproved(void)
+{
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, STARTUP_APPROVED_KEY, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
+        RegDeleteValueW(k, APP_NAME);
+        RegCloseKey(k);
+    }
+}
 
 static int IsAutostart(void)
 {
-    DWORD cb = 0;
-    return RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, APP_NAME, RRF_RT_REG_SZ, NULL, NULL, &cb) == ERROR_SUCCESS;
+    BYTE buf[16];
+    DWORD cb = 0, cbBuf = sizeof(buf);
+    if (RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, APP_NAME, RRF_RT_REG_SZ, NULL, NULL, &cb) != ERROR_SUCCESS)
+        return 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, STARTUP_APPROVED_KEY, APP_NAME, RRF_RT_REG_BINARY, NULL, buf, &cbBuf) == ERROR_SUCCESS
+        && cbBuf >= 1 && (buf[0] & 1))
+        return 0;                                     /* odd first byte: disabled in Task Manager */
+    return 1;
 }
 
 static void ApplyAutostart(int on)
 {
     HKEY k;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE, &k)) return;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return;
     if (on) {
         WCHAR path[MAX_PATH + 2];
         path[0] = L'"';
         GetModuleFileNameW(NULL, path + 1, MAX_PATH);
         lstrcatW(path, L"\"");
         RegSetValueExW(k, APP_NAME, 0, REG_SZ, (BYTE*)path, (DWORD)((lstrlenW(path) + 1) * sizeof(WCHAR)));
-    } else RegDeleteValueW(k, APP_NAME);
-    RegCloseKey(k);
+        RegCloseKey(k);
+        ClearStartupApproved();                       /* re-enable if Task Manager had disabled it */
+    } else {
+        RegDeleteValueW(k, APP_NAME);
+        RegCloseKey(k);
+        ClearStartupApproved();
+    }
     g_cfg.startWithWindows = on;
     SaveSettings();
 }
@@ -1350,19 +1373,26 @@ static int CreateOverlayWindows(Overlay* o)
     DwmSetWindowAttribute(o->hBack, K_DWM_TRANSITIONS, &off, sizeof(off));
     DwmSetWindowAttribute(o->hFront, K_DWM_TRANSITIONS, &off, sizeof(off));
     DwmSetWindowAttribute(o->hBack, K_DWM_CORNER, &round, sizeof(round));
-    o->backKind = g_cfg.background == 0 ? 0 : 1;
-    if (g_cfg.background == 0) SetLayeredWindowAttributes(o->hBack, 0, 235, LWA_ALPHA);
-    else if (g_cfg.background == 1) {
+    /* background: 0 see-through (layered alpha), 1 blurred acrylic (OmniTab-style), 2 solid opaque */
+    if (g_cfg.background == 0) {
+        SetLayeredWindowAttributes(o->hBack, 0, 235, LWA_ALPHA);
+        o->backKind = 0;
+    } else if (g_cfg.background == 1) {
         MARGINS m = { -1, -1, -1, -1 };
-        int t = 3;
+        int acrylic = 3;                              /* DWMSBT_TRANSIENTWINDOW = Acrylic */
         DwmExtendFrameIntoClientArea(o->hBack, &m);
-        if (SUCCEEDED(DwmSetWindowAttribute(o->hBack, K_DWM_BACKDROP, &t, sizeof(t)))) o->backKind = 2;
-        else if (pSetWCA) o->backKind = 3;
+        if (SUCCEEDED(DwmSetWindowAttribute(o->hBack, K_DWM_BACKDROP, &acrylic, sizeof(acrylic))))
+            o->backKind = 2;
+        else if (pSetWCA) o->backKind = 3;            /* AccentPolicy blur fallback (Win10) */
         else {
             SetWindowLongPtrW(o->hBack, GWL_EXSTYLE, GetWindowLongPtrW(o->hBack, GWL_EXSTYLE) | WS_EX_LAYERED);
             SetLayeredWindowAttributes(o->hBack, 0, 235, LWA_ALPHA);
             o->backKind = 0;
         }
+    } else {
+        int none = 1;                                 /* DWMSBT_NONE — no mica/acrylic under solid fill */
+        DwmSetWindowAttribute(o->hBack, K_DWM_BACKDROP, &none, sizeof(none));
+        o->backKind = 1;
     }
     return 1;
 }
@@ -1387,16 +1417,21 @@ static void DestroyOverlayWindows(void)
 /* per-show backdrop tweaks that depend on the theme */
 static void PrepareBackdrop(Overlay* o)
 {
+    if (!o->hBack) return;
     if (o->backKind == 2) {
         BOOL dark = !g_th.light;
         DwmSetWindowAttribute(o->hBack, K_DWM_DARK, &dark, sizeof(dark));
+        /* Acrylic often needs an NC activate pulse before the first show (OmniTab does this) */
+        SendMessageW(o->hBack, WM_NCACTIVATE, TRUE, 0);
     } else if (o->backKind == 3) {
-        ACCENTPOLICY ap = { 4, 2, 0xCC000000u | g_th.panel, 0 };
+        ACCENTPOLICY ap = { 4, 2, 0xCC000000u | (g_th.panel & 0xFFFFFFu), 0 };
         WCADATA d = { 19, &ap, sizeof(ap) };
-        pSetWCA(o->hBack, &d);
+        if (pSetWCA) pSetWCA(o->hBack, &d);
     }
 }
 
+/* paint + place + show the chrome. Thumbnails are a second pass (RevealAllThumbs) so every
+   monitor's panel is on screen before any DwmRegisterThumbnail cost — OmniTab's Prepare/Reveal. */
 static void LayoutOverlay(Overlay* o)
 {
     int p, j, strip = g_szSearch[0] ? Sc(STRIP_D, o->dpi) : 0;
@@ -1422,8 +1457,6 @@ static void LayoutOverlay(Overlay* o)
     px = o->rcWork.left + (workW - o->L.pw) / 2;
     py = o->rcWork.top + (workH - o->L.ph) / 2;
     EnsureBackbuffer(o);
-    /* chrome first (OmniTab Prepare/Reveal split): paint + place + show, THEN live thumbnails.
-       The user sees the panel in the same frame the key is handled; DWM previews fill in after. */
     EnterCriticalSection(&g_csWin);
     RenderFull(o);
     LeaveCriticalSection(&g_csWin);
@@ -1433,13 +1466,19 @@ static void LayoutOverlay(Overlay* o)
     SetWindowPos(o->hFront, HWND_TOPMOST, px, py, o->L.pw, o->L.ph,
         SWP_NOACTIVATE | SWP_NOCOPYBITS | show);
     BltOverlay(o, NULL);
-    UpdateThumbs(o);
+}
+
+static void RevealAllThumbs(void)
+{
+    int i;
+    for (i = 0; i < g_cOv; i++) UpdateThumbs(&g_ov[i]);
 }
 
 static void RelayoutAll(void)
 {
     int i;
     for (i = 0; i < g_cOv; i++) LayoutOverlay(&g_ov[i]);
+    if (g_bVisible) RevealAllThumbs();
 }
 
 /* elevated (UIPI-blocked) or not-yet-fetched titles fall back to the exe name */
@@ -1604,8 +1643,7 @@ static void RepaintTiles(const int* ps, int n)
     }
 }
 
-/* hover and selection change together on a mouse move: one critical-section pass and one blit
-   per overlay for up to four tiles instead of two passes */
+/* hover and selection change together: one CS pass, one blit per overlay for up to four tiles */
 static void SetHotSel(int hot, int onX, int sel)
 {
     int ps[4], n = 0, i, j;
@@ -1613,7 +1651,7 @@ static void SetHotSel(int hot, int onX, int sel)
     if (hot != oldHot || onX != g_bHotX) { g_iHot = hot; g_bHotX = onX; ps[n++] = oldHot; ps[n++] = hot; }
     if (sel != oldSel) { g_iSelected = sel; ps[n++] = oldSel; ps[n++] = sel; }
     if (!n) return;
-    for (i = 1; i < n; i++)                           /* repaint each tile once */
+    for (i = 1; i < n; i++)
         for (j = 0; j < i; j++) if (ps[j] == ps[i]) { ps[i] = -1; break; }
     EnterCriticalSection(&g_csWin);
     RepaintTiles(ps, n);
@@ -1621,6 +1659,34 @@ static void SetHotSel(int hot, int onX, int sel)
 }
 
 static void SetSel(int p) { SetHotSel(g_iHot, g_bHotX, p); }
+
+/* dir: 0 next, 1 prev, 2 down (same column), 3 up — grid columns from the overlay that holds the selection */
+static int MoveSelection(int dir)
+{
+    int m, j, cols, cnt, rows, col, row, nj;
+    const Overlay* o = NULL;
+    if (g_cTile <= 0 || g_iSelected < 0) return 0;
+    if (dir <= 1)
+        return dir == 0 ? (g_iSelected + 1) % g_cTile : (g_iSelected - 1 + g_cTile) % g_cTile;
+    for (m = 0; m < g_cOv; m++)
+        if (g_ov[m].jOf[g_iSelected] >= 0) { o = &g_ov[m]; break; }
+    if (!o || o->cnt <= 0)
+        return dir == 2 ? (g_iSelected + 1) % g_cTile : (g_iSelected - 1 + g_cTile) % g_cTile;
+    j = o->jOf[g_iSelected];
+    cols = o->L.cols > 0 ? o->L.cols : 1;
+    cnt = o->cnt;
+    rows = (cnt + cols - 1) / cols;
+    col = j % cols;
+    row = j / cols;
+    if (dir == 2) { if (++row >= rows) row = 0; }
+    else          { if (--row < 0) row = rows - 1; }
+    nj = row * cols + col;
+    if (nj >= cnt) {
+        nj = col;
+        while (nj + cols < cnt) nj += cols;
+    }
+    return o->list[nj];
+}
 
 static int HitTest(const Overlay* o, int x, int y, int* onX)
 {
@@ -1811,14 +1877,15 @@ static void TileMenu(HWND owner, int p)
 }
 
 /* ---- switcher ---- */
-static void ShowSwitcher(int reverse, int forcePanel)
+/* dir: 0 = next/Tab, 1 = prev/Shift+Tab, 2 = ↓ row, 3 = ↑ row. forcePanel: open even on a quick tap. */
+static void ShowSwitcher(int dir, int forcePanel)
 {
     int m, n;
     if (g_cfg.paused) return;
     if (g_bVisible) {
         if (g_hkMenu) EndMenu();                      /* another Tab closes an open context menu */
         if (!g_cTile) return;
-        SetSel(reverse ? (g_iSelected - 1 + g_cTile) % g_cTile : (g_iSelected + 1) % g_cTile);
+        SetSel(MoveSelection(dir));
         return;
     }
     g_szSearch[0] = 0; g_hkSearch = 0; g_iHot = -1; g_bHotX = 0;
@@ -1838,7 +1905,7 @@ static void ShowSwitcher(int reverse, int forcePanel)
     RebuildTiles();
     if (!g_cWin) { g_hkActive = 0; return; }
     n = g_cTile;
-    g_iSelected = n > 1 ? (reverse ? n - 1 : 1) : (n ? 0 : -1);
+    g_iSelected = n > 1 ? (dir == 1 ? n - 1 : 1) : (n ? 0 : -1);
     /* quick tap: switch without ever showing the panel. The hook's belief (g_hkAlt) is checked
        too: it saw the Alt-up even if the system key state has not caught up yet. */
     if (!forcePanel && n && (!(GetAsyncKeyState(VK_MENU) & 0x8000) || !g_hkAlt)) {
@@ -1863,9 +1930,10 @@ static void ShowSwitcher(int reverse, int forcePanel)
         g_cOv++;
     }
     if (!g_cOv) { g_hkVis = 0; g_bVisible = 0; g_hkActive = 0; g_bAltShown = 0; return; }
-    /* LayoutOverlay paints chrome, shows the windows, THEN attaches live DWM previews */
+    /* all chrome first (every monitor), then one pass of live DWM previews */
     for (m = 0; m < g_cOv; m++) LayoutOverlay(&g_ov[m]);
-    SetEvent(g_hColWake);                             /* icons (and the titles the kernel left blank) are completed asynchronously */
+    RevealAllThumbs();
+    SetEvent(g_hColWake);                             /* icons/titles complete asynchronously */
     GetCursorPos(&g_ptMouse);
     SetTimer(g_hMsgWnd, TM_POLL, 30, NULL);
 }
@@ -2393,8 +2461,12 @@ static LRESULT CALLBACK LLKeyboardProc(int code, WPARAM wp, LPARAM lp)
     if (g_hkMenu) return CallNextHookEx(NULL, code, wp, lp);
     if (vk == VK_RETURN) { g_hkActive = 0; PostMessageW(g_hMsgWnd, WM_APP_HIDE, 1, 0); return 1; }
     if (vk == VK_RIGHT || vk == VK_DOWN || vk == VK_LEFT || vk == VK_UP || vk == VK_TAB) {
-        int back = vk == VK_LEFT || vk == VK_UP || (vk == VK_TAB && GetAsyncKeyState(VK_SHIFT) < 0);
-        PostMessageW(g_hMsgWnd, WM_APP_HOTKEY, back, 0);
+        int d = 0;                                    /* 0 next, 1 prev, 2 down, 3 up */
+        if (vk == VK_LEFT) d = 1;
+        else if (vk == VK_DOWN) d = 2;
+        else if (vk == VK_UP) d = 3;
+        else if (vk == VK_TAB && GetAsyncKeyState(VK_SHIFT) < 0) d = 1;
+        PostMessageW(g_hMsgWnd, WM_APP_HOTKEY, d, 0);
         return 1;
     }
     if (vk == VK_DELETE || vk == VK_F4) { PostMessageW(g_hMsgWnd, WM_APP_ACTION, ACT_CLOSE, 0); return 1; }
@@ -2757,7 +2829,9 @@ static INT_PTR CALLBACK PrefsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             g_cfg.replaceWinTab = IsDlgButtonChecked(h, IDC_PREF_WINTAB) == BST_CHECKED;
             if (!g_cfg.findMouse) { FmmHide(); FmmFree(); }   /* a just-disabled spotlight leaves the screen and memory */
             st = IsDlgButtonChecked(h, IDC_PREF_STARTUP) == BST_CHECKED;
+            /* always reconcile Run + StartupApproved with the checkbox (not only when they differ) */
             if (st != IsAutostart()) ApplyAutostart(st);
+            else { g_cfg.startWithWindows = st; }     /* keep INI in sync even if registry already matches */
             if (sel <= 0) lstrcpyW(g_cfg.lang, L"auto");
             else if (sel == 1) lstrcpyW(g_cfg.lang, L"en");
             else {
@@ -2765,8 +2839,8 @@ static INT_PTR CALLBACK PrefsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 lstrcpynW(g_cfg.lang, s_codes[i < s_nCodes ? i : 0], 16);
             }
             SaveSettings(); LangReload();
-            g_themeDirty = 1;
-            if (g_cfg.background != oldBg) DestroyOverlayWindows();   /* recreated with the new background mode */
+            g_themeDirty = 1;                         /* colours / theme apply on next show */
+            if (g_cfg.background != oldBg) DestroyOverlayWindows(); /* recreate layered vs acrylic vs solid */
             PostMessageW(g_hMsgWnd, WM_APP_WARM, 0, 0);
             EndDialog(h, 1); return TRUE;
         }
@@ -2852,7 +2926,12 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         if (wp == SPI_SETHIGHCONTRAST || (lp && !lstrcmpiW((LPCWSTR)lp, L"ImmersiveColorSet"))) g_themeDirty = 1;
         return 0;
     }
-    if (msg == WM_DISPLAYCHANGE) { g_monDirty = 1; return 0; }
+    if (msg == WM_DISPLAYCHANGE) {
+        g_monDirty = 1;
+        if (g_bVisible) HideSwitcher(0);              /* OmniTab: drop the panel on topology change */
+        PostMessageW(hWnd, WM_APP_WARM, 0, 0);        /* rebuild monitor slots / fonts when idle */
+        return 0;
+    }
     if (msg == WM_THEMECHANGED || msg == WM_SYSCOLORCHANGE || msg == WM_DWMCOLORIZATIONCOLORCHANGED) { g_themeDirty = 1; return 0; }
     switch (msg) {
     case WM_APP_TRAY:
@@ -3040,7 +3119,9 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmd, int show)
     pGetAumidProc = (PFN_GetAppUserModelId)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetApplicationUserModelId");
 
     BuildIniPath(); LoadSettings(); LangReload();
-    if (g_cfg.startWithWindows && !IsAutostart()) ApplyAutostart(1);
+    /* reconcile Run + StartupApproved with the INI preference (Task Manager may have disabled us) */
+    if (g_cfg.startWithWindows != IsAutostart())
+        ApplyAutostart(g_cfg.startWithWindows);
     g_brKey = CreateSolidBrush(KEY_COLOR);
     InitializeCriticalSection(&g_csWin);
 

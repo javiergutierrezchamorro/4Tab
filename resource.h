@@ -39,5 +39,7 @@
 #define IDC_PREF_CHECKNOW       1133
 #define IDC_PREF_FMM            1134
 #define IDC_PREF_LASTCHECK      1135
+#define IDC_PREF_HOVER          1136
+#define IDC_PREF_WINTAB         1137
 
 #endif

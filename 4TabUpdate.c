@@ -1,4 +1,4 @@
-/* 4TabUpdate.c — background self-update (Build 1.49)
+/* 4TabUpdate.c — background self-update (Build 1.58)
    ---------------------------------------------------------------------------------------
    4More's tested update mechanics, ported to 4Tab's C. One fetch, one verdict, one staging:
 
@@ -17,7 +17,7 @@
    the raw DEFLATE decoder and the VERSIONINFO walk are free of Win32 calls, so they can
    be exercised verbatim by an off-platform harness against real archives and PEs.
 
-   Network: WinHTTP, 15 s timeouts per phase, a 16 MB body cap, and a 7-day throttle
+   Network: WinHTTP, fail-fast timeouts (3/5/10 s), a 4 MB body cap, and a 7-day throttle
    (the last successful answer is stamped into the INI; a failed fetch burns no day).
    winhttp.dll is delay-loaded in the .vcxproj, so a start that never checks does not
    even map it.
@@ -47,8 +47,8 @@
 #define UPD_HOST        L"github.com"
 #define UPD_ZIPPATH     L"/javiergutierrezchamorro/4Tab/releases/download/continuous/4Tab-" UPD_ARCH L".zip"
 #define UPD_UA          L"4Tab"
-#define UPD_TIMEOUT_MS  15000
-#define UPD_CAP         (16u * 1024u * 1024u)        /* whole-ZIP cap: the release zips are ~100 KB */
+#define UPD_TIMEOUT_MS  10000                        /* connect/send/receive; fail fast when offline */
+#define UPD_CAP         (4u * 1024u * 1024u)         /* whole-ZIP cap: release zips are ~100 KB */
 #define UPD_THROTTLE    (7LL * 86400LL)              /* one real fetch per week at most */
 
 /* ============================================================================================
@@ -568,16 +568,18 @@ static LPCWSTR UpdIniPath(void)
     return szIni;
 }
 
-/* one GET of the release ZIP, capped; FALSE = no answer (offline, 404, ...) */
+/* one GET of the release ZIP for this arch only (~100 KB). FALSE = offline / 404 / etc.
+   Resolve fails fast (3 s); the body is the only payload — no API JSON round-trip. */
 static BOOL UpdFetch(BYTE** ppBody, DWORD* pcbBody)
 {
-    DWORD status = 0, used = 0, cap = 64 * 1024;
+    DWORD status = 0, used = 0, cap = 256 * 1024;      /* release zips land well under this */
     BYTE* body = NULL;
     HINTERNET hSess, hConn, hReq = NULL;
     *ppBody = NULL; *pcbBody = 0;
     hSess = WinHttpOpen(UPD_UA, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSess) return FALSE;
-    WinHttpSetTimeouts(hSess, UPD_TIMEOUT_MS, UPD_TIMEOUT_MS, UPD_TIMEOUT_MS, UPD_TIMEOUT_MS);
+    /* resolve 3s / connect 5s / send+recv 10s: offline machines return in a few seconds */
+    WinHttpSetTimeouts(hSess, 3000, 5000, UPD_TIMEOUT_MS, UPD_TIMEOUT_MS);
     hConn = WinHttpConnect(hSess, UPD_HOST, INTERNET_DEFAULT_HTTPS_PORT, 0);
     if (hConn) hReq = WinHttpOpenRequest(hConn, L"GET", UPD_ZIPPATH, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
     if (!hReq || !WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
@@ -586,7 +588,7 @@ static BOOL UpdFetch(BYTE** ppBody, DWORD* pcbBody)
     {
         DWORD len = sizeof(status);
         if (!WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, NULL, &status, &len, NULL) || status != 200)
-            goto fail;                                  /* one number; the body is never parsed */
+            goto fail;                                  /* one number; the body is never parsed as text */
     }
     body = (BYTE*)malloc(cap);
     if (!body) goto fail;
@@ -594,7 +596,7 @@ static BOOL UpdFetch(BYTE** ppBody, DWORD* pcbBody)
         DWORD avail, got;
         if (used == cap) {
             BYTE* bigger;
-            if (cap >= UPD_CAP) break;                  /* capped: that is all we take */
+            if (cap >= UPD_CAP) break;
             bigger = (BYTE*)realloc(body, cap < UPD_CAP / 2 ? cap * 2 : UPD_CAP);
             if (!bigger) break;
             body = bigger;

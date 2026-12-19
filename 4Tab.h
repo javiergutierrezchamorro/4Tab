@@ -1,4 +1,4 @@
-/* 4Tab.h — Build 1.49 */
+/* 4Tab.h — Build 1.60 */
 #ifndef _4TAB_H_
 #define _4TAB_H_
 
@@ -22,7 +22,7 @@
 #include "resource.h"
 
 #define APP_NAME        L"4Tab"
-#define APP_VERSION     L"1.49"
+#define APP_VERSION     L"1.60"
 #define APP_AUTHOR      L"Javier Gutierrez Chamorro"
 #define APP_YEAR        L"2026"
 #define APP_CLASS       L"4TabMsgWnd"
@@ -73,6 +73,7 @@
 #define WM_APP_FMM      (WM_APP + 8)   /* Find My Mouse: wParam 1 = show, 0 = hide */
 #define WM_APP_ASYNC    (WM_APP + 9)   /* collector thread published new data; wParam: 1 = fields changed, 2 = the window set changed */
                                   /* (WM_APP + 10) = WM_APP_UPDATEDONE, see 4TabUpdate.h */
+#define WM_APP_FORCEFG  (WM_APP + 40) /* activate a tray dialog after it is shown (optional) */
 
 #define ACT_CLOSE       1
 #define ACT_MIN         2
@@ -89,6 +90,8 @@ typedef struct {
     int   colours;      /* 0 follow Windows, 1 dark, 2 light */
     int   updates;      /* check GitHub for a newer build in the background */
     int   findMouse;    /* Find My Mouse: double left-Ctrl spotlight (off by default) */
+    int   selectOnHover;/* select the tile under the pointer (Windows 11 behaviour, on by default) */
+    int   replaceWinTab;/* intercept Win+Tab and show 4Tab instead of Task View (on by default) */
     WCHAR lang[16];
 } Settings;
 

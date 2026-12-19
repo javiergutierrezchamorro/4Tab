@@ -1,4 +1,4 @@
-# 4Tab — The Compact, Lightning-Fast Task Switcher for Windows 11
+# 4Tab — The Compact, Lightning-Fast Task Switcher for Windows 11 (and 10)
 
 **4Tab** is a feather-light **Alt-Tab Task Switcher** (ALT Switcher) for Windows 11 and
 Windows 10, written in pure C. It replicates the exact Windows 11 Alt-Tab layout — same

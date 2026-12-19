@@ -1,4 +1,4 @@
-/* 4Tab — Build 1.64
+/* 4Tab — Build 1.65
    Windows 11 look (panel sized to its tiles, large thumbnails, close button on rollover),
    keyboard hook on the UI thread + 500 ms watchdog, cached icons/fonts/theme,
    double-buffered partial repaints painted immediately (no round-trip through the queue).
@@ -33,7 +33,7 @@
    presses dim every monitor except a circle around the cursor, which zooms in, follows the
    mouse, and ends at the first key press or mouse click. An 8 ms timer drives continuous
    tracking via TM_FMMTRACK on the message window; only the changed band of the texture is rewritten.
-   Build 1.64: tray dialogs no longer need a real Alt press (no synthetic Alt; LockSetForeground
+   Build 1.65: tray dialogs no longer need a real Alt press (no synthetic Alt; LockSetForeground
    + brief TOPMOST; owner=NULL); FMM circle moves again; chrome-before-thumbs show path;
    updater fails fast offline. Keys 1-9, mouse wheel, min/max/close/end-task. */
 
@@ -1113,7 +1113,10 @@ static void UpdateThumbs(Overlay* o)
 {
     BYTE on[MAX_WINDOWS];
     int s = (int)(o - g_ov), j, i;
-    int hdr = Sc(HDR_H_D, o->dpi), ins = Sc(THUMB_INSET_D, o->dpi);
+    int hdr, ins;
+    if (!o->hFront || o->cnt <= 0) return;
+    hdr = Sc(HDR_H_D, o->dpi);
+    ins = Sc(THUMB_INSET_D, o->dpi);
     ZeroMemory(on, sizeof(on));
     for (j = 0; j < o->cnt; j++) {
         int wi = g_tile[o->list[j]];
@@ -1574,6 +1577,7 @@ static void RenderFull(const Overlay* o)
     HDC hdc = o->hdc;
     RECT all = { 0, 0, o->bw, o->bh };
     int j, mx = Sc(MARGIN_X_D, o->dpi);
+    SetBkMode(hdc, TRANSPARENT);                      /* once for the whole panel (tiles inherit) */
     FillRect(hdc, &all, g_brKey);
     if (g_szSearch[0]) {
         WCHAR bar[MAX_SEARCH + 288];      /* the Tr() label can be long: never truncate the key */
@@ -1715,8 +1719,11 @@ static void WaitFront(HWND hwnd, int ms)
 {
     DWORD t0 = GetTickCount();
     int n = 0;
-    while (!IsInFront(hwnd) && GetTickCount() - t0 < (DWORD)ms)
-        Sleep(n++ < 16 ? 0 : 1);                      /* the switch usually lands within a few ms: Sleep(2) could burn a whole 15 ms tick */
+    if (IsInFront(hwnd)) return;
+    while (!IsInFront(hwnd) && GetTickCount() - t0 < (DWORD)ms) {
+        Sleep(n++ < 8 ? 0 : 1);                       /* yield first: most switches land in <5 ms */
+        if (n > 32) break;                            /* hard cap on iterations (ARM64 coarse timers) */
+    }
 }
 
 /* a synthetic Alt tap grants this process the right to SetForegroundWindow; both events carry
@@ -1773,19 +1780,16 @@ static void SwitchToWindow(HWND hwnd)
         /* 1) historical fast path */
         if (pSwitchToThisWindow) {
             pSwitchToThisWindow(hwnd, TRUE);
-            if (!IsInFront(hwnd)) WaitFront(hwnd, 60);
+            if (!IsInFront(hwnd)) WaitFront(hwnd, 40);
         }
-        /* 2) nudge the foreground lock away, then SetForegroundWindow. The synthetic Alt tap
-              is skipped while Alt is held down: injecting an up would break the user's own
-              held modifier (and with it the very next Alt+Tab). The click on our panel already
-              granted this process foreground rights; AttachThreadInput below covers the rest. */
+        /* 2) synthetic Alt only when Alt is not held; then SetForegroundWindow */
         if (!IsInFront(hwnd)) {
             if (!(GetAsyncKeyState(VK_MENU) & 0x8000)) SendAltTap();
             BringWindowToTop(hwnd);
             SetForegroundWindow(hwnd);
-            WaitFront(hwnd, 80);
+            WaitFront(hwnd, 50);
         }
-        /* 3) attach to the foreground thread's input queue (guarded against hung windows) */
+        /* 3) AttachThreadInput only as last resort (OmniTab: fallback only) */
         if (!IsInFront(hwnd)) {
             HWND fgw = GetForegroundWindow();
             DWORD fg = GetWindowThreadProcessId(fgw, NULL), us = GetCurrentThreadId();
@@ -1794,7 +1798,7 @@ static void SwitchToWindow(HWND hwnd)
                 BringWindowToTop(hwnd);
                 SetForegroundWindow(hwnd);
                 if (ok) AttachThreadInput(us, fg, FALSE);
-                WaitFront(hwnd, 50);
+                WaitFront(hwnd, 40);
             }
         }
         /* final guard: whatever raced the activation, a window that was maximized stays maximized */
@@ -1935,7 +1939,7 @@ static void ShowSwitcher(int dir, int forcePanel)
     RevealAllThumbs();
     SetEvent(g_hColWake);                             /* icons/titles complete asynchronously */
     GetCursorPos(&g_ptMouse);
-    SetTimer(g_hMsgWnd, TM_POLL, 30, NULL);
+    SetTimer(g_hMsgWnd, TM_POLL, 16, NULL);           /* ~60 Hz: Alt-up / click-away feel snappier than 30 ms */
 }
 
 static void HideSwitcher(int doSwitch)
@@ -1955,18 +1959,17 @@ static void HideSwitcher(int doSwitch)
     g_bAltShown = 0;
     g_hkVis = 0;
     g_hkActive = 0; g_hkSearch = 0;
-    for (i = 0; i < g_cOv; i++) {                     /* dismiss first: instant visual feedback,
-                                                         then do the (possibly slow) switch work */
+    for (i = 0; i < g_cOv; i++) {                     /* dismiss first: panel gone before any switch work */
         if (g_ov[i].hTip) SendMessageW(g_ov[i].hTip, TTM_POP, 0, 0);
         ShowWindow(g_ov[i].hFront, SW_HIDE);
         ShowWindow(g_ov[i].hBack, SW_HIDE);
     }
-    HideThumbs();                                     /* stop DWM compositing while parked; keep registrations */
-    if (doSwitch && g_iSelected >= 0 && g_iSelected < g_cTile) SwitchToWindow(g_win[g_tile[g_iSelected]].hwnd);
-    /* thumbnails stay registered: re-showing only flips fVisible + destination if needed */
+    HideThumbs();                                     /* park DWM thumbs; keep registrations warm */
+    if (doSwitch && g_iSelected >= 0 && g_iSelected < g_cTile)
+        SwitchToWindow(g_win[g_tile[g_iSelected]].hwnd);
     for (i = 0; i < g_cOv; i++) FreeBackbuffer(&g_ov[i], 0);
     g_szSearch[0] = 0; g_iHot = -1; g_bHotX = 0; g_pressP = -1;
-    RepairAltState();                                 /* Esc/abort paths also swallow the Alt-up */
+    RepairAltState();
 }
 
 /* ---- overlay window procedures ---- */
@@ -2333,8 +2336,7 @@ static void FmmShow(void)
     SetTimer(g_hMsgWnd, TM_FMMTRACK, FMM_TRACK_MS, NULL);
 }
 
-/* hide, then put the dim back over the last circle in the texture, so the next show only has to
-   carve one circle. The texture is freed after FMM_IDLE_MS unused. */
+/* dismiss first for perceived speed; free texture after FMM_IDLE_MS if unused */
 static void FmmHide(void)
 {
     RECT b;

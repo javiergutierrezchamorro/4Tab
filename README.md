@@ -14,6 +14,10 @@ One tiny native binary. **x86, x64 and ARM64.** No .NET, no runtime, no installe
 - **Powerful underneath**: type-to-search, per-monitor panels, window actions, Microsoft Store
   app icons, elevated-window support, a built-in updater and full keyboard control.
 
+
+<img width="1823" height="599" alt="image" src="https://github.com/user-attachments/assets/2eaa0e2a-3dd6-455f-8a5c-243b8eaf3b89" />
+
+
 ## Why 4Tab?
 
 Most window switchers force a choice: good-looking *or* fast. 4Tab refuses the trade-off.

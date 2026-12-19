@@ -1,4 +1,4 @@
-/* 4TabUpdate.c — background self-update (Build 1.44)
+/* 4TabUpdate.c — background self-update (Build 1.46)
    ---------------------------------------------------------------------------------------
    4More's tested update mechanics, ported to 4Tab's C. One fetch, one verdict, one staging:
 
@@ -57,10 +57,10 @@
    ============================================================================================ */
 typedef unsigned char  BYTE;
 typedef unsigned short WORD;
-typedef unsigned int   DWORD;
+typedef unsigned int   U32;    /* the portable core's 32-bit type; windows.h owns DWORD */
 
-static DWORD UpdRd16(const BYTE* p) { return (DWORD)p[0] | ((DWORD)p[1] << 8); }
-static DWORD UpdRd32(const BYTE* p) { return (DWORD)p[0] | ((DWORD)p[1] << 8) | ((DWORD)p[2] << 16) | ((DWORD)p[3] << 24); }
+static U32 UpdRd16(const BYTE* p) { return (U32)p[0] | ((U32)p[1] << 8); }
+static U32 UpdRd32(const BYTE* p) { return (U32)p[0] | ((U32)p[1] << 8) | ((U32)p[2] << 16) | ((U32)p[3] << 24); }
 
 static int UpdNameEq(const char* a, const char* b)      /* case-insensitive, ASCII */
 {
@@ -243,7 +243,7 @@ static int InfDynamic(Inf* s)
 {
     static const short ORDER[19] = { 16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15 };
     short lengths[286 + 30];
-    int nlen, ndist, ncode, index = 0, symbol, err;
+    int nlen, ndist, ncode, index = 0, symbol;
     Huff lit, dist;
     nlen  = InfBits(s, 5) + 257;
     ndist = InfBits(s, 5) + 1;
@@ -299,14 +299,14 @@ static int ZipInflate(const BYTE* src, size_t srclen, BYTE* dst, size_t dstlen)
 }
 
 /* ---- ZIP central-directory walk ---- */
-typedef struct { char name[64]; DWORD method, csize, usize, lho; } ZipEnt;
-typedef struct { const BYTE* p; size_t cb; DWORD n, i, left; const BYTE* cd; } ZipWalk;
+typedef struct { char name[64]; U32 method, csize, usize, lho; } ZipEnt;
+typedef struct { const BYTE* p; size_t cb; U32 n, i, left; const BYTE* cd; } ZipWalk;
 
 /* locate the end-of-central-directory record (comments can be up to 64 KB) */
 static int ZipOpen(ZipWalk* z, const BYTE* p, size_t cb)
 {
     long e, floor;
-    DWORD n, cdOff, cdSize;
+    U32 n, cdOff, cdSize;
     if (cb < 22) return 0;
     floor = cb > 66000 ? (long)(cb - 66000) : 0;
     for (e = (long)cb - 22; e >= floor; e--)
@@ -345,7 +345,7 @@ static int ZipNext(ZipWalk* z, ZipEnt* ent)
 }
 
 /* extract one member into a malloc'ed buffer; returns the byte count or 0 */
-static DWORD ZipExtract(const ZipWalk* z, const ZipEnt* ent, BYTE** out)
+static U32 ZipExtract(const ZipWalk* z, const ZipEnt* ent, BYTE** out)
 {
     const BYTE* c = z->p + ent->lho;
     const BYTE* data;
@@ -373,28 +373,28 @@ static DWORD ZipExtract(const ZipWalk* z, const ZipEnt* ent, BYTE** out)
 /* ---- VERSIONINFO straight from the PE (file layout: works on UPX output too) ---- */
 
 /* RVA -> file offset through the section table (raw bytes only); -1 = unmapped */
-static long UpdRvaToOff(const BYTE* pSec, WORD nSec, DWORD rva)
+static long UpdRvaToOff(const BYTE* pSec, WORD nSec, U32 rva)
 {
     WORD i;
     for (i = 0; i < nSec; i++) {
         const BYTE* s = pSec + (size_t)i * 40;
-        DWORD va = UpdRd32(s + 12), rsz = UpdRd32(s + 16);
+        U32 va = UpdRd32(s + 12), rsz = UpdRd32(s + 16);
         if (rsz && rva >= va && rva - va < rsz) return (long)(rva - va + UpdRd32(s + 20));
     }
     return -1;
 }
 
 /* quad -> "maj.min" (or "maj.min.rev.build" when the low words are set) */
-static void UpdVerText(DWORD hi, DWORD lo, WCHAR* psz, int cch)
+static void UpdVerText(U32 hi, U32 lo, WCHAR* psz, int cch)
 {
     WCHAR b[24], *p = b;
-    DWORD part[4];
+    U32 part[4];
     int i, k = 0;
     part[0] = hi >> 16; part[1] = hi & 0xFFFF; part[2] = lo >> 16; part[3] = lo & 0xFFFF;
     if (part[2] || part[3]) k = 4; else k = 2;
     for (i = 0; i < k; i++) {
         WCHAR num[8], *q = num;
-        DWORD v = part[i];
+        U32 v = part[i];
         if (i) *p++ = L'.';
         do { *q++ = (WCHAR)(L'0' + v % 10); v /= 10; } while (v);
         while (q > num) *p++ = *--q;
@@ -417,7 +417,7 @@ static int UpdWcsEq(const WCHAR* a, const WCHAR* b, int n)
 static int UpdVerFromMem(const BYTE* p, size_t cb, ULONGLONG* pqVer, WCHAR* pszText, int cchText)
 {
     static const WCHAR prodKey[] = L"ProductVersion";
-    DWORD lfanew, rvaRsrc, rva, offEnt;
+    U32 lfanew, rvaRsrc, rva, offEnt;
     const BYTE *pe, *dd, *sec, *v;
     WORD nSec, sizeOpt, magic, wLen, wValLen;
     size_t offDD;
@@ -479,7 +479,7 @@ static int UpdVerFromMem(const BYTE* p, size_t cb, ULONGLONG* pqVer, WCHAR* pszT
     v = p + oData;
     wLen = (WORD)UpdRd16(v);
     wValLen = (WORD)UpdRd16(v + 2);
-    if (wValLen < 52 || wLen < wValLen || (DWORD)wLen > UpdRd32(p + oLeaf + 4)) return 0;
+    if (wValLen < 52 || wLen < wValLen || (U32)wLen > UpdRd32(p + oLeaf + 4)) return 0;
     oSig = -1;
     for (o = 38; o + 4 <= wLen && o <= 56; o += 2)      /* tolerate a non-canonical pad */
         if (UpdRd32(v + o) == 0xFEEF04BDu) { oSig = o; break; }
@@ -498,7 +498,7 @@ static int UpdVerFromMem(const BYTE* p, size_t cb, ULONGLONG* pqVer, WCHAR* pszT
             while (j + k < cchBlob && k < cchText - 1 && blob[j + k]) k++;
             if (k > 0) UpdVerCopy(pszText, blob + j, k + 1);
         }
-        if (!pszText[0]) UpdVerText((DWORD)(*pqVer >> 32), (DWORD)*pqVer, pszText, cchText);
+        if (!pszText[0]) UpdVerText((U32)(*pqVer >> 32), (U32)*pqVer, pszText, cchText);
     }
     return 1;
 }
@@ -716,7 +716,7 @@ static int UpdStageBytes(const BYTE* p, DWORD cb, LPCWSTR dstNew, int bVerifyPe)
 static DWORD WINAPI UpdThreadProc(LPVOID pv)
 {
     int bManual = (int)(INT_PTR)pv != 0;
-    int answered = 0, staged = 0;
+    int answered = 0;
     BYTE *pZip = NULL, *pExe = NULL;
     DWORD cbZip = 0, cbExe = 0;
     ULONGLONG qLoc = 0, qRem = 0;
@@ -768,7 +768,6 @@ static DWORD WINAPI UpdThreadProc(LPVOID pv)
             }
             lstrcpynW(g_szUpdResult, L"New version %s downloaded. It is applied the next time 4Tab starts.", 512);
             lstrcpynW(g_szUpdVer, szVer, 32);
-            staged = 1;
         }
         free(pExe);
         free(pZip);
@@ -776,7 +775,6 @@ static DWORD WINAPI UpdThreadProc(LPVOID pv)
 
     if (s_upd.hNotify)
         PostMessageW(s_upd.hNotify, WM_APP_UPDATEDONE, (WPARAM)(bManual ? 2 : 1), (LPARAM)(answered ? 1 : 0));
-    (void)staged;
     return 0;
 }
 

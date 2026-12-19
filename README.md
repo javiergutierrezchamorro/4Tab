@@ -47,6 +47,12 @@ Most window switchers force a choice: good-looking *or* fast. 4Tab refuses the t
 - **Live DWM thumbnails** for every window, registered once and reused between shows; if DWM
   cannot deliver one, the app icon is drawn centred, exactly like Windows does.
 - **Type to search**: start typing to filter by title or program name; Enter switches, Esc
+- **Tile tooltips**: hover a tile to see the owning process — exe name and PID, current memory
+  usage, total CPU time and since when it has been running.
+- **Find My Mouse (optional, off by default)**: double-press left Ctrl and every monitor dims
+  except a spotlight circle around the cursor. The circle follows the mouse until you press any
+  key or click — the same behaviour as the PowerToys utility, implemented with one layered
+  window and a single pre-rendered texture, so tracking the mouse costs no repaint at all.
   cancels, Backspace edits.
 - **Multi-monitor**: show the panel on every monitor at once, or only on the active one — and
   optionally list only the windows that live on that monitor.
@@ -78,6 +84,7 @@ Most window switchers force a choice: good-looking *or* fast. 4Tab refuses the t
 | release Alt | Switch to the selected task (always, even mid-search) |
 | 1-9 | Jump to a tile |
 | Esc | Cancel |
+| Double left Ctrl | Find My Mouse spotlight (when enabled in Settings) |
 | Delete | Close the selected window |
 | F5 / F6 / F9 | Minimize / maximize / end task |
 | Mouse | Hover selects; click switches; ✕ closes; middle-click closes; right-click menu |
@@ -142,6 +149,7 @@ updater downloads.
 - Background: see-through / blurred (acrylic) / solid
 - Colours: follow Windows / dark / light
 - Check for updates (background, weekly throttle)
+- Find My Mouse: double left-Ctrl spotlight around the cursor (off by default)
 - Language: Auto / English / any catalogue beside the exe
 - Start with Windows
 - Pause 4Tab (gives Alt+Tab back to Windows)

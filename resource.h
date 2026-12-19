@@ -2,11 +2,9 @@
 #ifndef _RESOURCE_H_
 #define _RESOURCE_H_
 
-#define IDS_APP_TITLE           103
 #define IDD_ABOUTBOX            100
 #define IDD_PREFERENCES         101
 #define IDI_4TAB                107
-#define IDC_4TAB                109
 
 #define ID_ABOUT                40001
 #define ID_EXIT                 40002
@@ -39,5 +37,6 @@
 #define IDC_PREF_LANG_LABEL     1131
 #define IDC_PREF_UPDATES        1132
 #define IDC_PREF_CHECKNOW       1133
+#define IDC_PREF_FMM            1134
 
 #endif

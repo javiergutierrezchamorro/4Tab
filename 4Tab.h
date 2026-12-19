@@ -1,4 +1,4 @@
-/* 4Tab.h — Build 1.44 */
+/* 4Tab.h — Build 1.46 */
 #ifndef _4TAB_H_
 #define _4TAB_H_
 
@@ -22,12 +22,13 @@
 #include "resource.h"
 
 #define APP_NAME        L"4Tab"
-#define APP_VERSION     L"1.44"
+#define APP_VERSION     L"1.46"
 #define APP_AUTHOR      L"Javier Gutierrez Chamorro"
 #define APP_YEAR        L"2026"
 #define APP_CLASS       L"4TabMsgWnd"
 #define APP_OVERLAY     L"4TabOverlay"
 #define APP_BACKDROP    L"4TabBackdrop"
+#define APP_FMM         L"4TabSpotlight"
 #define INI_NAME        L"4Tab.ini"
 
 #define MAX_WINDOWS     256
@@ -67,7 +68,8 @@
 #define WM_APP_SEARCH   (WM_APP + 5)   /* wParam: character, or VK_BACK */
 #define WM_APP_ACTION   (WM_APP + 6)   /* wParam: ACT_* on the selected tile */
 #define WM_APP_JUMP     (WM_APP + 7)   /* wParam: 0-based tile to switch to */
-#define WM_APP_ASYNC    (WM_APP + 9)   /* collector thread published new data */
+#define WM_APP_FMM      (WM_APP + 8)   /* Find My Mouse: wParam 1 = show, 0 = hide */
+#define WM_APP_ASYNC    (WM_APP + 9)   /* collector thread published new data; wParam: 2 = the window set changed */
                                   /* (WM_APP + 10) = WM_APP_UPDATEDONE, see 4TabUpdate.h */
 
 #define ACT_CLOSE       1
@@ -84,6 +86,7 @@ typedef struct {
     int   background;   /* 0 see-through, 1 blurred (acrylic), 2 solid */
     int   colours;      /* 0 follow Windows, 1 dark, 2 light */
     int   updates;      /* check GitHub for a newer build in the background */
+    int   findMouse;    /* Find My Mouse: double left-Ctrl spotlight (off by default) */
     WCHAR lang[16];
 } Settings;
 

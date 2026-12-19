@@ -1,5 +1,5 @@
 @ECHO OFF
-REM 4Tab Build 1.44 - local packager (mirrors .github/workflows/build.yml)
+REM 4Tab Build 1.46 - local packager (mirrors .github/workflows/build.yml)
 REM No miniz. UPX --ultra-brute --no-lzma --overlay=strip + 7z ZIP at max Deflate.
 SET U=D:\FICHEROS\UTIL
 DEL /Q 4Tab32.exe 4Tab64.exe 4TabA64.exe 2>NUL
@@ -16,7 +16,6 @@ WHERE 7Z >NUL 2>NUL
 IF NOT ERRORLEVEL 1 (
   7Z a -tzip -mx=9 -mfb=258 -mm=Deflate 4Tab.zip 4Tab32.exe 4Tab64.exe 4TabA64.exe 4Tab.ini 4Tab-*.ini README.md LICENSE >NUL
 ) ELSE (
-  ECHO Build Release^|Win32, Release^|x64 and Release^|ARM64 first, then re-run.
-  ECHO 7-Zip not found on PATH — place the three exes and run 7z manually.
+  %U%\KZIP 4Tab.zip 4Tab32.exe 4Tab64.exe 4TabA64.exe 4Tab.ini 4Tab-*.ini README.md LICENSE
 )
 DIR 4Tab*.exe 4Tab.zip 2>NUL

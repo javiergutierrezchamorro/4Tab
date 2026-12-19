@@ -48,6 +48,7 @@ BEGIN
     COMBOBOX        IDC_PREF_LANG,84,156,200,120,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
     CONTROL         "Start with Windows",IDC_PREF_STARTUP,"Button",BS_AUTOCHECKBOX,20,175,150,12
     CONTROL         "Check for updates",IDC_PREF_UPDATES,"Button",BS_AUTOCHECKBOX,20,191,150,12
+    CONTROL         "Find My Mouse",IDC_PREF_FMM,"Button",BS_AUTOCHECKBOX,190,175,140,12
     PUSHBUTTON      "Check now",IDC_PREF_CHECKNOW,252,189,78,14
 
     DEFPUSHBUTTON   "OK",IDOK,232,224,50,14
@@ -55,8 +56,8 @@ BEGIN
 END
 
 1 VERSIONINFO
-FILEVERSION 1,4,4,0
-PRODUCTVERSION 1,4,4,0
+FILEVERSION 1,4,6,0
+PRODUCTVERSION 1,4,6,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -69,12 +70,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Javier Gutierrez Chamorro"
             VALUE "FileDescription", "4Tab - Alt-Tab task switcher"
-            VALUE "FileVersion", "1.44"
+            VALUE "FileVersion", "1.46"
             VALUE "InternalName", "4Tab"
             VALUE "LegalCopyright", "Copyright (c) 2026 Javier Gutierrez Chamorro (MIT)"
             VALUE "OriginalFilename", "4Tab.exe"
             VALUE "ProductName", "4Tab"
-            VALUE "ProductVersion", "1.44"
+            VALUE "ProductVersion", "1.46"
         END
     END
     BLOCK "VarFileInfo"

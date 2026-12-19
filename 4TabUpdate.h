@@ -1,4 +1,4 @@
-/* 4TabUpdate.h — background self-update (Build 1.44)
+/* 4TabUpdate.h — background self-update (Build 1.46)
    Port of 4More's proven update logic to 4Tab's C:
    - CHECK: one fetch of the continuous release ZIP for this architecture;
      the running EXE's Windows VERSIONINFO quad is compared against the one

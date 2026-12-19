@@ -1,25 +1,38 @@
-/* 4Tab — Build 1.44
+/* 4Tab — Build 1.46
    Windows 11 look (panel sized to its tiles, large thumbnails, close button on rollover),
    keyboard hook on its own thread + 500 ms watchdog, cached icons/fonts/theme,
    double-buffered partial repaints painted immediately (no round-trip through the queue).
    The window list is a persistent cache: a strictly message-free filter+snapshot runs at every
    show (hung or elevated UIPI apps can never delay the panel); titles and real icons are
    fetched only by the collector thread, which repaints the affected tiles when data arrives.
+   A tile's monitor is recomputed at every snapshot: MonitorFromWindow answers the parked
+   (-32000,-32000) frame for minimized windows, so for those the restore position decides —
+   a stale monitor once made the per-monitor filter drop groups of real windows.
+   Hovering a tile pops a tooltip with the owning process: exe name + PID, working set,
+   total CPU time, and the local start time with uptime (queried only while it shows).
    Store (UWP) apps answer the generic frame-host icon over WM_GETICON; their real icon is
    resolved from the window's AppUserModelID through the shell's AppsFolder, on the collector
    thread. Thumbnails get the Windows 11 hairline frame, and when DWM cannot deliver one the
    app icon is drawn centred instead.
    Committing a switch hides the panel first (instant feedback) and then repairs the system Alt
-   state with a synthetic Alt-up, so the keyboard can never get stuck on the switched-to app.
+   state with a synthetic Alt-up — only when our hook really swallowed one, so a commit made by
+   clicking a tile while Alt is still held leaves the modifier intact and the very next Tab
+   re-opens the panel exactly like Windows' own switcher.
    Releasing Alt always commits (hook, poll and watchdog all agree, each one sees the truth even
    if another link of the chain missed the event).
    Tray: Open... (default/bold, opens the panel), Preferences, About, Check for updates, Pause,
-   Exit. The updater (4TabUpdate.c) checks the GitHub continuous release in the background and
-   stages the new EXE and language INIs; they are swapped in before anything runs at next start.
+   Exit. While paused the tray icon shows desaturated and its tooltip says so. The updater
+   (4TabUpdate.c) checks the GitHub continuous release in the background and stages the new EXE
+   and language INIs; they are swapped in before anything runs at next start.
+   Find My Mouse (optional, off by default): PowerToys-style spotlight — double left-Ctrl dims
+   every monitor except a circle around the cursor, which follows the mouse until a key or
+   click lands.
    Keys 1-9, mouse wheel, min/max/close/end-task. */
 
 #include "4Tab.h"
 #include "4TabUpdate.h"
+#include <commctrl.h>                /* tile tooltips: TOOLTIPS_CLASS, TTN_GETDISPINFO */
+#include <psapi.h>                   /* K32GetProcessMemoryInfo: the tooltip's memory line */
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -99,6 +112,7 @@ typedef struct {
     BYTE  noThumb[MAX_WINDOWS]; /* DWM gave no thumbnail: draw the app icon centred */
     HDC hdc; HBITMAP hbm, hbmOld; int bw, bh;
     HFONT fTitle, fSmall, fSearch, fGlyph; int fontDpi;
+    HWND hTip; int tipTools;            /* one tooltip tool per tile, text via TTN_GETDISPINFO */
 } Overlay;
 
 typedef struct { HMONITOR hMon; RECT rcWork; int dpi; } MonInfo;
@@ -111,9 +125,10 @@ typedef struct {
 
 static HINSTANCE g_hInst;
 static HWND      g_hMsgWnd;
-static Settings  g_cfg = { 0, 1, 1, 0, 0, 0, 0, 1, L"" };
+static Settings  g_cfg = { 0, 1, 1, 0, 0, 0, 0, 1, 0, L"" };
 static WCHAR     g_szIniPath[MAX_PATH], g_szExeDir[MAX_PATH];
 static NOTIFYICONDATAW g_nid;
+static HICON     g_hIconNrm, g_hIconGray;   /* tray icon and its desaturated paused twin */
 static int       g_bTray;
 static UINT      g_uTaskbarCreated;
 static PFN_SwitchToThisWindow pSwitchToThisWindow;
@@ -145,8 +160,10 @@ static TrPair    g_tr[MAX_TR];
 static int       g_cTr;
 
 /* state shared with the keyboard-hook thread */
-static volatile LONG g_hkActive, g_hkSearch, g_hkMenu, g_hkAlt;
+static volatile LONG g_hkActive, g_hkSearch, g_hkMenu, g_hkAlt, g_hkAteUp;
+                                  /* g_hkAteUp: our hook consumed an Alt-up the system never saw */
 static volatile LONG g_hkVis;           /* 1 while the panel is visible (Alt+Tab or tray) */
+static volatile LONG g_bFmmOn;          /* Find My Mouse spotlight is on screen */
 static HANDLE    g_hHookThread;
 static DWORD     g_dwHookTid;
 static HHOOK     g_hHook;
@@ -154,6 +171,7 @@ static HHOOK     g_hHook;
 static LRESULT CALLBACK MsgWndProc(HWND, UINT, WPARAM, LPARAM);
 static LRESULT CALLBACK OverlayProc(HWND, UINT, WPARAM, LPARAM);
 static LRESULT CALLBACK BackdropProc(HWND, UINT, WPARAM, LPARAM);
+static LRESULT CALLBACK FmmProc(HWND, UINT, WPARAM, LPARAM);
 static LRESULT CALLBACK LLKeyboardProc(int, WPARAM, LPARAM);
 static INT_PTR CALLBACK AboutProc(HWND, UINT, WPARAM, LPARAM);
 static INT_PTR CALLBACK PrefsProc(HWND, UINT, WPARAM, LPARAM);
@@ -276,6 +294,7 @@ static void LoadSettings(void)
     g_cfg.background        = IniInt(L"Background", 0, 2);
     g_cfg.colours           = IniInt(L"Colours", 0, 2);
     g_cfg.updates           = IniInt(L"UpdateCheck", 1, 1);
+    g_cfg.findMouse         = IniInt(L"FindMyMouse", 0, 1);
     GetPrivateProfileStringW(L"Settings", L"Language", L"auto", g_cfg.lang, 16, g_szIniPath);
 }
 
@@ -290,6 +309,7 @@ static void SaveSettings(void)
     WINT(L"Background",        g_cfg.background);
     WINT(L"Colours",           g_cfg.colours);
     WINT(L"UpdateCheck",       g_cfg.updates);
+    WINT(L"FindMyMouse",       g_cfg.findMouse);
 #undef WINT
     WritePrivateProfileStringW(L"Settings", L"Language", g_cfg.lang[0] ? g_cfg.lang : L"auto", g_szIniPath);
 }
@@ -298,8 +318,8 @@ static void SaveSettings(void)
 
 static int IsAutostart(void)
 {
-    DWORD t = 0, cb = 0;
-    return RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, APP_NAME, RRF_RT_REG_SZ, &t, NULL, &cb) == ERROR_SUCCESS;
+    DWORD cb = 0;
+    return RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, APP_NAME, RRF_RT_REG_SZ, NULL, NULL, &cb) == ERROR_SUCCESS;
 }
 
 static void ApplyAutostart(int on)
@@ -319,6 +339,76 @@ static void ApplyAutostart(int on)
 }
 
 /* ---- tray ---- */
+
+/* a desaturated copy of the tray icon, shown while 4Tab is paused. The colour bitmaps of a
+   modern icon are 32 bpp ARGB; luminance replaces the RGB channels and the alpha stays
+   untouched, so the shape is identical. Anything not 32 bpp keeps the normal icon. */
+static HICON MakeGrayIcon(HICON src)
+{
+    static BYTE s_px[64 * 64 * 4];
+    ICONINFO ii, gi;
+    BITMAP bm;
+    BITMAPINFO bi;
+    HBITMAP hbm;
+    HDC hdc;
+    void* bits;
+    HICON hIcon = NULL;
+    int n, i;
+    if (!GetIconInfo(src, &ii)) return NULL;
+    if (ii.hbmColor && GetObjectW(ii.hbmColor, sizeof(bm), &bm) && bm.bmBitsPixel == 32 &&
+        bm.bmWidth > 0 && bm.bmHeight > 0 && bm.bmWidth * bm.bmHeight <= 64 * 64) {
+        ZeroMemory(&bi, sizeof(bi));
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = bm.bmWidth;
+        bi.bmiHeader.biHeight = -bm.bmHeight;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        hdc = CreateCompatibleDC(NULL);
+        n = bm.bmWidth * bm.bmHeight;
+        if (hdc && GetDIBits(hdc, ii.hbmColor, 0, bm.bmHeight, s_px, &bi, DIB_RGB_COLORS)) {
+            for (i = 0; i < n; i++) {
+                BYTE* p = s_px + i * 4;
+                if (p[3]) p[0] = p[1] = p[2] = (BYTE)((p[2] * 77 + p[1] * 151 + p[0] * 28) >> 8);
+            }
+            hbm = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+            if (hbm) {
+                memcpy(bits, s_px, (size_t)n * 4);
+                gi = ii; gi.hbmColor = hbm;
+                hIcon = CreateIconIndirect(&gi);
+                DeleteObject(hbm);
+            }
+        }
+        if (hdc) DeleteDC(hdc);
+    }
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    DeleteObject(ii.hbmMask);
+    return hIcon;
+}
+
+static void TrayTipText(WCHAR* tip)
+{
+    if (g_cfg.paused) wsprintfW(tip, L"%s %s \x2014 %s", APP_NAME, APP_VERSION, Tr(L"Paused"));
+    else wsprintfW(tip, L"%s %s", APP_NAME, APP_VERSION);
+}
+
+/* push the icon for the current pause state plus the tooltip text; called at every re-add
+   (explorer restart) and on every pause toggle */
+static void TrayRefresh(void)
+{
+    if (!g_hIconNrm) return;
+    if (g_cfg.paused) {
+        if (!g_hIconGray) g_hIconGray = MakeGrayIcon(g_hIconNrm);
+        g_nid.hIcon = g_hIconGray ? g_hIconGray : g_hIconNrm;
+    } else g_nid.hIcon = g_hIconNrm;
+    TrayTipText(g_nid.szTip);
+    if (g_bTray) {
+        g_nid.uFlags |= NIF_ICON | NIF_TIP;
+        Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+        g_nid.uFlags &= ~(NIF_ICON | NIF_TIP);
+    }
+}
+
 static int TrayAdd(void)
 {
     if (g_bTray) return 1;
@@ -327,11 +417,13 @@ static int TrayAdd(void)
     g_nid.hWnd = g_hMsgWnd; g_nid.uID = 1;
     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_nid.uCallbackMessage = WM_APP_TRAY;
-    g_nid.hIcon = (HICON)LoadImageW(g_hInst, MAKEINTRESOURCEW(IDI_4TAB), IMAGE_ICON,
+    g_hIconNrm = (HICON)LoadImageW(g_hInst, MAKEINTRESOURCEW(IDI_4TAB), IMAGE_ICON,
         GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
-    lstrcpynW(g_nid.szTip, APP_NAME L" " APP_VERSION, ARRAYSIZE(g_nid.szTip));
+    TrayRefresh();
     if (Shell_NotifyIconW(NIM_ADD, &g_nid)) { g_bTray = 1; return 1; }
-    if (g_nid.hIcon) { DestroyIcon(g_nid.hIcon); g_nid.hIcon = NULL; }
+    if (g_hIconNrm) { DestroyIcon(g_hIconNrm); g_hIconNrm = NULL; }
+    if (g_hIconGray) { DestroyIcon(g_hIconGray); g_hIconGray = NULL; }
+    g_nid.hIcon = NULL;
     return 0;
 }
 
@@ -352,7 +444,9 @@ static void TrayRemove(void)
 {
     if (!g_bTray) return;
     Shell_NotifyIconW(NIM_DELETE, &g_nid);
-    if (g_nid.hIcon) { DestroyIcon(g_nid.hIcon); g_nid.hIcon = NULL; }
+    if (g_hIconNrm) { DestroyIcon(g_hIconNrm); g_hIconNrm = NULL; }
+    if (g_hIconGray) { DestroyIcon(g_hIconGray); g_hIconGray = NULL; }
+    g_nid.hIcon = NULL;
     g_bTray = 0;
 }
 
@@ -383,6 +477,28 @@ static HMONITOR MonitorFromForeground(void)
     HWND fg = GetForegroundWindow();
     HMONITOR m = fg ? MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) : NULL;
     return m ? m : MonitorFromCursor();
+}
+
+/* The monitor a window belongs to. MonitorFromWindow answers the frame's current position,
+   which for a minimized window is the parked spot at (-32000,-32000) — the wrong monitor, so
+   the per-monitor filter used to drop whole groups of real windows ("no windows on this
+   monitor" with tiles plainly on screen). For minimized windows the restore position decides:
+   GetWindowPlacement reports workspace coordinates, offset from the screen by the primary
+   work area origin. Every call here is message-free, so it stays safe in the show path. */
+static HMONITOR MonitorOfWindow(HWND h)
+{
+    if (IsIconic(h)) {
+        WINDOWPLACEMENT wp = { sizeof(wp) };
+        RECT wa = { 0, 0, 0, 0 };
+        POINT pt;
+        if (GetWindowPlacement(h, &wp)) {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+            pt.x = (wp.rcNormalPosition.left + wp.rcNormalPosition.right) / 2 + wa.left;
+            pt.y = (wp.rcNormalPosition.top + wp.rcNormalPosition.bottom) / 2 + wa.top;
+            return MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        }
+    }
+    return MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
 }
 
 /* ---- windows (Windows Alt-Tab rules: owner groups, last active popup, cloaked, tool windows) ---- */
@@ -596,13 +712,19 @@ static void FetchOne(HWND h, FetchRes* r)
     r->iOk = r->icon != NULL;
 }
 
+/* unregister every DWM thumbnail of one window (any overlay slot) */
+static void ClearThumbs(WinInfo* w)
+{
+    int s;
+    for (s = 0; s < MAX_MONITORS; s++)
+        if (w->thumbs[s]) { DwmUnregisterThumbnail(w->thumbs[s]); w->thumbs[s] = NULL; }
+}
+
 static void DestroyThumbs(void)
 {
-    int i, s;
+    int i;
     EnterCriticalSection(&g_csWin);
-    for (i = 0; i < g_cWin; i++)
-        for (s = 0; s < MAX_MONITORS; s++)
-            if (g_win[i].thumbs[s]) { DwmUnregisterThumbnail(g_win[i].thumbs[s]); g_win[i].thumbs[s] = NULL; }
+    for (i = 0; i < g_cWin; i++) ClearThumbs(&g_win[i]);
     LeaveCriticalSection(&g_csWin);
 }
 
@@ -629,12 +751,14 @@ static void FastExeIcon(HWND h, DWORD pid, WCHAR* exe, HICON* cls)
 /* UI thread. Rebuilds g_win in z-order reusing the persistent cache. Strictly message-free:
    the show can never block on a foreign window. New windows get exe name + class icon here;
    titles and real icons arrive from the collector thread, which is woken right after the
-   panel becomes visible and repaints the affected tiles. */
+   panel becomes visible and repaints the affected tiles. The whole pass holds g_csWin: the
+   collector must not interleave between the snapshot and the commit, or its freshly fetched
+   fields would be overwritten (and the moved HICONs leaked). */
 static void FastCollect(void)
 {
     static CACHEALIGN WinInfo nw[MAX_WINDOWS];
     HWND zlist[MAX_WINDOWS];
-    int nz, nn = 0, i, k, s;
+    int nz, nn = 0, i, k;
     EnumCtx ctx;
     ctx.v = zlist; ctx.n = 0; ctx.cap = MAX_WINDOWS;
     EnumWindows(FastEnumCb, (LPARAM)&ctx);
@@ -648,26 +772,25 @@ static void FastCollect(void)
             WinInfo* w = &nw[nn++];
             ZeroMemory(w, sizeof(*w));
             w->hwnd = zlist[i];
-            w->hMon = MonitorFromWindow(zlist[i], MONITOR_DEFAULTTONEAREST);
+            w->hMon = MonitorOfWindow(zlist[i]);
             GetWindowThreadProcessId(zlist[i], &w->pid);
         }
     }
-    for (i = 0; i < g_cWin; i++) {
+    for (i = 0; i < g_cWin; i++) {                    /* drop what the new list does not keep */
         BOOL live = FALSE;
         for (k = 0; k < nz && !live; k++) if (g_win[i].hwnd == zlist[k]) live = TRUE;
         if (!live) {
             if (g_win[i].ownIcon && g_win[i].icon) { DestroyIcon(g_win[i].icon); g_win[i].icon = NULL; }
-            for (s = 0; s < MAX_MONITORS; s++)
-                if (g_win[i].thumbs[s]) { DwmUnregisterThumbnail(g_win[i].thumbs[s]); g_win[i].thumbs[s] = NULL; }
+            ClearThumbs(&g_win[i]);
         }
     }
-    LeaveCriticalSection(&g_csWin);
-    for (i = 0; i < nn; i++)                          /* message-free enrichment of new windows */
+    for (i = 0; i < nn; i++) {                        /* message-free refresh + enrichment */
+        nw[i].hMon = MonitorOfWindow(nw[i].hwnd);     /* windows move and minimize: re-place them */
         if (!nw[i].exeTried) {
             nw[i].exeTried = 1;
             FastExeIcon(nw[i].hwnd, nw[i].pid, nw[i].exe, &nw[i].clsIcon);
         }
-    EnterCriticalSection(&g_csWin);
+    }
     memcpy(g_win, nw, sizeof(WinInfo) * (size_t)nn);
     g_cWin = nn;
     for (i = 0; i < g_cWin; i++) g_win[i].dirty = 0;
@@ -751,9 +874,11 @@ static DWORD WINAPI CollectorThread(LPVOID p)
     CoInitializeEx(NULL, COINIT_MULTITHREADED);       /* Store icons resolve through the shell */
     for (;;) {
         DWORD w = WaitForSingleObject(g_hColWake, 1200);
+        int st;
         if (!g_bRun) break;
         if (w != WAIT_OBJECT_0 && g_bVisible) continue;   /* idle tick with the panel open: nothing to do */
-        if (CollectStep()) PostMessageW(g_hMsgWnd, WM_APP_ASYNC, 0, 0);
+        st = CollectStep();
+        if (st) PostMessageW(g_hMsgWnd, WM_APP_ASYNC, (WPARAM)st, 0);
         if (!g_bRun) break;
     }
     CoUninitialize();
@@ -823,9 +948,12 @@ static void BuildTheme(void)
     BYTE pal[32]; DWORD cb = sizeof(pal), v = 0;
     COLORREF light2 = RGB(76, 194, 255), dark1 = RGB(0, 103, 192);
     DeleteTheme();
-    if (g_cfg.colours == 1) g_th.light = 0;
-    else if (g_cfg.colours == 2) g_th.light = 1;
-    else g_th.light = (RegDword(pers, L"SystemUsesLightTheme", &v) || RegDword(pers, L"AppsUseLightTheme", &v)) && v;
+    if (g_cfg.colours) g_th.light = g_cfg.colours == 2;
+    else {
+        if (!RegDword(pers, L"AppsUseLightTheme", &v))  /* an app panel follows apps, not the taskbar */
+            RegDword(pers, L"SystemUsesLightTheme", &v);
+        g_th.light = v != 0;
+    }
     if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent",
                      L"AccentPalette", RRF_RT_REG_BINARY, NULL, pal, &cb) == ERROR_SUCCESS && cb >= 20) {
         light2 = RGB(pal[4], pal[5], pal[6]);     /* AccentLight2 */
@@ -931,15 +1059,141 @@ static void UpdateThumbs(Overlay* o)
         if (!on[i] && g_win[i].thumbs[s]) { DwmUnregisterThumbnail(g_win[i].thumbs[s]); g_win[i].thumbs[s] = NULL; }
 }
 
+/* ---- tile tooltips ----
+   One tool per tile rectangle (the rects follow every relayout); the text is delivered through
+   TTN_GETDISPINFO the moment the tooltip is about to show, so nothing is queried until the
+   user actually hovers. The process data costs a few kernel calls at hover speed and never
+   touches the switching hot path. */
+
+static void FmtBytes(DWORD64 cb, WCHAR* psz)
+{
+    DWORD64 w;
+    int f;
+    LPCWSTR u;
+    if (cb >= 0x40000000)    { w = cb >> 30; f = (int)(((cb & 0x3FFFFFFF) * 10) >> 30); u = L"GB"; }
+    else if (cb >= 0x100000) { w = cb >> 20; f = (int)(((cb & 0xFFFFF) * 10) >> 20); u = L"MB"; }
+    else                     { w = cb >> 10; f = (int)(((cb & 0x3FF) * 10) >> 10); u = L"KB"; }
+    if (w >= 100 || !f) wsprintfW(psz, L"%u %s", (UINT)w, u);
+    else wsprintfW(psz, L"%u.%u %s", (UINT)w, f, u);
+}
+
+static void FmtDuration(DWORD64 sec, WCHAR* psz)
+{
+    UINT h = (UINT)(sec / 3600), m = (UINT)(sec / 60) % 60, s = (UINT)(sec % 60);
+    if (h) wsprintfW(psz, L"%u:%02u:%02u", h, m, s);
+    else wsprintfW(psz, L"%u:%02u", m, s);
+}
+
+/* the tooltip body: exe + PID (+ 32-bit marker), working set, total CPU time, and the local
+   start time with uptime. exe/pid are copied under the lock — the collector updates them. */
+static LPCWSTR TileTipText(const WinInfo* w)
+{
+    static WCHAR s_tip[384];
+    WCHAR exe[64], line[128], num[64];
+    HANDLE hp;
+    DWORD pid;
+    DWORD64 k, u, cpu = 0, created = 0, now, up = 0, mem = 0;
+    FILETIME ftC, ftX, ftK, ftU, ftNow;
+    SYSTEMTIME stC, stL;
+    PROCESS_MEMORY_COUNTERS pmc;
+    BOOL wow = FALSE;
+    int haveTimes = 0;
+    EnterCriticalSection(&g_csWin);
+    pid = w->pid;
+    lstrcpynW(exe, w->exe, 64);
+    LeaveCriticalSection(&g_csWin);
+    hp = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : NULL;
+    if (hp) {
+        if (GetProcessTimes(hp, &ftC, &ftX, &ftK, &ftU)) {
+            k = ((DWORD64)ftK.dwHighDateTime << 32) | ftK.dwLowDateTime;
+            u = ((DWORD64)ftU.dwHighDateTime << 32) | ftU.dwLowDateTime;
+            cpu = (k + u) / 10000000;
+            created = ((DWORD64)ftC.dwHighDateTime << 32) | ftC.dwLowDateTime;
+            GetSystemTimeAsFileTime(&ftNow);
+            now = ((DWORD64)ftNow.dwHighDateTime << 32) | ftNow.dwLowDateTime;
+            up = created && now > created ? (now - created) / 10000000 : 0;
+            haveTimes = 1;
+        }
+        IsWow64Process(hp, &wow);                     /* stays FALSE when it fails or is native */
+        ZeroMemory(&pmc, sizeof(pmc));
+        pmc.cb = sizeof(pmc);
+        if (K32GetProcessMemoryInfo(hp, &pmc, sizeof(pmc))) mem = pmc.WorkingSetSize;
+        CloseHandle(hp);
+    }
+    if (exe[0]) wsprintfW(s_tip, L"%s (PID %lu%s%s)", exe, pid, wow ? L", " : L"", wow ? Tr(L"32-bit") : L"");
+    else wsprintfW(s_tip, L"PID %lu", pid);
+    if (mem) {
+        FmtBytes(mem, num);
+        wsprintfW(line, L"\r\n%s: %s", Tr(L"Memory"), num);
+        lstrcatW(s_tip, line);
+    }
+    if (haveTimes) {
+        FmtDuration(cpu, num);
+        wsprintfW(line, L"\r\n%s: %s", Tr(L"CPU time"), num);
+        lstrcatW(s_tip, line);
+        FileTimeToSystemTime(&ftC, &stC);
+        if (!SystemTimeToTzSpecificLocalTime(NULL, &stC, &stL)) stL = stC;
+        if (up) {
+            FmtDuration(up, num);
+            wsprintfW(line, L"\r\n%s: %02u:%02u (%s)", Tr(L"Started"), stL.wHour, stL.wMinute, num);
+        } else wsprintfW(line, L"\r\n%s: %02u:%02u", Tr(L"Started"), stL.wHour, stL.wMinute);
+        lstrcatW(s_tip, line);
+    }
+    return s_tip;
+}
+
+/* the tooltip window; created once per overlay pair, owned by the front window. The
+   Common-Controls v6 assembly the manifest depends on registers TOOLTIPS_CLASS at startup. */
+static void EnsureTooltip(Overlay* o)
+{
+    if (o->hTip) return;
+    o->hTip = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, TOOLTIPS_CLASSW, NULL,
+        WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, 0, 0, 0, 0, o->hFront, NULL, g_hInst, NULL);
+    if (o->hTip) {
+        SendMessageW(o->hTip, TTM_SETMAXTIPWIDTH, 0, 280);    /* our \r\n lines never wrap */
+        o->tipTools = 0;
+    }
+}
+
+/* keep one tool per tile; called from LayoutOverlay so the rects follow the layout */
+static void UpdateTooltipTools(Overlay* o)
+{
+    TOOLINFOW ti;
+    int j;
+    if (!o->hTip) return;
+    ZeroMemory(&ti, sizeof(ti));
+    ti.cbSize = sizeof(ti);
+    ti.hwnd = o->hFront;
+    ti.uFlags = TTF_SUBCLASS;
+    ti.lpszText = LPSTR_TEXTCALLBACK;
+    for (j = 0; j < o->cnt; j++) {
+        ti.uId = (UINT_PTR)j;
+        ti.rect = o->tr[j];
+        if (j < o->tipTools) SendMessageW(o->hTip, TTM_NEWTOOLRECTW, 0, (LPARAM)&ti);
+        else SendMessageW(o->hTip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+    }
+    for (; j < o->tipTools; j++) {
+        ti.uId = (UINT_PTR)j;
+        SendMessageW(o->hTip, TTM_DELTOOLW, 0, (LPARAM)&ti);
+    }
+    o->tipTools = o->cnt;
+}
+
 /* ---- overlay windows ---- */
+static HFONT MkFont(int dpi, int h, LPCWSTR face)
+{
+    return CreateFontW(-Sc(h, dpi), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
+}
+
 static void EnsureFonts(Overlay* o)
 {
     if (o->fTitle && o->fontDpi == o->dpi) return;
     if (o->fTitle) { DeleteObject(o->fTitle); DeleteObject(o->fSmall); DeleteObject(o->fSearch); DeleteObject(o->fGlyph); }
-    o->fTitle  = CreateFontW(-Sc(15, o->dpi), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    o->fSmall  = CreateFontW(-Sc(11, o->dpi), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    o->fSearch = CreateFontW(-Sc(14, o->dpi), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    o->fGlyph  = CreateFontW(-Sc(10, o->dpi), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe MDL2 Assets");
+    o->fTitle  = MkFont(o->dpi, 15, L"Segoe UI");
+    o->fSmall  = MkFont(o->dpi, 11, L"Segoe UI");
+    o->fSearch = MkFont(o->dpi, 14, L"Segoe UI");
+    o->fGlyph  = MkFont(o->dpi, 10, L"Segoe MDL2 Assets");
     o->fontDpi = o->dpi;
 }
 
@@ -980,6 +1234,7 @@ static int CreateOverlayWindows(Overlay* o)
 {
     DWORD ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
     int off = 1, round = 2;
+    if (o->hTip) { DestroyWindow(o->hTip); o->hTip = NULL; }       /* owned by the front window */
     if (o->hBack) { DestroyWindow(o->hBack); o->hBack = NULL; }    /* never leak a partial pair */
     if (o->hFront) { DestroyWindow(o->hFront); o->hFront = NULL; }
     o->hBack = CreateWindowExW(ex | (g_cfg.background == 0 ? WS_EX_LAYERED : 0), APP_BACKDROP, L"", WS_POPUP,
@@ -992,6 +1247,7 @@ static int CreateOverlayWindows(Overlay* o)
         o->hBack = o->hFront = NULL;
         return 0;
     }
+    EnsureTooltip(o);
     SetLayeredWindowAttributes(o->hFront, KEY_COLOR, 0, LWA_COLORKEY);
     DwmSetWindowAttribute(o->hBack, K_DWM_TRANSITIONS, &off, sizeof(off));
     DwmSetWindowAttribute(o->hFront, K_DWM_TRANSITIONS, &off, sizeof(off));
@@ -1019,6 +1275,7 @@ static void DestroyOverlayWindows(void)
     DestroyThumbs();
     for (i = 0; i < MAX_MONITORS; i++) {
         Overlay* o = &g_ov[i];
+        if (o->hTip) { DestroyWindow(o->hTip); o->hTip = NULL; }
         if (o->hFront) DestroyWindow(o->hFront);
         if (o->hBack) DestroyWindow(o->hBack);
         o->hFront = o->hBack = NULL;
@@ -1060,6 +1317,7 @@ static void LayoutOverlay(Overlay* o)
         o->tr[j].left = x; o->tr[j].top = y;
         o->tr[j].right = x + o->L.cw; o->tr[j].bottom = y + o->L.ch;
     }
+    UpdateTooltipTools(o);
     ZeroMemory(o->noThumb, sizeof(o->noThumb));
     px = o->rcWork.left + (workW - o->L.pw) / 2;
     py = o->rcWork.top + (workH - o->L.ph) / 2;
@@ -1297,18 +1555,22 @@ static void SendAltTap(void)
     SendInput(2, in, sizeof(INPUT));
 }
 
-/* restore the system Alt state. Our hook swallows the physical Alt-up on commit, and an event
-   eaten by a low-level hook never updates the system key state: without this repair the OS
-   would keep believing Alt is held and the app we just switched to would treat every key as an
-   Alt combination (the keyboard "stops working"). Injecting an up fixes it; HK_MAGIC keeps our
-   own hook out of the way, and the old app never sees it, so no menu bar flashes. */
+/* restore the system Alt state. When our hook commits by swallowing the physical Alt-up, the
+   OS keeps believing Alt is held: an event eaten by a low-level hook never updates the system
+   key state, and the app we just switched to would treat every key as an Alt combination (the
+   keyboard "stops working"). The swallowed up is then synthesized here. The g_hkAteUp gate is
+   essential: on a mouse-click or Esc commit the user may still be HOLDING Alt — injecting an
+   up then would desync the state, and the next Tab would no longer reach our hook as Alt+Tab
+   (the panel never re-appeared until Alt was released). Only a swallowed up is ever repaired. */
 static void RepairAltState(void)
 {
     INPUT in;
-    if (!(GetAsyncKeyState(VK_MENU) & 0x8000)) return;
+    if (!g_hkAteUp) return;                           /* nothing swallowed: Alt (if down) is genuinely held */
+    if (!(GetAsyncKeyState(VK_MENU) & 0x8000)) { g_hkAteUp = 0; return; }
     ZeroMemory(&in, sizeof(in));
     in.type = INPUT_KEYBOARD; in.ki.wVk = VK_MENU; in.ki.dwFlags = KEYEVENTF_KEYUP; in.ki.dwExtraInfo = HK_MAGIC;
     SendInput(1, &in, sizeof(INPUT));
+    g_hkAteUp = 0;
 }
 
 static void SwitchToWindow(HWND hwnd)
@@ -1321,9 +1583,12 @@ static void SwitchToWindow(HWND hwnd)
             pSwitchToThisWindow(hwnd, TRUE);
             if (!IsInFront(hwnd)) WaitFront(hwnd, 60);
         }
-        /* 2) nudge the foreground lock away, then SetForegroundWindow */
+        /* 2) nudge the foreground lock away, then SetForegroundWindow. The synthetic Alt tap
+              is skipped while Alt is held down: injecting an up would break the user's own
+              held modifier (and with it the very next Alt+Tab). The click on our panel already
+              granted this process foreground rights; AttachThreadInput below covers the rest. */
         if (!IsInFront(hwnd)) {
-            SendAltTap();
+            if (!(GetAsyncKeyState(VK_MENU) & 0x8000)) SendAltTap();
             BringWindowToTop(hwnd);
             SetForegroundWindow(hwnd);
             WaitFront(hwnd, 80);
@@ -1482,7 +1747,7 @@ static void ShowSwitcher(int reverse, int forcePanel)
 static void HideSwitcher(int doSwitch)
 {
     int i;
-    if (!g_bVisible) { g_hkActive = 0; return; }
+    if (!g_bVisible) { g_hkActive = 0; RepairAltState(); return; }   /* a queued second commit still repairs */
     if (g_hkMenu) EndMenu();
     KillTimer(g_hMsgWnd, TM_POLL);
     KillTimer(g_hMsgWnd, TM_REFRESH);
@@ -1493,6 +1758,7 @@ static void HideSwitcher(int doSwitch)
     g_hkActive = 0; g_hkSearch = 0;
     for (i = 0; i < g_cOv; i++) {                     /* dismiss first: instant visual feedback,
                                                          then do the (possibly slow) switch work */
+        if (g_ov[i].hTip) SendMessageW(g_ov[i].hTip, TTM_POP, 0, 0);
         ShowWindow(g_ov[i].hFront, SW_HIDE);
         ShowWindow(g_ov[i].hBack, SW_HIDE);
     }
@@ -1544,6 +1810,17 @@ static LRESULT CALLBACK OverlayProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
                 ps.rcPaint.bottom - ps.rcPaint.top, o->hdc, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
         }
         EndPaint(hWnd, &ps);
+        return 0;
+    }
+    case WM_NOTIFY: {
+        NMTTDISPINFOW* di = (NMTTDISPINFOW*)lp;
+        if (di->hdr.code == TTN_GETDISPINFO && o && g_bVisible && di->hdr.idFrom < (UINT_PTR)o->cnt) {
+            int p = o->list[(int)di->hdr.idFrom];
+            if (p >= 0 && p < g_cTile) {
+                di->hinst = NULL;
+                di->lpszText = (LPWSTR)TileTipText(&g_win[g_tile[p]]);
+            }
+        }
         return 0;
     }
     case WM_MOUSEMOVE: {
@@ -1607,6 +1884,170 @@ static LRESULT CALLBACK OverlayProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hWnd, msg, wp, lp);
 }
 
+/* ---- Find My Mouse ----
+   PowerToys' spotlight, rebuilt leaner: two quick left-Ctrl presses dim every monitor except a
+   soft circle around the cursor; the circle follows the mouse and the first key press or mouse
+   click brings the screen back (PowerToys' own state machine: press-to-press interval inside
+   the system double-click time, cursor unmoved between the presses).
+   Efficiency: ONE layered window over the whole virtual screen; the dim texture (premultiplied
+   per-pixel alpha, dim everywhere except the circle) is rendered ONCE per activation, and
+   following the cursor is a plain window MOVE — no repaint, no compositor upload per mouse
+   move, no Direct2D, no per-monitor windows. The texture carries a margin of one spotlight
+   radius on each side so the window can slide with the cursor while always covering the
+   screen; a size cap shrinks the circle on extreme multi-monitor rigs instead of ballooning
+   the surface. Everything is freed the moment the spotlight hides. */
+
+#define FMM_DIM        128                /* backdrop alpha, 0-255: PowerToys' 50 % black */
+#define FMM_RADIUS_D   100                /* spotlight radius at 96 dpi: PowerToys' default */
+#define FMM_TRACK_MS   16                 /* follow-the-cursor poll */
+
+static HWND    g_hFmm;                   /* the spotlight window, created once, reused */
+static HBITMAP g_hFmmBmp;                /* the dim texture, freed on hide */
+static void*   g_pFmmBits;
+static int     g_cxFmm, g_cyFmm;         /* texture size: virtual screen + one radius per side */
+static POINT   g_ptFmm;                  /* cursor position the spotlight is drawn for */
+
+static BOOL CALLBACK FmmVirtualCb(HMONITOR hMon, HDC hdc, LPRECT prc, LPARAM lp)
+{
+    (void)hMon; (void)hdc;
+    UnionRect((RECT*)lp, (RECT*)lp, prc);             /* physical rects: every monitor, taskbar included */
+    return TRUE;
+}
+
+static LRESULT CALLBACK FmmProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: ValidateRect(hWnd, NULL); return 0;
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_TIMER:                                    /* the spotlight tracks the cursor */
+        if (wp == 1) {
+            POINT pt;
+            if (GetCursorPos(&pt) && (pt.x != g_ptFmm.x || pt.y != g_ptFmm.y)) {
+                g_ptFmm = pt;
+                SetWindowPos(hWnd, NULL, pt.x - g_cxFmm / 2, pt.y - g_cyFmm / 2, 0, 0,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);   /* a move, not a repaint */
+            }
+        }
+        return 0;
+    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_XBUTTONDOWN:
+        PostMessageW(g_hMsgWnd, WM_APP_FMM, 0, 0);    /* any click dismisses, like PowerToys */
+        return 0;
+    }
+    return DefWindowProcW(hWnd, msg, wp, lp);
+}
+
+static void FmmShow(void)
+{
+    RECT vs = { 0, 0, 0, 0 };
+    POINT pt;
+    UINT dx = 96, dy = 96;
+    int R, F, W, H, cx, cy, R2, O2, x, y;
+    DWORD* px;
+    if (!g_hFmm) {
+        g_hFmm = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            APP_FMM, L"", WS_POPUP, 0, 0, 100, 100, NULL, NULL, g_hInst, NULL);
+        if (!g_hFmm) return;
+    }
+    EnumDisplayMonitors(NULL, NULL, FmmVirtualCb, (LPARAM)&vs);
+    if (!GetCursorPos(&pt)) return;
+    GetDpiForMonitor(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &dx, &dy);
+    R = Sc(FMM_RADIUS_D, dx ? dx : 96);
+    F = R / 3;                                        /* soft edge of the circle */
+    W = vs.right - vs.left + 2 * R; H = vs.bottom - vs.top + 2 * R;
+    while ((LONGLONG)W * H > 64 * 1024 * 1024 && R > 64) {   /* 256 MB cap: shrink, never balloon */
+        R -= 16; F = R / 3;
+        W = vs.right - vs.left + 2 * R; H = vs.bottom - vs.top + 2 * R;
+    }
+    if (g_hFmmBmp && (g_cxFmm != W || g_cyFmm != H)) { DeleteObject(g_hFmmBmp); g_hFmmBmp = NULL; g_pFmmBits = NULL; }
+    if (!g_hFmmBmp) {
+        BITMAPINFO bi;
+        ZeroMemory(&bi, sizeof(bi));
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = W; bi.bmiHeader.biHeight = -H;
+        bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+        g_hFmmBmp = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &g_pFmmBits, NULL, 0);
+        if (!g_hFmmBmp) return;
+        g_cxFmm = W; g_cyFmm = H;
+        px = (DWORD*)g_pFmmBits;
+        for (x = 0; x < W * H; x++) px[x] = (DWORD)FMM_DIM << 24;   /* premultiplied dim black */
+        cx = W / 2; cy = H / 2; R2 = R * R; O2 = (R + F) * (R + F);
+        for (y = cy - R - F > 0 ? cy - R - F : 0; y <= cy + R + F && y < H; y++) {
+            int dy2 = (y - cy) * (y - cy);
+            DWORD* row = px + (size_t)y * W;
+            for (x = cx - R - F > 0 ? cx - R - F : 0; x <= cx + R + F && x < W; x++) {
+                int d2 = (x - cx) * (x - cx) + dy2;
+                if (d2 >= O2) continue;               /* outside the feather: stays dim */
+                if (d2 <= R2) row[x] = 0;             /* clear circle */
+                else {
+                    int a = FMM_DIM * (d2 - R2) / (O2 - R2);
+                    row[x] = (DWORD)a << 24;          /* smooth radial falloff, integer math only */
+                }
+            }
+        }
+    }
+    g_ptFmm = pt;
+    {
+        BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+        POINT src = { 0, 0 }, dst = { pt.x - W / 2, pt.y - H / 2 };
+        SIZE  size = { W, H };
+        HDC hdcScr = GetDC(NULL);
+        HDC hdc = CreateCompatibleDC(hdcScr);
+        HGDIOBJ old = SelectObject(hdc, g_hFmmBmp);
+        UpdateLayeredWindow(g_hFmm, hdcScr, &dst, &size, hdc, &src, 0, &bf, ULW_ALPHA);
+        SelectObject(hdc, old);
+        DeleteDC(hdc);
+        ReleaseDC(NULL, hdcScr);
+    }
+    SetWindowPos(g_hFmm, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetTimer(g_hFmm, 1, FMM_TRACK_MS, NULL);
+    g_bFmmOn = 1;
+}
+
+static void FmmHide(void)
+{
+    if (g_hFmm) {
+        KillTimer(g_hFmm, 1);
+        ShowWindow(g_hFmm, SW_HIDE);
+    }
+    if (g_hFmmBmp) { DeleteObject(g_hFmmBmp); g_hFmmBmp = NULL; g_pFmmBits = NULL; }
+    g_bFmmOn = 0;
+}
+
+/* runs on the hook thread for every physical key event; never swallows anything. Hosts
+   PowerToys' double-left-Ctrl state machine: the press-to-press interval must fall inside
+   GetDoubleClickTime (and not faster than a fifth of it — keyboards that stutter), the cursor
+   must not have moved between the presses, and no other key may be touched in between — which
+   also keeps AltGr (Ctrl+RAlt on European layouts) from ever faking a double Ctrl. */
+static DWORD s_fmmTick;
+static POINT s_fmmPt;
+static BYTE  s_fmmArm;
+
+static void FmmKey(UINT vk, int down)
+{
+    if (!g_cfg.findMouse) { s_fmmArm = 0; return; }
+    if (g_bFmmOn) {
+        if (down) PostMessageW(g_hMsgWnd, WM_APP_FMM, 0, 0);   /* any key dismisses */
+        return;
+    }
+    if (vk != VK_LCONTROL) { s_fmmArm = 0; return; }  /* only a clean Ctrl, Ctrl pair arms */
+    if (!down) return;
+    if (s_fmmArm) {
+        DWORD now = GetTickCount(), dt = GetDoubleClickTime(), lo = dt / 5;
+        POINT pt;
+        s_fmmArm = 0;
+        if (lo > 100) lo = 100;
+        GetCursorPos(&pt);
+        if (now - s_fmmTick >= lo && now - s_fmmTick <= dt && pt.x == s_fmmPt.x && pt.y == s_fmmPt.y) {
+            PostMessageW(g_hMsgWnd, WM_APP_FMM, 1, 0);
+            return;
+        }
+    }
+    s_fmmArm = 1;                                     /* (re)arm with this press */
+    s_fmmTick = GetTickCount();
+    GetCursorPos(&s_fmmPt);
+}
+
 /* ---- keyboard hook (own thread: the hook must answer within the system timeout) ---- */
 static UINT KeyChar(UINT vk)
 {
@@ -1620,9 +2061,11 @@ static LRESULT CALLBACK LLKeyboardProc(int code, WPARAM wp, LPARAM lp)
     const KBDLLHOOKSTRUCT* k = (const KBDLLHOOKSTRUCT*)lp;
     UINT vk;
     int isAlt, ctx;
-    if (code != HC_ACTION || g_cfg.paused) return CallNextHookEx(NULL, code, wp, lp);
+    if (code != HC_ACTION) return CallNextHookEx(NULL, code, wp, lp);
     if ((k->flags & LLKHF_INJECTED) && k->dwExtraInfo == HK_MAGIC) return CallNextHookEx(NULL, code, wp, lp);
     vk = k->vkCode;
+    FmmKey(vk, wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);    /* Find My Mouse: observes, never eats */
+    if (g_cfg.paused) return CallNextHookEx(NULL, code, wp, lp);
     isAlt = vk == VK_LMENU || vk == VK_RMENU || vk == VK_MENU;
     ctx = (g_hkActive || g_hkVis) != 0;               /* panel open: own the keyboard (Alt or tray) */
 
@@ -1630,7 +2073,11 @@ static LRESULT CALLBACK LLKeyboardProc(int code, WPARAM wp, LPARAM lp)
         int shift = GetAsyncKeyState(VK_SHIFT) < 0;
         int ctrl = GetAsyncKeyState(VK_CONTROL) < 0;
         if (isAlt) g_hkAlt = 1;
-        if (vk == VK_TAB && ((k->flags & LLKHF_ALTDOWN) || ctx) && !ctrl) {
+        /* Alt+Tab: the LLKHF_ALTDOWN flag, the hook's own belief and the async Alt state all
+           decide. The async check is what revives the second Tab after a mouse-click commit:
+           the user is still holding Alt, and after injected key events the flag can lag one
+           event behind the physical state. Windows' own switcher keys off the same state. */
+        if (vk == VK_TAB && ((k->flags & LLKHF_ALTDOWN) || (GetAsyncKeyState(VK_MENU) & 0x8000) || ctx) && !ctrl) {
             InterlockedExchange(&g_hkActive, 1);
             PostMessageW(g_hMsgWnd, WM_APP_HOTKEY, shift, 0);
             return 1;
@@ -1670,10 +2117,12 @@ static LRESULT CALLBACK LLKeyboardProc(int code, WPARAM wp, LPARAM lp)
             g_hkAlt = 0;
             if ((g_hkActive || g_hkVis) && !g_hkMenu) {
                 g_hkActive = 0;
+                g_hkAteUp = 1;      /* commit: swallow the up (no bare Alt tap in the app behind);
+                                       RepairAltState synthesizes it after the switch */
                 PostMessageW(g_hMsgWnd, WM_APP_HIDE, 1, 0);
-                return 1;      /* commit: swallow the up (no bare Alt tap in the app behind);
-                                  the UI thread repairs the system key state after the switch */
+                return 1;
             }
+            g_hkAteUp = 0;          /* a released Alt the system saw: there is nothing to repair */
         }
     }
     return CallNextHookEx(NULL, code, wp, lp);
@@ -1705,6 +2154,7 @@ static void AltWatchdog(void)
     g_altMiss = 0;
     if (g_hHook) UnhookWindowsHookEx(g_hHook);
     g_hHook = SetWindowsHookExW(WH_KEYBOARD_LL, LLKeyboardProc, g_hInst, 0);
+    g_hkAlt = 1;                                      /* the hook missed the Alt-down: trust the physical state */
 }
 
 static DWORD WINAPI HookThread(LPVOID ev)
@@ -1861,6 +2311,7 @@ static INT_PTR CALLBACK PrefsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         CheckRadioButton(h, IDC_PREF_BG_SEETHRU, IDC_PREF_BG_SOLID, IDC_PREF_BG_SEETHRU + g_cfg.background);
         CheckRadioButton(h, IDC_PREF_CLR_FOLLOW, IDC_PREF_CLR_LIGHT, IDC_PREF_CLR_FOLLOW + g_cfg.colours);
         CheckDlgButton(h, IDC_PREF_UPDATES, g_cfg.updates ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(h, IDC_PREF_FMM, g_cfg.findMouse ? BST_CHECKED : BST_UNCHECKED);
         PrefsFillLang(h);
         LangDialog(h);
         return TRUE;
@@ -1877,6 +2328,8 @@ static INT_PTR CALLBACK PrefsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             g_cfg.colours = IsDlgButtonChecked(h, IDC_PREF_CLR_DARK) == BST_CHECKED ? 1
                           : IsDlgButtonChecked(h, IDC_PREF_CLR_LIGHT) == BST_CHECKED ? 2 : 0;
             g_cfg.updates = IsDlgButtonChecked(h, IDC_PREF_UPDATES) == BST_CHECKED;
+            g_cfg.findMouse = IsDlgButtonChecked(h, IDC_PREF_FMM) == BST_CHECKED;
+            if (!g_cfg.findMouse) FmmHide();              /* a just-disabled spotlight leaves the screen */
             st = IsDlgButtonChecked(h, IDC_PREF_STARTUP) == BST_CHECKED;
             if (st != IsAutostart()) ApplyAutostart(st);
             if (sel <= 0) lstrcpyW(g_cfg.lang, L"auto");
@@ -1942,6 +2395,9 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
             else if (g_szUpdVer[0]) TrayBalloon(b, APP_NAME);   /* auto: only real news surfaces */
         }
         return 0;
+    case WM_APP_FMM:
+        if (wp) FmmShow(); else FmmHide();
+        return 0;
     case WM_APP_SEARCH:
         if (!g_bVisible) return 0;
         if (wp == VK_BACK) {
@@ -1968,7 +2424,8 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
             FastCollect();                            /* structural refresh on the UI thread */
             return 0;
         }
-        if (g_szSearch[0]) {                          /* a retitled window may match or stop matching */
+        if (g_szSearch[0] || (wp & 2)) {              /* a retitled or new/quit window: re-filter the tiles */
+            if (wp & 2) FastCollect();                /* the window set changed: snapshot it on this thread */
             RebuildTiles();
             if (g_iSelected >= g_cTile) g_iSelected = g_cTile ? g_cTile - 1 : -1;
             RelayoutAll();
@@ -1977,12 +2434,8 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         EnterCriticalSection(&g_csWin);
         for (p = 0; p < g_cTile; p++)
             if (g_win[g_tile[p]].dirty) { g_win[g_tile[p]].dirty = 0; dirtyP[nd++] = p; }
+        if (nd) RepaintTiles(dirtyP, nd);             /* one blit per overlay for all dirty tiles */
         LeaveCriticalSection(&g_csWin);
-        if (nd) {
-            EnterCriticalSection(&g_csWin);
-            RepaintTiles(dirtyP, nd);                 /* one blit per overlay for all dirty tiles */
-            LeaveCriticalSection(&g_csWin);
-        }
         return 0;
     }
     case WM_TIMER:
@@ -2010,6 +2463,7 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         case ID_UPDATE: UpdStart(1); break;
         case ID_PAUSE:
             g_cfg.paused = !g_cfg.paused;
+            TrayRefresh();                              /* grey icon + tooltip reflect the pause */
             if (g_cfg.paused && g_bVisible) HideSwitcher(0);
             break;
         }
@@ -2018,6 +2472,8 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         g_bShuttingDown = 1;
         StopCollector();
         UninstallHook();
+        FmmHide();
+        if (g_hFmm) { DestroyWindow(g_hFmm); g_hFmm = NULL; }
         HideSwitcher(0);
         DestroyOverlayWindows();          /* also unregisters the thumbnails */
         DeleteTheme();
@@ -2032,7 +2488,7 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmd, int show)
 {
     HANDLE mx;
-    WNDCLASSEXW wc = { sizeof(wc) }, wo = { sizeof(wo) }, wb = { sizeof(wb) };
+    WNDCLASSEXW wc = { sizeof(wc) }, wo = { sizeof(wo) }, wb = { sizeof(wb) }, wf = { sizeof(wf) };
     MSG msg;
     (void)hp; (void)cmd; (void)show;
     g_hInst = hi;
@@ -2063,6 +2519,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmd, int show)
     wb.lpfnWndProc = BackdropProc; wb.hInstance = hi; wb.lpszClassName = APP_BACKDROP;
     wb.hCursor = LoadCursorW(NULL, IDC_ARROW);
     RegisterClassExW(&wb);
+
+    wf.lpfnWndProc = FmmProc; wf.hInstance = hi; wf.lpszClassName = APP_FMM;
+    wf.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    RegisterClassExW(&wf);
 
     g_uTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     g_hMsgWnd = CreateWindowExW(0, APP_CLASS, APP_NAME, WS_OVERLAPPED, 0, 0, 0, 0, HWND_MESSAGE, NULL, hi, NULL);

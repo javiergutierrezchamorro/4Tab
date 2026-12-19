@@ -1,4 +1,4 @@
-/* 4TabUpdate.c — background self-update (Build 1.46)
+/* 4TabUpdate.c — background self-update (Build 1.47)
    ---------------------------------------------------------------------------------------
    4More's tested update mechanics, ported to 4Tab's C. One fetch, one verdict, one staging:
 

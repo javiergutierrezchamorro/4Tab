@@ -1,4 +1,4 @@
-/* 4Tab — Build 1.46
+/* 4Tab — Build 1.47
    Windows 11 look (panel sized to its tiles, large thumbnails, close button on rollover),
    keyboard hook on its own thread + 500 ms watchdog, cached icons/fonts/theme,
    double-buffered partial repaints painted immediately (no round-trip through the queue).
@@ -24,9 +24,9 @@
    Exit. While paused the tray icon shows desaturated and its tooltip says so. The updater
    (4TabUpdate.c) checks the GitHub continuous release in the background and stages the new EXE
    and language INIs; they are swapped in before anything runs at next start.
-   Find My Mouse (optional, off by default): PowerToys-style spotlight — double left-Ctrl dims
-   every monitor except a circle around the cursor, which follows the mouse until a key or
-   click lands.
+   Find My Mouse (optional, off by default): PowerToys-style spotlight — two clean left-Ctrl
+   presses dim every monitor except a circle around the cursor, which zooms in, follows the
+   mouse, and ends at the first key press or mouse click.
    Keys 1-9, mouse wheel, min/max/close/end-task. */
 
 #include "4Tab.h"
@@ -840,8 +840,10 @@ static int CollectStep(void)
     }
     EnterCriticalSection(&g_csWin);
     for (i = 0; i < nDone; i++) {
+        BOOL found = FALSE;
         for (k = 0; k < g_cWin; k++) {
             if (g_win[k].hwnd != res[i].h) continue;
+            found = TRUE;
             g_win[k].exeTried = 1;
             if (res[i].exeOk && lstrcmpW(g_win[k].exe, res[i].exe)) { lstrcpynW(g_win[k].exe, res[i].exe, 64); changed = 1; }
             if (!g_win[k].haveTitle) {
@@ -863,6 +865,7 @@ static int CollectStep(void)
             }
             break;
         }
+        if (!found && res[i].ownIcon && res[i].icon) DestroyIcon(res[i].icon);  /* the window vanished: do not leak its icon */
     }
     LeaveCriticalSection(&g_csWin);
     return changed | diff;
@@ -950,8 +953,10 @@ static void BuildTheme(void)
     DeleteTheme();
     if (g_cfg.colours) g_th.light = g_cfg.colours == 2;
     else {
-        if (!RegDword(pers, L"AppsUseLightTheme", &v))  /* an app panel follows apps, not the taskbar */
-            RegDword(pers, L"SystemUsesLightTheme", &v);
+        /* the real Alt-Tab panel follows the Windows (system) theme, not the apps' one —
+           reading the apps key first made the panel disagree with the system switcher */
+        if (!RegDword(pers, L"SystemUsesLightTheme", &v))
+            RegDword(pers, L"AppsUseLightTheme", &v);
         g_th.light = v != 0;
     }
     if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent",
@@ -1577,7 +1582,17 @@ static void SwitchToWindow(HWND hwnd)
 {
     DWORD fg, us;
     if (IsWindow(hwnd)) {
-        if (IsIconic(hwnd)) ShowWindowAsync(hwnd, SW_RESTORE);
+        if (IsIconic(hwnd)) {
+            /* Windows (and OmniTab) bring a minimized window back in the state it had: a
+               maximized-then-minimized window returns maximized, a plain one returns normal.
+               The system records which one in WPF_RESTORETOMAXIMIZED. A plain SW_RESTORE
+               flattens the maximized case to its pre-maximize rectangle — and when this async
+               restore lands after SwitchToThisWindow has already brought the window back
+               maximized, it even un-maximizes it again. */
+            WINDOWPLACEMENT wp = { sizeof(wp) };
+            ShowWindowAsync(hwnd, GetWindowPlacement(hwnd, &wp) && (wp.flags & WPF_RESTORETOMAXIMIZED)
+                ? SW_SHOWMAXIMIZED : SW_RESTORE);
+        }
         /* 1) historical fast path */
         if (pSwitchToThisWindow) {
             pSwitchToThisWindow(hwnd, TRUE);
@@ -1885,27 +1900,38 @@ static LRESULT CALLBACK OverlayProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
 }
 
 /* ---- Find My Mouse ----
-   PowerToys' spotlight, rebuilt leaner: two quick left-Ctrl presses dim every monitor except a
-   soft circle around the cursor; the circle follows the mouse and the first key press or mouse
-   click brings the screen back (PowerToys' own state machine: press-to-press interval inside
-   the system double-click time, cursor unmoved between the presses).
-   Efficiency: ONE layered window over the whole virtual screen; the dim texture (premultiplied
-   per-pixel alpha, dim everywhere except the circle) is rendered ONCE per activation, and
-   following the cursor is a plain window MOVE — no repaint, no compositor upload per mouse
-   move, no Direct2D, no per-monitor windows. The texture carries a margin of one spotlight
-   radius on each side so the window can slide with the cursor while always covering the
-   screen; a size cap shrinks the circle on extreme multi-monitor rigs instead of ballooning
-   the surface. Everything is freed the moment the spotlight hides. */
+   PowerToys' spotlight, rebuilt leaner. Two CLEAN left-Ctrl presses (the second down only
+   counts after its key-up arrived, so a held key's auto-repeat — a stream of downs without an
+   up — can never fire it; both inside the system double-click time, no other key touched in
+   between, which also keeps AltGr, sent as Ctrl+RAlt on European layouts, and Ctrl+C, Ctrl+C
+   from ever faking it) dim every monitor except a soft circle around the cursor. While
+   active the circle follows the mouse and the first key press or mouse click ends it, exactly
+   like PowerToys; on entry the spotlight zooms from PowerToys' 200 % initial radius down to
+   100 % over its 500 ms animation.
+   Efficiency: ONE layered window covering the whole virtual screen, so no part of any monitor
+   can ever escape the dim (a window that slid with the cursor used to leave bright zones near
+   the screen edges — that was the "illumination" bug). The texture is premultiplied per-pixel
+   alpha, black everywhere except the circle, so only its alpha byte ever changes; following
+   the cursor rewrites the alpha of the band between the previous and the next circle (constant
+   restore + radial carve, integer math, no division inside the disk) and pushes one
+   UpdateLayeredWindow — nothing re-rendered that did not change. Everything is freed the
+   moment the spotlight hides. */
 
-#define FMM_DIM        128                /* backdrop alpha, 0-255: PowerToys' 50 % black */
+#define FMM_DIM        128                /* backdrop alpha: PowerToys' 50 % black overlay */
 #define FMM_RADIUS_D   100                /* spotlight radius at 96 dpi: PowerToys' default */
-#define FMM_TRACK_MS   16                 /* follow-the-cursor poll */
+#define FMM_ANIM_MS    500                /* PowerToys' AnimationDurationMs */
+#define FMM_TRACK_MS   16                 /* zoom / follow-the-cursor frame */
 
 static HWND    g_hFmm;                   /* the spotlight window, created once, reused */
-static HBITMAP g_hFmmBmp;                /* the dim texture, freed on hide */
+static HBITMAP g_hFmmBmp;                /* dim texture, freed on hide */
 static void*   g_pFmmBits;
-static int     g_cxFmm, g_cyFmm;         /* texture size: virtual screen + one radius per side */
-static POINT   g_ptFmm;                  /* cursor position the spotlight is drawn for */
+static HDC     g_hFmmDc;                 /* keeps the texture selected between updates */
+static int     g_cxFmm, g_cyFmm;         /* texture = whole virtual screen */
+static RECT    g_rcFmm;                  /* the virtual screen the texture spans */
+static int     g_rFmmBase;               /* spotlight radius at 100 % (dpi-scaled) */
+static int     g_rFmm;                   /* radius currently carved in the texture */
+static POINT   g_ptFmm;                  /* screen point the circle is carved for */
+static DWORD   g_fmmAnimEnd;             /* GetTickCount() when the zoom lands; 0 = done */
 
 static BOOL CALLBACK FmmVirtualCb(HMONITOR hMon, HDC hdc, LPRECT prc, LPARAM lp)
 {
@@ -1914,20 +1940,90 @@ static BOOL CALLBACK FmmVirtualCb(HMONITOR hMon, HDC hdc, LPRECT prc, LPARAM lp)
     return TRUE;
 }
 
+/* radial carve: alpha 0 inside r, ramping to the dim level across an r/3 feather. Black is
+   premultiplied by any alpha, so only the alpha byte changes; the disk needs no divisions and
+   dx^2 walks each row incrementally — only the feather ring divides, a fraction of the area. */
+static void FmmCarve(DWORD* px, int W, int H, int cx, int cy, int r)
+{
+    int F = r / 3, R2, O2, den;
+    int y0, y1, x0, x1, x, y;
+    if (!F) F = 1;
+    R2 = r * r; O2 = (r + F) * (r + F); den = O2 - R2;
+    y0 = cy - r - F > 0 ? cy - r - F : 0;
+    y1 = cy + r + F < H ? cy + r + F : H;
+    x0 = cx - r - F > 0 ? cx - r - F : 0;
+    x1 = cx + r + F < W ? cx + r + F : W;
+    for (y = y0; y < y1; y++) {
+        DWORD* row = px + (size_t)y * W;
+        int dx2 = (x0 - cx) * (x0 - cx) + (y - cy) * (y - cy);
+        for (x = x0; x < x1; x++) {
+            if (dx2 < O2) row[x] = dx2 <= R2 ? 0 : (DWORD)(FMM_DIM * (dx2 - R2) / den) << 24;
+            dx2 += 2 * (x - cx) + 1;
+        }
+    }
+}
+
+static void FmmPresent(void)
+{
+    BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    POINT src = { 0, 0 }, dst = { g_rcFmm.left, g_rcFmm.top };
+    SIZE size = { g_cxFmm, g_cyFmm };
+    HDC hdcScr = GetDC(NULL);
+    if (!hdcScr) return;
+    UpdateLayeredWindow(g_hFmm, hdcScr, &dst, &size, g_hFmmDc, &src, 0, &bf, ULW_ALPHA);
+    ReleaseDC(NULL, hdcScr);
+}
+
+/* re-carve the spotlight for a new cursor position / radius and push the texture. Runs on the
+   UI thread at animation speed and touches only the pixels the two circles overlap: the band
+   around both holes goes back to the constant dim colour, then the new hole is carved in. */
+static void FmmUpdate(POINT pt, int r)
+{
+    DWORD* px = (DWORD*)g_pFmmBits;
+    DWORD fill = (DWORD)FMM_DIM << 24;
+    int F = r / 3, Fo = g_rFmm / 3;
+    int ocx = g_ptFmm.x - g_rcFmm.left, ocy = g_ptFmm.y - g_rcFmm.top;
+    int cx = pt.x - g_rcFmm.left, cy = pt.y - g_rcFmm.top;
+    int x0, y0, x1, y1, x, y;
+    if (!px) return;
+    x0 = ocx - g_rFmm - Fo; if (cx - r - F < x0) x0 = cx - r - F;
+    y0 = ocy - g_rFmm - Fo; if (cy - r - F < y0) y0 = cy - r - F;
+    x1 = ocx + g_rFmm + Fo; if (cx + r + F > x1) x1 = cx + r + F;
+    y1 = ocy + g_rFmm + Fo; if (cy + r + F > y1) y1 = cy + r + F;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > g_cxFmm) x1 = g_cxFmm;
+    if (y1 > g_cyFmm) y1 = g_cyFmm;
+    if (x1 <= x0 || y1 <= y0) return;
+    for (y = y0; y < y1; y++) {
+        DWORD* row = px + (size_t)y * g_cxFmm;
+        for (x = x0; x < x1; x++) row[x] = fill;
+    }
+    FmmCarve(px, g_cxFmm, g_cyFmm, cx, cy, r);
+    g_ptFmm = pt; g_rFmm = r;
+    FmmPresent();
+}
+
 static LRESULT CALLBACK FmmProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: ValidateRect(hWnd, NULL); return 0;
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
-    case WM_TIMER:                                    /* the spotlight tracks the cursor */
+    case WM_TIMER:                                    /* zoom animation, then follow the cursor */
         if (wp == 1) {
+            DWORD now = GetTickCount();
             POINT pt;
-            if (GetCursorPos(&pt) && (pt.x != g_ptFmm.x || pt.y != g_ptFmm.y)) {
-                g_ptFmm = pt;
-                SetWindowPos(hWnd, NULL, pt.x - g_cxFmm / 2, pt.y - g_cyFmm / 2, 0, 0,
-                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);   /* a move, not a repaint */
+            int r = g_rFmmBase;
+            if (g_fmmAnimEnd) {
+                if ((LONG)(now - g_fmmAnimEnd) < 0) { /* Q8 ease-out from the 2x entry zoom */
+                    DWORD t = (now - (g_fmmAnimEnd - FMM_ANIM_MS)) * 256 / FMM_ANIM_MS;
+                    int q = 256 - (int)(t > 256 ? 256 : t);
+                    r = g_rFmmBase * (256 + q * q / 256) / 256;
+                } else g_fmmAnimEnd = 0;
             }
+            if (GetCursorPos(&pt) && (pt.x != g_ptFmm.x || pt.y != g_ptFmm.y || r != g_rFmm))
+                FmmUpdate(pt, r);
         }
         return 0;
     case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_XBUTTONDOWN:
@@ -1939,66 +2035,54 @@ static LRESULT CALLBACK FmmProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
 
 static void FmmShow(void)
 {
-    RECT vs = { 0, 0, 0, 0 };
     POINT pt;
     UINT dx = 96, dy = 96;
-    int R, F, W, H, cx, cy, R2, O2, x, y;
+    int W, H, R;
     DWORD* px;
     if (!g_hFmm) {
         g_hFmm = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             APP_FMM, L"", WS_POPUP, 0, 0, 100, 100, NULL, NULL, g_hInst, NULL);
         if (!g_hFmm) return;
     }
-    EnumDisplayMonitors(NULL, NULL, FmmVirtualCb, (LPARAM)&vs);
+    g_rcFmm.left = g_rcFmm.top = g_rcFmm.right = g_rcFmm.bottom = 0;
+    EnumDisplayMonitors(NULL, NULL, FmmVirtualCb, (LPARAM)&g_rcFmm);
+    W = g_rcFmm.right - g_rcFmm.left;
+    if (W <= 0) return;                               /* no monitor: nothing to dim */
     if (!GetCursorPos(&pt)) return;
     GetDpiForMonitor(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &dx, &dy);
     R = Sc(FMM_RADIUS_D, dx ? dx : 96);
-    F = R / 3;                                        /* soft edge of the circle */
-    W = vs.right - vs.left + 2 * R; H = vs.bottom - vs.top + 2 * R;
-    while ((LONGLONG)W * H > 64 * 1024 * 1024 && R > 64) {   /* 256 MB cap: shrink, never balloon */
-        R -= 16; F = R / 3;
-        W = vs.right - vs.left + 2 * R; H = vs.bottom - vs.top + 2 * R;
+    g_rFmmBase = R;
+    H = g_rcFmm.bottom - g_rcFmm.top;
+    if (g_hFmmBmp && (g_cxFmm != W || g_cyFmm != H)) {   /* the desktop changed size */
+        if (g_hFmmDc) { DeleteDC(g_hFmmDc); g_hFmmDc = NULL; }
+        DeleteObject(g_hFmmBmp); g_hFmmBmp = NULL;
     }
-    if (g_hFmmBmp && (g_cxFmm != W || g_cyFmm != H)) { DeleteObject(g_hFmmBmp); g_hFmmBmp = NULL; g_pFmmBits = NULL; }
     if (!g_hFmmBmp) {
         BITMAPINFO bi;
+        HDC hdc;
         ZeroMemory(&bi, sizeof(bi));
         bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
         bi.bmiHeader.biWidth = W; bi.bmiHeader.biHeight = -H;
         bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
         g_hFmmBmp = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &g_pFmmBits, NULL, 0);
         if (!g_hFmmBmp) return;
+        hdc = CreateCompatibleDC(NULL);
+        if (!hdc) { DeleteObject(g_hFmmBmp); g_hFmmBmp = NULL; return; }
+        g_hFmmDc = hdc;
+        SelectObject(g_hFmmDc, g_hFmmBmp);
         g_cxFmm = W; g_cyFmm = H;
-        px = (DWORD*)g_pFmmBits;
-        for (x = 0; x < W * H; x++) px[x] = (DWORD)FMM_DIM << 24;   /* premultiplied dim black */
-        cx = W / 2; cy = H / 2; R2 = R * R; O2 = (R + F) * (R + F);
-        for (y = cy - R - F > 0 ? cy - R - F : 0; y <= cy + R + F && y < H; y++) {
-            int dy2 = (y - cy) * (y - cy);
-            DWORD* row = px + (size_t)y * W;
-            for (x = cx - R - F > 0 ? cx - R - F : 0; x <= cx + R + F && x < W; x++) {
-                int d2 = (x - cx) * (x - cx) + dy2;
-                if (d2 >= O2) continue;               /* outside the feather: stays dim */
-                if (d2 <= R2) row[x] = 0;             /* clear circle */
-                else {
-                    int a = FMM_DIM * (d2 - R2) / (O2 - R2);
-                    row[x] = (DWORD)a << 24;          /* smooth radial falloff, integer math only */
-                }
-            }
-        }
     }
-    g_ptFmm = pt;
+    /* the dimmed surface is one constant DWORD (premultiplied black at FMM_DIM) — the fill is
+       a plain store loop and the spotlight only has to be carved at the cursor */
+    px = (DWORD*)g_pFmmBits;
     {
-        BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
-        POINT src = { 0, 0 }, dst = { pt.x - W / 2, pt.y - H / 2 };
-        SIZE  size = { W, H };
-        HDC hdcScr = GetDC(NULL);
-        HDC hdc = CreateCompatibleDC(hdcScr);
-        HGDIOBJ old = SelectObject(hdc, g_hFmmBmp);
-        UpdateLayeredWindow(g_hFmm, hdcScr, &dst, &size, hdc, &src, 0, &bf, ULW_ALPHA);
-        SelectObject(hdc, old);
-        DeleteDC(hdc);
-        ReleaseDC(NULL, hdcScr);
+        size_t n = (size_t)W * (size_t)H, i;
+        for (i = 0; i < n; i++) px[i] = (DWORD)FMM_DIM << 24;
     }
+    g_ptFmm = pt; g_rFmm = 2 * R;                     /* PowerToys' entry zoom: 200 % -> 100 % */
+    FmmCarve(px, W, H, pt.x - g_rcFmm.left, pt.y - g_rcFmm.top, 2 * R);
+    g_fmmAnimEnd = GetTickCount() + FMM_ANIM_MS;
+    FmmPresent();
     SetWindowPos(g_hFmm, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     SetTimer(g_hFmm, 1, FMM_TRACK_MS, NULL);
     g_bFmmOn = 1;
@@ -2010,18 +2094,23 @@ static void FmmHide(void)
         KillTimer(g_hFmm, 1);
         ShowWindow(g_hFmm, SW_HIDE);
     }
-    if (g_hFmmBmp) { DeleteObject(g_hFmmBmp); g_hFmmBmp = NULL; g_pFmmBits = NULL; }
+    if (g_hFmmDc) { DeleteDC(g_hFmmDc); g_hFmmDc = NULL; }
+    if (g_hFmmBmp) { DeleteObject(g_hFmmBmp); g_hFmmBmp = NULL; }
+    g_pFmmBits = NULL;
+    g_fmmAnimEnd = 0;
     g_bFmmOn = 0;
 }
 
-/* runs on the hook thread for every physical key event; never swallows anything. Hosts
-   PowerToys' double-left-Ctrl state machine: the press-to-press interval must fall inside
-   GetDoubleClickTime (and not faster than a fifth of it — keyboards that stutter), the cursor
-   must not have moved between the presses, and no other key may be touched in between — which
-   also keeps AltGr (Ctrl+RAlt on European layouts) from ever faking a double Ctrl. */
+/* runs on the hook thread for every physical key event; never swallows anything. Two CLEAN
+   presses: the second left-Ctrl down only counts once its key-up arrived — a held key's
+   auto-repeat is downs without an up and can never fire (a single press or a hold used to
+   flash the spotlight). The pair must land inside GetDoubleClickTime (and not faster than a
+   fifth of it, which rejects double-firing keyboards); no other key may be touched in
+   between — which also keeps AltGr (Ctrl+RAlt on European layouts) and Ctrl+C, Ctrl+C from
+   ever faking a double Ctrl. */
 static DWORD s_fmmTick;
-static POINT s_fmmPt;
-static BYTE  s_fmmArm;
+static BYTE  s_fmmArm;                                /* saw a clean left-Ctrl press */
+static BYTE  s_fmmUp;                                 /* and its release */
 
 static void FmmKey(UINT vk, int down)
 {
@@ -2031,21 +2120,22 @@ static void FmmKey(UINT vk, int down)
         return;
     }
     if (vk != VK_LCONTROL) { s_fmmArm = 0; return; }  /* only a clean Ctrl, Ctrl pair arms */
-    if (!down) return;
-    if (s_fmmArm) {
+    if (!down) {
+        s_fmmUp = s_fmmArm;                           /* the release arms the next press */
+        return;
+    }
+    if (s_fmmArm && s_fmmUp) {
         DWORD now = GetTickCount(), dt = GetDoubleClickTime(), lo = dt / 5;
-        POINT pt;
-        s_fmmArm = 0;
         if (lo > 100) lo = 100;
-        GetCursorPos(&pt);
-        if (now - s_fmmTick >= lo && now - s_fmmTick <= dt && pt.x == s_fmmPt.x && pt.y == s_fmmPt.y) {
+        if (now - s_fmmTick >= lo && now - s_fmmTick <= dt) {
+            s_fmmArm = 0; s_fmmUp = 0;
             PostMessageW(g_hMsgWnd, WM_APP_FMM, 1, 0);
             return;
         }
     }
     s_fmmArm = 1;                                     /* (re)arm with this press */
+    s_fmmUp = 0;
     s_fmmTick = GetTickCount();
-    GetCursorPos(&s_fmmPt);
 }
 
 /* ---- keyboard hook (own thread: the hook must answer within the system timeout) ---- */

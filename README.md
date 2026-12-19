@@ -74,6 +74,9 @@ Most window switchers force a choice: good-looking *or* fast. 4Tab refuses the t
   to the exe; the UI language of Windows picks the right one automatically.
 - **`4Tab.ini` persistence** for every setting.
 
+<img width="702" height="709" alt="image" src="https://github.com/user-attachments/assets/cad7df41-506e-4877-95c8-2e052e31ff81" />
+
+
 ## Keys
 
 | Key | Action |

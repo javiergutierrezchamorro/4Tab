@@ -184,7 +184,70 @@
    message can never arrive; a fresh session resets the mouse hook's move-throttle stamp, so a
    fast re-trigger cannot swallow its first tracking tick; two stacked FmmShow comments merged.
    No dead symbols, no debug remnants; the structural, catalogue, INI and reconciler checks all
-   pass. */
+   pass.
+   Build 2.05: the panel learns the other inputs and the desktops learn to filter.
+   - Win+Tab → 4Tab (the optional Task View replacement): while ReplaceWinTab is on (it is),
+     the keyboard hook intercepts Win+Tab, swallows it so the Task View never opens, and shows
+     the same panel in the sticky Win-chord session; the Win release is masked through the
+     ledger so Start never flashes. The gesture stays Windows' — with the real Task View (or
+     the panel) already foreground, Tab passes through untouched. That is what replacing Task
+     View means: the full-screen window grid Windows ships for touch and handhelds becomes
+     4Tab's panel, controller-ready through the gamepad path below — exactly what the ROG Xbox
+     Ally-class handhelds need, where Task View is awkward and the new full-screen launcher is
+     where Microsoft is pushing the gesture.
+   - Gamepad (RawInput): a controller opens and drives the panel — A commits, B/Start cancel,
+     Start opens, D-pad and left stick navigate with 150 ms auto-repeat, LB/RB jump eight tiles,
+     X closes and Y minimizes the selected window. HidP_* reads the standard HID usages
+     (hid.dll — an XP-era system DLL, no vendor SDK), so any Xbox-layout pad works; the
+     RIDEV_INPUTSINK registration on the message window delivers WM_INPUT even under a
+     fullscreen game. Everything runs on the UI thread, buttons are edge-triggered there.
+   - Virtual desktops, Windows 11 style: the documented shell object IVirtualDesktopManager is
+     created on the collector thread and classifies every window once per generation — never on
+     the show path, which stays strictly message-free (an RPC to the shell could hang exactly
+     like a message to a hung window). Default: only the current desktop's windows, which is
+     Windows 11's own Alt+Tab default. VirtualDesktops=1 lists every desktop in MRU order, and
+     tiles from another desktop carry a "Desktop N" strip below the thumbnail, like Task View's
+     labels; activation still walks to the window's desktop on its own. The class is absent
+     before Windows 10 1607 — a failed query reads "unknown", and unknown never hides a tile.
+   - Shake to activate: Find My Mouse also fires on a mouse shake, PowerToys' other activation.
+     To keep the idle program free of a resident mouse hook, the detector is armed only after
+     3 s of total input silence (GetLastInputInfo, polled by a timer) and disarms again once
+     movement resumes and reads normal: a shake is a long path inside a 500 ms window with six
+     direction reversals, more than any normal gesture produces. The spotlight's WH_MOUSE_LL
+     observer and the detector share one hook; FindShake=0 keeps Ctrl-only.
+   - Wheel: over a panel, the wheel walks the selection from the hovered tile with proper notch
+     accumulation (high-resolution wheels included); over the dim, the wheel resizes the
+     spotlight live and the size persists (FmmRadius, 96-dpi px, 0 = PowerToys' default).
+   - Memory: one shared DIB pool now serves overlay backbuffers, the Find My Mouse dim texture
+     and the fullscreen preview frame — equal-size reacquires after a DPI/topology change are
+     pointer swaps instead of free+realloc, the resident set is byte-bounded and evicted
+     least-recently-released. The window cache and the collector's scratch buffers grow on
+     demand to the real window count instead of assuming MAX_WINDOWS up front.
+   - Timing: a QPC micro-chronometer rings show / relayout / collector-pass / snapshot phases;
+     double-clicking the About dialog prints last/min/avg/max in µs — regressions are now
+     catchable without external instrumentation.
+   - Taskbar at any edge (26H2): PanelAnchor=1 pins the panel to the edge that faces away from
+     the taskbar instead of centring it in the work area; the edge is read from the AppBar
+     windows of the panel's monitor (class + rect, message-free) with ABM_GETTASKBARPOS as the
+     primary fallback.
+   - Theme signals: ColorPrevalence decides the selection ring — accent while the user shows
+     the accent colour on system chrome, the neutral system-switcher ring otherwise — and the
+     About/Settings dialogs get dark title bars that follow the theme.
+   Build 2.05 fix: hidpi.h needs NTSTATUS, which WIN32_LEAN_AND_MEAN leaves out of windows.h (typedef added
+   before the include); FetchRes is declared before its scratch pointer (C2143/C4133); WinInfo gains vdOk;
+   HidP_GetValueCaps gets a USHORT length; the RAWINPUT buffer is 8-aligned.
+   Sweep pass: the shake detector is rewritten as a streaming stroke counter (the old 14-sample ring
+   spanned milliseconds at 1000 Hz and could never see a shake); its 750 ms idle poll now exists only
+   while Find My Mouse + shake are on and 4Tab is not paused; Shake sits under Find My Mouse in
+   Preferences and follows its enabled state; the tile-tooltip rects refresh after the first frame and
+   thumbnails instead of inside the show path; MSIX/Store runs keep the INI in %LOCALAPPDATA%\\4Tab and
+   switch the updater and Run-key autostart off; dead DibSlot.tick and three dead locals removed.
+   Second sweep: a failed realloc can no longer drop the window cache or overflow it (FastCollect and
+   CollectStep clamp to the capacity actually obtained); the tooltip text is built with bounded
+   wnsprintfW/StrCatBuffW; the overlay pair is placed with one batched DeferWindowPos that skips an
+   unchanged position or size (no DWM surface reallocation on repeated Alt+Tabs); a "paint" ring in the
+   About splits RenderFull out of the relayout figure.
+   README spells out the Task View / handheld story and the 24H2/25H2 Alt+Tab freeze argument. */
 
 #include "4Tab.h"
 #include "4TabUpdate.h"
@@ -193,6 +256,14 @@
 #include <mmsystem.h>               /* timeBeginPeriod: full frame rate for the FMM zoom (LEAN_AND_MEAN drops it) */
 #include <psapi.h>                   /* GetProcessMemoryInfo (PSAPI_VERSION=1): the tooltip's memory line */
 #include <wtsapi32.h>                /* session lock / disconnect: the frame cache is dropped */
+#ifndef _NTDEF_
+#ifndef NTSTATUS
+typedef LONG NTSTATUS;               /* hidpi.h needs it; WIN32_LEAN_AND_MEAN leaves it out of windows.h */
+#endif
+#endif
+#include <hidusage.h>                /* gamepad usages (HID_USAGE_PAGE_GENERIC, HATSWITCH) */
+#include <hidpi.h>                   /* HidP_*: parse raw gamepad reports without vendor SDKs */
+#include <malloc.h>                  /* _aligned_malloc/_aligned_realloc: the grown window cache */
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "winmm.lib")
@@ -207,6 +278,7 @@
                                           (see MonitorDpi) so the binary keeps no 8.1+ load-time import */
 #pragma comment(lib, "uuid.lib")
 #pragma comment(lib, "comctl32.lib")   /* TaskDialogIndirect: the update result dialog */
+#pragma comment(lib, "hid.lib")     /* hid.dll ships since XP: HidP_* parse the gamepad's raw HID reports */
 
 #define W2(x) L##x
 #define W1(x) W2(x)
@@ -242,6 +314,8 @@
 #define TM_FMMTRACK     4                  /* FMM circle follow: on the msg window so it always pumps */
 #define TM_WATCHDOG     5                  /* Alt state / hook-alive check (was on the old hook thread) */
 #define TM_DISPDEB      6                  /* display-change burst: one relayout once it settles */
+#define TM_SHAKEARM     7                  /* arms/disarms the shake detector from input-idle polls */
+#define TM_GAMEPAD      8                  /* stick / D-pad auto-repeat while the panel is open */
 #define WATCHDOG_MS     500                /* hook-thread watchdog: Alt state check interval */
 #define HOOK_BUDGET_MS  200                /* everything on the hook's thread parks it at most this
                                               long: since Windows 7 a LL callback over
@@ -344,6 +418,8 @@ typedef struct {
 
 typedef struct {
     HMONITOR hMon; RECT rcWork; RECT rcMon; int dpi;
+    int taskEdge;                       /* edge hosting a taskbar: 0 top, 1 bottom, 2 left, 3 right,
+                                           -1 unknown yet (PanelAnchor's opposite-edge pinning) */
     DWORD modeW, modeH;                 /* desktop (registry) mode: the baseline the fullscreen
                                            classifier compares the live mode against */
     WCHAR dev[32];                      /* display device for EnumDisplaySettingsExW */
@@ -352,13 +428,15 @@ typedef struct {
 typedef struct {
     int light;
     COLORREF panel, tileSel, tileUnsel, stroke, text, textDim, accent, thumbStroke;
+    COLORREF ring;                      /* selection ring: accent when ColorPrevalence, else neutral */
     HBRUSH bPanel, bSel, bUnsel, bClose, bThumb;
 } Theme;
 
 static HINSTANCE g_hInst;
 static HWND      g_hMsgWnd;
 static DWORD     g_dwPid;               /* our own process id, read once: CanBeTile runs for every window */
-static Settings  g_cfg = { 0, 1, 1, 0, 0, 0, 0, 1, 0, 1, 1, 0, L"" };
+static int       g_fmmUser;             /* Find My Mouse spotlight radius, 96-dpi px (FmmRadius; 0 = default) */
+static Settings  g_cfg = { 0, 1, 1, 0, 0, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, L"" };
 static WCHAR     g_szIniPath[MAX_PATH], g_szExeDir[MAX_PATH];
 static NOTIFYICONDATAW g_nid;
 static HICON     g_hIconNrm, g_hIconGray;   /* tray icon and its desaturated paused twin */
@@ -373,15 +451,89 @@ static volatile LONG g_bVisible;
 static int       g_iSelected, g_iHot, g_bHotX, g_iActiveMon, g_bBigIcons, g_nRefresh;
 static int       g_cWin, g_cTile, g_cMon, g_cOv;
 static int       g_monDirty = 1;        /* re-enumerate monitors after display topology change */
-static CACHEALIGN WinInfo g_win[MAX_WINDOWS];
+/* collector fetch ticket: what a window still needs, moved up here so the heap scratch buffers
+   above can carry it (the type used to be declared next to the collector code) */
+#define NEED_TITLE  1
+#define NEED_ICON   2
+#define NEED_VD     4
+
+/* virtual-desktop classification (Build 2.05) */
+#define VD_UNKNOWN  0
+#define VD_CURRENT  1
+#define VD_OTHER    2
+
+typedef struct {
+    HWND   h;
+    int    need, tOk, ownIcon, aumidMiss;
+    WCHAR  title[MAX_TITLE];
+    HICON  icon;
+    BYTE   vd;                         /* 0 query failed / API absent, else VD_CURRENT/VD_OTHER */
+    BYTE   vdOk;                       /* the desktop id came with it */
+    GUID   vdId;
+} FetchRes;
+
+/* ---- window cache: heap, grown on demand to the real window count (Build 2.05) ----
+   g_win and its FastCollect rebuild buffer used to be fixed MAX_WINDOWS arrays (~560 KB of
+   always-resident statics for a machine with twenty windows open). Both now grow lazily —
+   start at 64, double up to MAX_WINDOWS, aligned 64 so the cache-line walk the snapshot does
+   on x64/ARM64 keeps its alignment — and the collector's fetch scratch grows the same way.
+   Capacity never shrinks mid-session (no realloc on the hot path); FreeWinCache returns it
+   all at shutdown. */
+static WinInfo*  g_win;                 /* CACHEALIGN: _aligned_malloc(64) keeps the base 64-aligned */
+static WinInfo*  s_nwScratch;           /* FastCollect's rebuild buffer, same capacity as g_win */
+static FetchRes* s_resScratch;          /* CollectStep's fetch buffer, grows with the work list */
+static int       g_capWin, s_capRes;
 static int       g_tile[MAX_WINDOWS];
+
+
+/* grow the cache + rebuild buffer to hold n entries (max MAX_WINDOWS); the callers hold
+   g_csWin or run before the collector starts, so the realloc never races a reader */
+static void EnsureWinCap(int n)
+{
+    int nc;
+    if (n <= g_capWin) return;
+    nc = g_capWin ? g_capWin * 2 : 64;
+    while (nc < n) nc *= 2;
+    if (nc > MAX_WINDOWS) nc = MAX_WINDOWS;
+    {                                             /* temporaries: a failed realloc must never drop the old block */
+        WinInfo* a = (WinInfo*)_aligned_realloc(g_win, sizeof(WinInfo) * (size_t)nc, 64);
+        WinInfo* b;
+        if (a) g_win = a;
+        else return;                              /* old buffers stay valid at the old capacity */
+        b = (WinInfo*)_aligned_realloc(s_nwScratch, sizeof(WinInfo) * (size_t)nc, 64);
+        if (b) { s_nwScratch = b; g_capWin = nc; }
+    }
+}
+
+static void EnsureResCap(int n)
+{
+    int nc;
+    if (n <= s_capRes) return;
+    nc = s_capRes ? s_capRes * 2 : 64;
+    while (nc < n) nc *= 2;
+    if (nc > MAX_WINDOWS) nc = MAX_WINDOWS;
+    {
+        FetchRes* a = (FetchRes*)_aligned_realloc(s_resScratch, sizeof(FetchRes) * (size_t)nc, 64);
+        if (a) { s_resScratch = a; s_capRes = nc; }
+    }
+}
+
+/* shutdown: everything the caches grew goes back to the heap */
+static void FreeWinCache(void)
+{
+    if (g_win) { _aligned_free(g_win); g_win = NULL; }
+    if (s_nwScratch) { _aligned_free(s_nwScratch); s_nwScratch = NULL; }
+    if (s_resScratch) { _aligned_free(s_resScratch); s_resScratch = NULL; }
+    g_capWin = s_capRes = 0;
+}
+
 static MonInfo   g_mons[MAX_MONITORS];
 static Overlay   g_ov[MAX_MONITORS];
 static WCHAR     g_szSearch[MAX_SEARCH];
 static POINT     g_ptMouse;
 static Theme     g_th;
 static int       g_themeEpoch;          /* bumped by BuildTheme: pens tied to the epoch */
-static int       g_sysLight, g_sysHc;   /* the system theme BuildTheme saw: a change is detected at every show */
+static int       g_sysLight, g_sysHc, g_sysCp;   /* the system theme BuildTheme saw: a change is detected at every show */
 static COLORREF  g_sysAcc1, g_sysAcc2;
 static HBRUSH    g_brKey;
 static int       g_pressP = -1, g_pressX;
@@ -463,6 +615,23 @@ static void RelayoutAll(void);
 static void ShowSwitcher(int dir, int how);
 static void RenderFull(const Overlay* o);
 static void FsFrameCapture(void);                 /* collector's fullscreen frame step */
+static HBITMAP DibAcquire(int w, int h, void** bits);   /* shared 32-bpp DIB pool (Build 2.05) */
+static void DibRelease(HBITMAP hbm);
+static void DibPoolFree(void);
+static void EnsureWinCap(int n);                  /* window cache grows to the real window count */
+static void FreeWinCache(void);
+static int  TaskbarEdgeFor(int m);                /* which edge of a monitor hosts its taskbar */
+static void MouseHookUpdate(void);                /* one WH_MOUSE_LL for FMM tracking + shake */
+static void ShakeMove(const MSLLHOOKSTRUCT* m);   /* shake detector: one observed move tick */
+static void ShakeArmTick(void);                   /* arm the shake detector on input silence */
+static void ShakeReset(void);
+static void ShakeTimerSync(void);                 /* run the idle poll only while the shake feature can fire */
+static int  TileVdTag(const WinInfo* w);          /* does this tile carry the "Desktop N" strip */
+static void GamepadRegister(void);                /* RawInput sink on the message window */
+static void GamepadShutdown(void);
+static void GamepadInput(HRAWINPUT h, WPARAM wp); /* WM_INPUT: HID report → panel actions */
+static void GamepadNav(int dir);
+static void PerfReport(HWND owner);               /* About double-click: µs per phase */
 
 /* Scale a design-pixel length by the monitor DPI. MulDiv's 64-bit intermediate is not needed:
    every input is bounded (<= ~500 dp, dpi <= 480), so one 32-bit imul plus a rounded division
@@ -474,6 +643,30 @@ static void FsFrameCapture(void);                 /* collector's fullscreen fram
 #endif
 static SC_INLINE int Sc(int v, int dpi) { return (v * dpi + 48) / 96; }
 
+/* ---- µs chronometer (Build 2.05) ----
+   QueryPerformanceCounter rings for the phases whose regressions a stopwatch cannot see:
+   show (snapshot + rebuild + first painted frame), relayout (one overlay pass), the collector
+   pass and the message-free snapshot itself. Running last/min/avg/max statistics live on the
+   UI thread (show, relayout) or the collector thread (its two) — never shared across threads.
+   The About dialog prints them on a double click, so latency work needs no external tooling. */
+typedef struct { DWORD n; double last, min, max, sum; } PerfRing;
+static PerfRing g_perfShow, g_perfLayout, g_perfPaint, g_perfCollect, g_perfSnap;
+static LARGE_INTEGER g_perfQpf;                    /* counter frequency, queried once */
+static void PerfBegin(LARGE_INTEGER* t) { QueryPerformanceCounter(t); }
+static void PerfEnd(PerfRing* r, const LARGE_INTEGER* t)
+{
+    LARGE_INTEGER e;
+    double us;
+    QueryPerformanceCounter(&e);
+    if (!g_perfQpf.QuadPart) QueryPerformanceFrequency(&g_perfQpf);
+    us = (double)(e.QuadPart - t->QuadPart) * 1000000.0 / (double)g_perfQpf.QuadPart;
+    if (!r->n || us < r->min) r->min = us;
+    if (!r->n || us > r->max) r->max = us;
+    r->sum += us;
+    r->last = us;
+    r->n++;
+}
+/* PerfReport is defined next to TaskInfo, the dialog it prints into (About double click) */
 /* ---- i18n ---- */
 static void LangListCatalogs(WCHAR codes[][8], int* pCount)
 {
@@ -557,11 +750,30 @@ static void LangDialog(HWND hDlg)
 }
 
 /* ---- settings ---- */
+/* MSIX / Store: the package directory is read-only, so the settings live in %LOCALAPPDATA%\4Tab
+   (the catalogues are only read and stay next to the EXE); the self-updater and the Run-key
+   autostart are off there — the Store updates the package and the manifest's startupTask
+   handles the sign-in launch. Detection is run-time bound (Windows 8+ kernel32). */
+static BYTE g_bPackaged;
+
 static void BuildIniPath(void)
 {
+    typedef LONG (WINAPI* PFN_GCPFN)(UINT32*, PWSTR);
+    PFN_GCPFN pf = (PFN_GCPFN)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetCurrentPackageFullName");
+    UINT32 n = 0;
     GetModuleFileNameW(NULL, g_szExeDir, MAX_PATH);
     PathRemoveFileSpecW(g_szExeDir);
     PathCombineW(g_szIniPath, g_szExeDir, INI_NAME);
+    g_bPackaged = (BYTE)(pf && pf(&n, NULL) == ERROR_INSUFFICIENT_BUFFER);
+    if (g_bPackaged) {
+        WCHAR dir[MAX_PATH];
+        DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", dir, MAX_PATH);
+        if (len && len < MAX_PATH - 16) {
+            PathAppendW(dir, L"4Tab");
+            CreateDirectoryW(dir, NULL);
+            PathCombineW(g_szIniPath, dir, INI_NAME);
+        }
+    }
 }
 
 static int IniInt(LPCWSTR key, int def, int hi)
@@ -583,6 +795,10 @@ static void LoadSettings(void)
     g_cfg.selectOnHover     = IniInt(L"SelectOnHover", 1, 1);
     g_cfg.replaceWinTab     = IniInt(L"ReplaceWinTab", 1, 1);
     g_cfg.fullFrames        = IniInt(L"FullscreenFrames", 0, 1);   /* opt-in: resident frame of a fullscreen foreground */
+    g_cfg.findShake         = IniInt(L"FindShake", 1, 1);          /* PowerToys' other activation: shake the mouse */
+    g_cfg.vdMode            = IniInt(L"VirtualDesktops", 0, 1);    /* 0 = current desktop only, like Windows 11's Alt+Tab */
+    g_cfg.panelAnchor       = IniInt(L"PanelAnchor", 0, 1);        /* 1 = pin the panel opposite the taskbar */
+    g_fmmUser               = IniInt(L"FmmRadius", 0, 600);        /* 0 = PowerToys' default spotlight size */
     GetPrivateProfileStringW(L"Settings", L"Language", L"auto", g_cfg.lang, 16, g_szIniPath);
 }
 
@@ -601,6 +817,9 @@ static void SaveSettings(void)
     WINT(L"SelectOnHover",     g_cfg.selectOnHover);
     WINT(L"ReplaceWinTab",     g_cfg.replaceWinTab);
     WINT(L"FullscreenFrames",  g_cfg.fullFrames);
+    WINT(L"FindShake",         g_cfg.findShake);
+    WINT(L"VirtualDesktops",   g_cfg.vdMode);
+    WINT(L"PanelAnchor",       g_cfg.panelAnchor);
 #undef WINT
     WritePrivateProfileStringW(L"Settings", L"Language", g_cfg.lang[0] ? g_cfg.lang : L"auto", g_szIniPath);
 }
@@ -664,6 +883,74 @@ static void InitBmi32(BITMAPINFO* bi, int w, int h)
     bi->bmiHeader.biPlanes = 1;
     bi->bmiHeader.biBitCount = 32;
     bi->bmiHeader.biCompression = BI_RGB;
+}
+
+/* ---- shared DIB pool (Build 2.05) ----
+   The overlay backbuffers, the Find My Mouse dim texture and the fullscreen preview frame are
+   all 32 bpp top-down DIB sections whose size tracks DPI and monitor topology; every resize
+   used to free + recreate, and two overlays of one size could never share. A small bounded
+   pool keeps released surfaces resident, so an equal-size acquire — the common case on DPI
+   changes and dual-monitor shows — is a pointer swap instead of an allocation. The resident
+   set is byte-bounded (DIB_POOL_KEEP); over the budget, releases delete immediately, so the
+   worst case is exactly the old behaviour, not growth. Slots also bound the pool; a surface
+   that finds no free slot is simply never tracked and deletes normally on release. */
+typedef struct { HBITMAP hbm; void* bits; int w, h; BYTE used; } DibSlot;
+#define DIB_POOL_SLOTS 20
+#define DIB_POOL_KEEP  (96u * 1024 * 1024)        /* ~ one 4K dim texture + the panels + slack */
+static DibSlot s_dib[DIB_POOL_SLOTS];
+
+static DWORD DibPoolBytes(void)
+{
+    DWORD b = 0;
+    int i;
+    for (i = 0; i < DIB_POOL_SLOTS; i++)
+        if (s_dib[i].hbm) b += (DWORD)s_dib[i].w * (DWORD)s_dib[i].h * 4;
+    return b;
+}
+
+static HBITMAP DibAcquire(int w, int h, void** bits)
+{
+    BITMAPINFO bi;
+    HBITMAP hbm;
+    void* p = NULL;
+    int i, slot = -1;
+    for (i = 0; i < DIB_POOL_SLOTS; i++)
+        if (s_dib[i].hbm && !s_dib[i].used && s_dib[i].w == w && s_dib[i].h == h) {
+            s_dib[i].used = 1;                    /* warm hit: same size, already resident */
+            if (bits) *bits = s_dib[i].bits;
+            return s_dib[i].hbm;
+        }
+    InitBmi32(&bi, w, h);
+    hbm = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &p, NULL, 0);
+    if (!hbm) { if (bits) *bits = NULL; return NULL; }
+    for (i = 0; i < DIB_POOL_SLOTS; i++)
+        if (!s_dib[i].hbm) { slot = i; break; }
+    if (slot >= 0) {
+        s_dib[slot].hbm = hbm; s_dib[slot].bits = p; s_dib[slot].w = w; s_dib[slot].h = h;
+        s_dib[slot].used = 1;
+    }                                             /* no slot: untracked, deletes on release */
+    if (bits) *bits = p;
+    return hbm;
+}
+
+static void DibRelease(HBITMAP hbm)
+{
+    int i;
+    if (!hbm) return;
+    for (i = 0; i < DIB_POOL_SLOTS; i++)
+        if (s_dib[i].hbm == hbm) {
+            s_dib[i].used = 0;
+            if (DibPoolBytes() > DIB_POOL_KEEP) { DeleteObject(hbm); ZeroMemory(&s_dib[i], sizeof(s_dib[i])); }
+            return;
+        }
+    DeleteObject(hbm);                            /* never tracked: the plain old free path */
+}
+
+static void DibPoolFree(void)
+{
+    int i;
+    for (i = 0; i < DIB_POOL_SLOTS; i++)
+        if (s_dib[i].hbm) { DeleteObject(s_dib[i].hbm); ZeroMemory(&s_dib[i], sizeof(s_dib[i])); }
 }
 
 /* a desaturated copy of the tray icon, shown while 4Tab is paused. The colour bitmaps of a
@@ -782,6 +1069,7 @@ static BOOL CALLBACK EnumMonCb(HMONITOR hMon, HDC hdc, LPRECT prc, LPARAM lp)
     g_mons[g_cMon].rcWork = mi.rcWork;
     g_mons[g_cMon].rcMon = mi.rcMonitor;
     g_mons[g_cMon].dpi = (int)MonitorDpi(hMon);
+    g_mons[g_cMon].taskEdge = -1;       /* resolved lazily, only when PanelAnchor asks for it */
     lstrcpynW(g_mons[g_cMon].dev, mi.szDevice, 32);
     /* the desktop mode is the registry's, not the live one: the baseline must not be recorded
        while an exclusive-fullscreen app already owns the monitor */
@@ -795,6 +1083,57 @@ static BOOL CALLBACK EnumMonCb(HMONITOR hMon, HDC hdc, LPRECT prc, LPARAM lp)
     g_monModeDiff[g_cMon] = 0;
     g_cMon++;
     return TRUE;
+}
+
+/* ---- taskbar edge per monitor (Build 2.05, PanelAnchor) ----
+   Windows 11 26H2 lets the taskbar sit on any edge of any monitor again, so the panel can be
+   pinned to the edge that faces AWAY from the bar. The AppBar windows are found by class name
+   (Shell_TrayWnd = primary, Shell_SecondaryTrayWnd = the per-monitor bars) and matched to the
+   monitor by MonitorFromWindow — class name and rect are kernel answers, no message, so the
+   same hung/elevated immunity as the show path holds. ABM_GETTASKBARPOS is the fallback for
+   the primary bar. Result cached per monitor enumeration; -1 = no bar found (keep centre). */
+typedef struct { HMONITOR hMon; RECT rcMon; int edge; } TbeCtx;
+
+static BOOL CALLBACK TaskbarEdgeCb(HWND h, LPARAM lp)
+{
+    static const LPCWSTR barCls[] = { L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd" };
+    TbeCtx* c = (TbeCtx*)lp;
+    WCHAR cls[24];
+    RECT r;
+    int i;
+    for (i = 0; i < (int)(sizeof(barCls) / sizeof(barCls[0])); i++)
+        if (GetClassNameW(h, cls, 24) && !lstrcmpW(cls, barCls[i])) break;
+    if (i == (int)(sizeof(barCls) / sizeof(barCls[0]))) return TRUE;
+    if (!IsWindowVisible(h) || IsIconic(h)) return TRUE;
+    if (MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) != c->hMon) return TRUE;
+    if (!GetWindowRect(h, &r)) return TRUE;
+    if (r.right - r.left >= r.bottom - r.top)           /* horizontal bar: hugs top or bottom */
+        c->edge = (r.top - c->rcMon.top <= c->rcMon.bottom - r.bottom) ? 0 : 1;
+    else                                                /* vertical bar: hugs left or right */
+        c->edge = (r.left - c->rcMon.left <= c->rcMon.right - r.right) ? 2 : 3;
+    return FALSE;                                       /* first bar on this monitor decides */
+}
+
+static int TaskbarEdgeFor(int m)
+{
+    TbeCtx c;
+    APPBARDATA ab;
+    if (m < 0 || m >= g_cMon) return -1;
+    if (g_mons[m].taskEdge >= 0) return g_mons[m].taskEdge;
+    c.hMon = g_mons[m].hMon; c.rcMon = g_mons[m].rcMon; c.edge = -1;
+    EnumWindows(TaskbarEdgeCb, (LPARAM)&c);
+    if (c.edge < 0) {                                   /* no per-monitor bar: try the primary */
+        ZeroMemory(&ab, sizeof(ab));
+        ab.cbSize = sizeof(ab);
+        if (SHAppBarMessage(ABM_GETTASKBARPOS, &ab) && MonitorFromRect(&ab.rc, MONITOR_DEFAULTTONEAREST) == c.hMon) {
+            if (ab.rc.right - ab.rc.left >= ab.rc.bottom - ab.rc.top)
+                c.edge = (ab.rc.top - c.rcMon.top <= c.rcMon.bottom - ab.rc.bottom) ? 0 : 1;
+            else
+                c.edge = (ab.rc.left - c.rcMon.left <= c.rcMon.right - ab.rc.right) ? 2 : 3;
+        }
+    }
+    g_mons[m].taskEdge = c.edge;
+    return c.edge;
 }
 
 static HMONITOR MonitorFromCursor(void)
@@ -1003,21 +1342,68 @@ static BOOL CALLBACK FastEnumCb(HWND hwnd, LPARAM lp)
     return TRUE;
 }
 
-#define NEED_TITLE  1
-#define NEED_ICON   2
-
+/* ---- virtual desktops (Build 2.05) ----
+   The documented shell object (IVirtualDesktopManager, CLSID VirtualDesktopManager, Windows 10
+   1607+) tells whether a top-level window sits on the current virtual desktop and which desktop
+   id it carries. Both answers are RPCs to the shell: a hung explorer could block them exactly
+   like a message to a hung window, so they run ONLY on the collector thread, never on the show
+   path — the show's message-free guarantee is untouched. Each window is asked once per
+   generation (every show bumps the generation), and unknown never hides a tile: on systems
+   without the class every window simply reads as "on the current desktop". The desktop ids
+   get stable ordinal numbers in first-seen order (the shell offers no public way to read the
+   user's own numbering), so foreign tiles can be labelled "Desktop N" like Task View's. */
+typedef struct IVdm IVdm;
 typedef struct {
-    HWND   h;
-    int    need, tOk, ownIcon, aumidMiss;
-    WCHAR  title[MAX_TITLE];
-    HICON  icon;
-} FetchRes;
+    HRESULT (STDMETHODCALLTYPE* QI)(IVdm*, REFIID, void**);
+    ULONG   (STDMETHODCALLTYPE* AddRef)(IVdm*);
+    ULONG   (STDMETHODCALLTYPE* Release)(IVdm*);
+    HRESULT (STDMETHODCALLTYPE* IsWindowOnCurrentVirtualDesktop)(IVdm*, HWND, BOOL*);
+    HRESULT (STDMETHODCALLTYPE* GetWindowDesktopId)(IVdm*, HWND, GUID*);
+    HRESULT (STDMETHODCALLTYPE* MoveWindowToDesktop)(IVdm*, HWND, GUID*);
+} IVdmVtbl;
+struct IVdm { const IVdmVtbl* lpVtbl; };
+static const CLSID s_vdCls = { 0xAA509086, 0x5CA9, 0x4C25, { 0x8F, 0x95, 0x58, 0x9D, 0x3C, 0x07, 0xB4, 0x8A } };
+static const IID   s_vdIid = { 0xA5CD92FF, 0x29BE, 0x454C, { 0x8D, 0x04, 0xD8, 0x28, 0x79, 0xFB, 0x3F, 0x1B } };
+static IVdm* g_pVdm;                               /* created on the collector thread's apartment */
+static GUID   s_vdOrd[16];                         /* desktops seen this session, in first-seen order */
+static int    s_cVdOrd;
+
+static void VdInit(void)
+{
+    if (FAILED(CoCreateInstance(&s_vdCls, NULL, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER, &s_vdIid, (void**)&g_pVdm)))
+        g_pVdm = NULL;                             /* pre-1607 Windows: every desktop is "current" */
+}
+
+static void VdShutdown(void)
+{
+    if (g_pVdm) { g_pVdm->lpVtbl->Release(g_pVdm); g_pVdm = NULL; }
+}
+
+static int VdOrdinal(const GUID* id)               /* UI thread only (tile paint): first-seen order */
+{
+    int i;
+    for (i = 0; i < s_cVdOrd; i++)
+        if (!memcmp(&s_vdOrd[i], id, sizeof(GUID))) return i + 1;
+    if (s_cVdOrd < (int)(sizeof(s_vdOrd) / sizeof(s_vdOrd[0]))) {
+        s_vdOrd[s_cVdOrd++] = *id;
+        return s_cVdOrd;
+    }
+    return 0;                                      /* beyond 16 desktops the label drops the number */
+}
 
 /* messaging part: runs on the collector thread only — never on the UI thread. Fetches only
    what the cache still lacks (the exe name never needs messages: FastCollect already has it) */
 static void FetchOne(HWND h, int need, FetchRes* r)
 {
     r->h = h; r->need = need; r->tOk = 0; r->ownIcon = 0; r->aumidMiss = 0; r->icon = NULL;
+    r->vd = 0; r->vdOk = 0; ZeroMemory(&r->vdId, sizeof(r->vdId));
+    if (need & NEED_VD && g_pVdm) {               /* shell RPC: collector thread only (see above) */
+        BOOL onCur = FALSE;
+        if (SUCCEEDED(g_pVdm->lpVtbl->IsWindowOnCurrentVirtualDesktop(g_pVdm, h, &onCur))) {
+            r->vd = onCur ? VD_CURRENT : VD_OTHER;
+            r->vdOk = SUCCEEDED(g_pVdm->lpVtbl->GetWindowDesktopId(g_pVdm, h, &r->vdId));
+        }
+    }
     if (need & NEED_TITLE) {
         DWORD_PTR got = 0;
         if (SendMessageTimeoutW(h, WM_GETTEXT, MAX_TITLE, (LPARAM)r->title, SMTO_ABORTIFHUNG | SMTO_BLOCK, TITLE_TIMEOUT_MS, &got) && got > 0) {
@@ -1079,20 +1465,24 @@ static void FastExeIcon(HWND h, DWORD pid, WCHAR* exe, HICON* cls)
    fields would be overwritten (and the moved HICONs leaked). */
 static void FastCollect(void)
 {
-    static CACHEALIGN WinInfo nw[MAX_WINDOWS];
     HWND zlist[MAX_WINDOWS];
     int nz, nn = 0, i, k;
+    LARGE_INTEGER tS;
     EnumCtx ctx;
+    PerfBegin(&tS);
     ctx.v = zlist; ctx.n = 0; ctx.cap = MAX_WINDOWS;
     EnumWindows(FastEnumCb, (LPARAM)&ctx);
     nz = ctx.n;
     EnterCriticalSection(&g_csWin);
+    if (nz > g_capWin) EnsureWinCap(nz);           /* the cache grows to the real window count */
+    if (!g_win || !s_nwScratch) { LeaveCriticalSection(&g_csWin); return; }   /* alloc failed: keep the old set */
+    if (nz > g_capWin) nz = g_capWin;              /* growth failed: list what fits, never write past the buffers */
     for (i = 0; i < nz; i++) {
         WinInfo* src = NULL;
         for (k = 0; k < g_cWin; k++) if (g_win[k].hwnd == zlist[i]) { src = &g_win[k]; break; }
-        if (src) nw[nn++] = *src;
+        if (src) s_nwScratch[nn++] = *src;
         else {
-            WinInfo* w = &nw[nn++];
+            WinInfo* w = &s_nwScratch[nn++];
             ZeroMemory(w, sizeof(*w));
             w->hwnd = zlist[i];
             w->hMon = MonitorOfWindow(zlist[i]);
@@ -1108,25 +1498,26 @@ static void FastCollect(void)
         }
     }
     for (i = 0; i < nn; i++) {                        /* message-free refresh + enrichment */
-        nw[i].hMon = MonitorOfWindow(nw[i].hwnd);     /* windows move and minimize: re-place them */
-        GetWindowRect(nw[i].hwnd, &nw[i].rcWin);      /* for the fullscreen classifier (no message) */
-        if (!nw[i].seeded) {
-            nw[i].seeded = 1;
-            FastExeIcon(nw[i].hwnd, nw[i].pid, nw[i].exe, &nw[i].clsIcon);
-            GetClassNameW(nw[i].hwnd, nw[i].cls, 40);   /* tooltip: identify the app by its class (no message) */
+        s_nwScratch[i].hMon = MonitorOfWindow(s_nwScratch[i].hwnd);   /* windows move and minimize: re-place them */
+        GetWindowRect(s_nwScratch[i].hwnd, &s_nwScratch[i].rcWin);    /* for the fullscreen classifier (no message) */
+        if (!s_nwScratch[i].seeded) {
+            s_nwScratch[i].seeded = 1;
+            FastExeIcon(s_nwScratch[i].hwnd, s_nwScratch[i].pid, s_nwScratch[i].exe, &s_nwScratch[i].clsIcon);
+            GetClassNameW(s_nwScratch[i].hwnd, s_nwScratch[i].cls, 40);   /* tooltip: identify the app by its class (no message) */
         }
         if (pIntTitle) {                              /* the kernel's own caption: no message, no UIPI limit, */
             WCHAR t[MAX_TITLE];                       /* so the first frame already carries the real titles */
-            if (pIntTitle(nw[i].hwnd, t, MAX_TITLE) > 0) {
+            if (pIntTitle(s_nwScratch[i].hwnd, t, MAX_TITLE) > 0) {
                 t[MAX_TITLE - 1] = 0;
-                lstrcpyW(nw[i].title, t);
-                nw[i].gen = g_colGen;                 /* settled: the collector need not ask the window */
+                lstrcpyW(s_nwScratch[i].title, t);
+                s_nwScratch[i].gen = g_colGen;        /* settled: the collector need not ask the window */
             }
         }
     }
-    memcpy(g_win, nw, sizeof(WinInfo) * (size_t)nn);
+    memcpy(g_win, s_nwScratch, sizeof(WinInfo) * (size_t)nn);
     g_cWin = nn;
     for (i = 0; i < g_cWin; i++) g_win[i].dirty = 0;
+    PerfEnd(&g_perfSnap, &tS);
     LeaveCriticalSection(&g_csWin);
 }
 
@@ -1138,13 +1529,14 @@ typedef struct { HWND h; int need; } Work;
    changed, 2 = the window set differs, 4 = the time budget ran out and work is left. */
 static int CollectStep(void)
 {
-    static CACHEALIGN FetchRes res[MAX_WINDOWS];
     HWND zlist[MAX_WINDOWS];
     Work work[MAX_WINDOWS];
+    LARGE_INTEGER tC;
     LONG gen = g_colGen;
     int nz, changed = 0, diff = 0, i, k, nWork = 0, nDone = 0;
     DWORD t0 = GetTickCount();
     EnumCtx ctx;
+    PerfBegin(&tC);
     ctx.v = zlist; ctx.n = 0; ctx.cap = MAX_WINDOWS;
     EnumWindows(FastEnumCb, (LPARAM)&ctx);
     nz = ctx.n;
@@ -1154,20 +1546,26 @@ static int CollectStep(void)
         for (k = 0; k < g_cWin; k++)
             if (g_win[k].hwnd == zlist[i]) {
                 int need = (g_win[k].gen != gen ? NEED_TITLE : 0) | (g_win[k].haveIcon ? 0 : NEED_ICON);
+                /* the desktop filter and the "Desktop N" labels want fresh classification once
+                   per generation, plus any window the shell never answered for */
+                if (g_pVdm && ((need & NEED_TITLE) || g_win[k].vdCur == VD_UNKNOWN)) need |= NEED_VD;
                 if (need) { work[nWork].h = zlist[i]; work[nWork++].need = need; }
                 break;
             }
         if (k == g_cWin) diff = 2;                       /* a window the cache has not seen */
     }
     LeaveCriticalSection(&g_csWin);
+    EnsureResCap(nWork);                                 /* fetch scratch grows with the work list */
+    if (!s_resScratch) return 0;
+    if (nWork > s_capRes) nWork = s_capRes;              /* growth failed: serve what fits */
     for (i = 0; i < nWork; i++) {
-        FetchOne(work[i].h, work[i].need, &res[i]);
+        FetchOne(work[i].h, work[i].need, &s_resScratch[i]);
         nDone = i + 1;
         if (GetTickCount() - t0 > COLLECT_BUDGET_MS) break;
     }
     EnterCriticalSection(&g_csWin);
     for (i = 0; i < nDone; i++) {
-        const FetchRes* r = &res[i];
+        const FetchRes* r = &s_resScratch[i];
         WinInfo* w = NULL;
         for (k = 0; k < g_cWin; k++) if (g_win[k].hwnd == r->h) { w = &g_win[k]; break; }
         if (!w) {                                        /* the window vanished: do not leak its icon */
@@ -1188,8 +1586,16 @@ static int CollectStep(void)
             w->haveIcon = !r->aumidMiss;             /* a Store app that answered only the generic frame icon is asked again at the next show */
             w->dirty = 1; changed = 1;
         }
+        if (r->vd && (r->vd != w->vdCur || (r->vdOk && !w->vdOk))) {
+            w->vdCur = r->vd;                            /* label repaints via dirty; a tile that left
+                                                            the current desktop leaves the panel at
+                                                            the next reconcile poll (FilterList) */
+            if (r->vdOk) { w->vdId = r->vdId; w->vdOk = 1; }
+            w->dirty = 1; changed = 1;
+        }
     }
     LeaveCriticalSection(&g_csWin);
+    PerfEnd(&g_perfCollect, &tC);
     return changed | diff | (nDone < nWork ? 4 : 0);
 }
 
@@ -1197,6 +1603,7 @@ static DWORD WINAPI CollectorThread(LPVOID p)
 {
     (void)p;
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);   /* the shell's icon handlers are apartment-threaded */
+    VdInit();                                         /* IVirtualDesktopManager on this apartment only */
     while (WaitForSingleObject(g_hColWake, INFINITE) == WAIT_OBJECT_0 && g_bRun) {
         int st;
         FsFrameCapture();                             /* the fullscreen frame request, if one is pending */
@@ -1204,6 +1611,7 @@ static DWORD WINAPI CollectorThread(LPVOID p)
         if (st & 3) PostMessageW(g_hMsgWnd, WM_APP_ASYNC, (WPARAM)(st & 3), 0);
         if (st & 4) SetEvent(g_hColWake);             /* budget ran out: carry on right away */
     }
+    VdShutdown();                                     /* released where it was created (same apartment) */
     CoUninitialize();
     return 0;
 }
@@ -1250,7 +1658,11 @@ static int FilterList(int* idx, WinIdent* ids)
                     ? g_mons[g_iActiveMon].hMon : NULL;
     EnterCriticalSection(&g_csWin);
     for (i = 0; i < g_cWin; i++)
-        if ((!only || g_win[i].hMon == only) && MatchSearch(&g_win[i])) {
+        if ((!only || g_win[i].hMon == only) && MatchSearch(&g_win[i])
+            && (g_cfg.vdMode || g_win[i].vdCur != VD_OTHER)) {   /* Windows 11 default: the current
+                                                            desktop's windows; VirtualDesktops=1
+                                                            lists every desktop. Unknown passes —
+                                                            the filter never hides on a failed query */
             idx[n] = i;
             if (ids) { ids[n].hwnd = g_win[i].hwnd; ids[n].pid = g_win[i].pid; }
             n++;
@@ -1284,9 +1696,11 @@ static void DeleteTheme(void)
 }
 
 /* What the system theme says right now: the Windows (system) light/dark switch, the accent
-   palette, and whether a high-contrast theme is active. Cheap (three registry reads and one
-   SPI call), so ShowSwitcher compares it with what the last BuildTheme saw at every show. */
-static void ReadSystemTheme(int* light, COLORREF* light2, COLORREF* dark1, int* hc)
+   palette, whether the user shows the accent colour on system chrome (ColorPrevalence — the
+   signal the real switcher uses to decide between its accent and neutral selection ring), and
+   whether a high-contrast theme is active. Cheap (a few registry reads and one SPI call), so
+   ShowSwitcher compares it with what the last BuildTheme saw at every show. */
+static void ReadSystemTheme(int* light, COLORREF* light2, COLORREF* dark1, int* hc, int* cp)
 {
     static const WCHAR pers[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
     BYTE pal[32];
@@ -1299,6 +1713,9 @@ static void ReadSystemTheme(int* light, COLORREF* light2, COLORREF* dark1, int* 
     if (!RegDword(pers, L"SystemUsesLightTheme", &v))
         RegDword(pers, L"AppsUseLightTheme", &v);
     *light = v != 0;
+    *cp = 0;
+    RegDword(pers, L"ColorPrevalence", &v);       /* accent shown on title bars / windows */
+    *cp = v != 0;
     if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent",
                      L"AccentPalette", RRF_RT_REG_BINARY, NULL, pal, &cb) == ERROR_SUCCESS && cb >= 20) {
         *light2 = RGB(pal[4], pal[5], pal[6]);        /* AccentLight2 */
@@ -1312,10 +1729,10 @@ static void ReadSystemTheme(int* light, COLORREF* light2, COLORREF* dark1, int* 
 
 static int SystemThemeChanged(void)
 {
-    int light, hc;
+    int light, hc, cp;
     COLORREF a, b;
-    ReadSystemTheme(&light, &a, &b, &hc);
-    return light != g_sysLight || hc != g_sysHc || a != g_sysAcc1 || b != g_sysAcc2;
+    ReadSystemTheme(&light, &a, &b, &hc, &cp);
+    return light != g_sysLight || hc != g_sysHc || cp != g_sysCp || a != g_sysAcc1 || b != g_sysAcc2;
 }
 
 /* Colours measured on Windows 11 (dark) and the matching WinUI light tokens. With "Follow
@@ -1324,11 +1741,11 @@ static int SystemThemeChanged(void)
 static void BuildTheme(void)
 {
     COLORREF light2, dark1;
-    int sysLight, hc;
+    int sysLight, hc, cp;
     DeleteTheme();
     g_themeEpoch++;                       /* cached theme-dependent pens must be rebuilt */
-    ReadSystemTheme(&sysLight, &light2, &dark1, &hc);
-    g_sysLight = sysLight; g_sysHc = hc; g_sysAcc1 = light2; g_sysAcc2 = dark1;
+    ReadSystemTheme(&sysLight, &light2, &dark1, &hc, &cp);
+    g_sysLight = sysLight; g_sysHc = hc; g_sysCp = cp; g_sysAcc1 = light2; g_sysAcc2 = dark1;
     g_th.light = g_cfg.colours ? g_cfg.colours == 2 : sysLight;
     if (g_th.light) {
         g_th.panel = RGB(243, 243, 243); g_th.tileSel = RGB(249, 249, 249); g_th.tileUnsel = RGB(218, 218, 218);
@@ -1341,13 +1758,17 @@ static void BuildTheme(void)
         g_th.thumbStroke = RGB(66, 66, 66);
         g_th.accent = light2;
     }
+    /* Look 2027: the ring is the accent while the user shows the accent colour on system chrome
+       (ColorPrevalence), and the neutral system-switcher ring otherwise — one more signal the
+       panel shares with the real thing. */
+    g_th.ring = cp ? g_th.accent : (g_th.light ? RGB(0, 0, 0) : RGB(255, 255, 255));
     if (hc && !g_cfg.colours) {           /* high contrast: the system's own colours, nothing invented */
         COLORREF win = GetSysColor(COLOR_WINDOW), txt = GetSysColor(COLOR_WINDOWTEXT);
         g_th.light = ((GetRValue(win) * 77 + GetGValue(win) * 151 + GetBValue(win) * 28) >> 8) > 127;
         g_th.panel = g_th.tileSel = g_th.tileUnsel = win;
         g_th.stroke = g_th.thumbStroke = g_th.text = txt;
         g_th.textDim = GetSysColor(COLOR_GRAYTEXT);
-        g_th.accent = GetSysColor(COLOR_HOTLIGHT);
+        g_th.accent = g_th.ring = GetSysColor(COLOR_HOTLIGHT);
     }
     g_th.bPanel = CreateSolidBrush(g_th.panel);
     g_th.bSel = CreateSolidBrush(g_th.tileSel);
@@ -1414,8 +1835,10 @@ static void UpdateThumbs(Overlay* o)
         int wi = g_tile[o->list[j]];
         WinInfo* w = &g_win[wi];
         const RECT* t = &o->tr[j];
+        int tagH = TileVdTag(w) ? Sc(15, o->dpi) : 0;      /* the tag strip shrinks the thumbnail area
+                                                              exactly like PaintTile carved it */
         int bx = t->left + ins, by = t->top + hdr;
-        int bw = t->right - t->left - 2 * ins, bh = t->bottom - by - ins;
+        int bw = t->right - t->left - 2 * ins, bh = t->bottom - by - ins - tagH;
         int dw = bw, dh = bh;
         SIZE src = { 0, 0 };
         DWM_THUMBNAIL_PROPERTIES pr;
@@ -1519,7 +1942,7 @@ static LPCWSTR TileTipText(const WinInfo* w)
     WCHAR exe[64], cls[40], line[320], num[64];
     HANDLE hp;
     DWORD pid;
-    DWORD64 k, u, cpu = 0, created = 0, now, up = 0, mem = 0, peak = 0, commit = 0;
+    DWORD64 k, u, created, cpu = 0, now, up = 0, mem = 0, peak = 0, commit = 0;
     FILETIME ftC, ftX, ftK, ftU, ftNow;
     SYSTEMTIME stC, stL;
     PROCESS_MEMORY_COUNTERS pmc;
@@ -1552,37 +1975,37 @@ static LPCWSTR TileTipText(const WinInfo* w)
         }
         CloseHandle(hp);
     }
-    if (exe[0]) wsprintfW(s_tip, L"%s (PID %lu%s%s)", exe, pid, wow ? L", " : L"", wow ? Tr(L"32-bit") : L"");
-    else wsprintfW(s_tip, L"PID %lu", pid);
+    if (exe[0]) wnsprintfW(s_tip, 1600, L"%s (PID %lu%s%s)", exe, pid, wow ? L", " : L"", wow ? Tr(L"32-bit") : L"");
+    else wnsprintfW(s_tip, 1600, L"PID %lu", pid);
     if (mem) {
         FmtBytes(mem, num);
         if (peak > mem) {
             WCHAR num2[64];
             FmtBytes(peak, num2);
-            wsprintfW(line, L"\r\n%s: %s (%s: %s)", Tr(L"Memory"), num, Tr(L"Peak"), num2);
-        } else wsprintfW(line, L"\r\n%s: %s", Tr(L"Memory"), num);
-        lstrcatW(s_tip, line);
+            wnsprintfW(line, 320, L"\r\n%s: %s (%s: %s)", Tr(L"Memory"), num, Tr(L"Peak"), num2);
+        } else wnsprintfW(line, 320, L"\r\n%s: %s", Tr(L"Memory"), num);
+        StrCatBuffW(s_tip, line, 1600);
     }
     if (commit) {
         FmtBytes(commit, num);
-        wsprintfW(line, L"\r\n%s: %s", Tr(L"Commit"), num);
-        lstrcatW(s_tip, line);
+        wnsprintfW(line, 320, L"\r\n%s: %s", Tr(L"Commit"), num);
+        StrCatBuffW(s_tip, line, 1600);
     }
     if (haveTimes) {
         FmtDuration(cpu, num);
-        wsprintfW(line, L"\r\n%s: %s", Tr(L"CPU time"), num);
-        lstrcatW(s_tip, line);
+        wnsprintfW(line, 320, L"\r\n%s: %s", Tr(L"CPU time"), num);
+        StrCatBuffW(s_tip, line, 1600);
         FileTimeToSystemTime(&ftC, &stC);
         if (!SystemTimeToTzSpecificLocalTime(NULL, &stC, &stL)) stL = stC;
         if (up) {
             FmtDuration(up, num);
-            wsprintfW(line, L"\r\n%s: %02u:%02u (%s)", Tr(L"Started"), stL.wHour, stL.wMinute, num);
-        } else wsprintfW(line, L"\r\n%s: %02u:%02u", Tr(L"Started"), stL.wHour, stL.wMinute);
-        lstrcatW(s_tip, line);
+            wnsprintfW(line, 320, L"\r\n%s: %02u:%02u (%s)", Tr(L"Started"), stL.wHour, stL.wMinute, num);
+        } else wnsprintfW(line, 320, L"\r\n%s: %02u:%02u", Tr(L"Started"), stL.wHour, stL.wMinute);
+        StrCatBuffW(s_tip, line, 1600);
     }
     if (cls[0]) {
-        wsprintfW(line, L"\r\n%s: %s", Tr(L"Class"), cls);
-        lstrcatW(s_tip, line);
+        wnsprintfW(line, 320, L"\r\n%s: %s", Tr(L"Class"), cls);
+        StrCatBuffW(s_tip, line, 1600);
     }
     return s_tip;
 }
@@ -1645,7 +2068,7 @@ static void EnsureFonts(Overlay* o)
     o->fSmall  = MkFont(o->dpi, 11, L"Segoe UI");
     o->fSearch = MkFont(o->dpi, 14, L"Segoe UI");
     o->fGlyph  = MkFont(o->dpi, 10, CloseGlyphIsMdl() ? L"Segoe MDL2 Assets" : L"Segoe UI");
-    o->penAccent = CreatePen(PS_INSIDEFRAME, Sc(RING_W_D, o->dpi), g_th.accent);
+    o->penAccent = CreatePen(PS_INSIDEFRAME, Sc(RING_W_D, o->dpi), g_th.ring);
     o->penDark   = CreatePen(PS_INSIDEFRAME, Sc(RING_DARK_D, o->dpi), g_th.stroke);
     o->fontDpi = o->dpi;
     o->penEpoch = g_themeEpoch;
@@ -1653,13 +2076,14 @@ static void EnsureFonts(Overlay* o)
 
 static void EnsureBackbuffer(Overlay* o)
 {
-    HDC sdc;
     if (o->hbm && o->bw == o->L.pw && o->bh == o->L.ph) return;
     if (!o->hdc) { o->hdc = CreateCompatibleDC(NULL); SetBkMode(o->hdc, TRANSPARENT); }
-    if (o->hbm) { SelectObject(o->hdc, o->hbmOld); DeleteObject(o->hbm); }
-    sdc = GetDC(NULL);
-    o->hbm = CreateCompatibleBitmap(sdc, o->L.pw, o->L.ph);
-    ReleaseDC(NULL, sdc);
+    if (o->hbm) { SelectObject(o->hdc, o->hbmOld); DibRelease(o->hbm); }
+    /* the backbuffer is a pooled 32 bpp top-down DIB section now (it was a DDB taken off the
+       screen DC): identical GDI semantics, but an equal-size realloc after a DPI/topology
+       change — and the twin monitor's identical panel — come from the shared pool instead of
+       the allocator */
+    o->hbm = DibAcquire(o->L.pw, o->L.ph, NULL);
     o->hbmOld = (HBITMAP)SelectObject(o->hdc, o->hbm);
     o->bw = o->L.pw; o->bh = o->L.ph;
 }
@@ -1668,7 +2092,7 @@ static void FreeBackbuffer(Overlay* o, int force)
 {
     if (!o->hbm || (!force && (LONGLONG)o->bw * o->bh < 2000000)) return;
     SelectObject(o->hdc, o->hbmOld);
-    DeleteObject(o->hbm);
+    DibRelease(o->hbm);                               /* back to the shared pool (bounded there) */
     o->hbm = NULL; o->bw = o->bh = 0;
 }
 
@@ -1824,7 +2248,7 @@ static void FsFrameFree(void)
 {
     EnterCriticalSection(&g_csWin);
     g_fsId.hwnd = NULL; g_fsId.pid = 0;
-    if (g_fsHbm) { DeleteObject(g_fsHbm); g_fsHbm = NULL; }
+    if (g_fsHbm) { DibRelease(g_fsHbm); g_fsHbm = NULL; }
     g_fsW = g_fsH = 0;
     LeaveCriticalSection(&g_csWin);
 }
@@ -1853,7 +2277,7 @@ static BOOL FsFrameDraw(HDC hdc, const RECT* br, const WinInfo* w)
             SelectObject(mdc, old);
             DeleteDC(mdc);
         }
-        DeleteObject(hb);
+        DibRelease(hb);                               /* back to the pool, ready for the next blit */
         return mdc != NULL;
     }
 }
@@ -1866,36 +2290,28 @@ static void FsFrameCapture(void)
 {
     WinIdent req;
     RECT rc;
-    int m, w, h, fw, fh, i, lit = 0;
+    int w, h, fw, fh, i, lit = 0;
     DWORD stride;
     HDC sdc, mdc;
     HBITMAP hb = NULL;
     BYTE* bits = NULL;
-    BITMAPINFO bi;
     EnterCriticalSection(&g_csWin);
     req = g_fsReq;
     g_fsReq.hwnd = NULL; g_fsReq.pid = 0;
     LeaveCriticalSection(&g_csWin);
     if (!req.hwnd || !g_cfg.fullFrames) return;
     if (!IsWindow(req.hwnd) || !GetWindowRect(req.hwnd, &rc)) return;
-    if ((m = MonCovering(&rc)) < 0) return;           /* it no longer covers a monitor */
+    if (MonCovering(&rc) < 0) return;                 /* it no longer covers a monitor */
     w = rc.right - rc.left; h = rc.bottom - rc.top;
     if (w <= 0 || h <= 0) return;
     fw = w > FS_FRAME_MAX_W ? FS_FRAME_MAX_W : w;
     fh = (int)((LONGLONG)h * fw / w);
     if (fh < 1) fh = 1;
-    ZeroMemory(&bi, sizeof(bi));
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = fw;
-    bi.bmiHeader.biHeight = -fh;                      /* top-down */
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
     sdc = GetDC(NULL);
     if (!sdc) return;
     mdc = CreateCompatibleDC(sdc);
     if (mdc) {
-        hb = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, (void**)&bits, NULL, 0);
+        hb = DibAcquire(fw, fh, (void**)&bits);       /* pooled: the next grab of the same shape reuses it */
         if (hb) {                                     /* a DIB section always delivers its bits pointer */
             HGDIOBJ old = SelectObject(mdc, hb);
             SetStretchBltMode(mdc, COLORONCOLOR);
@@ -1912,12 +2328,12 @@ static void FsFrameCapture(void)
     ReleaseDC(NULL, sdc);
     if (hb && lit) {
         EnterCriticalSection(&g_csWin);
-        if (g_fsHbm) DeleteObject(g_fsHbm);
+        if (g_fsHbm) DibRelease(g_fsHbm);
         g_fsHbm = hb; g_fsW = fw; g_fsH = fh;
         g_fsId = req;
         LeaveCriticalSection(&g_csWin);
     } else if (hb) {
-        DeleteObject(hb);
+        DibRelease(hb);
     }
 }
 
@@ -2044,12 +2460,27 @@ static void CALLBACK WinEvtCb(HWINEVENTHOOK h, DWORD ev, HWND hwnd, LONG idObj, 
 
 /* paint + place + show the chrome. Thumbnails are a second pass (RevealAllThumbs) so every
    monitor's panel is on screen before any DwmRegisterThumbnail cost — OmniTab's Prepare/Reveal. */
+/* an unchanged position or size is never re-applied: re-sizing a layered window makes DWM
+   reallocate its surface, and consecutive Alt+Tabs over the same tile count land on the very
+   same geometry (the warm-up parks the pair at 1x1, which simply differs and takes the full path) */
+static UINT PlaceFlags(HWND h, int x, int y, int w, int ht, UINT fl)
+{
+    RECT r;
+    if (GetWindowRect(h, &r)) {
+        if (r.left == x && r.top == y) fl |= SWP_NOMOVE;
+        if (r.right - r.left == w && r.bottom - r.top == ht) fl |= SWP_NOSIZE;
+    }
+    return fl;
+}
+
 static void LayoutOverlay(Overlay* o)
 {
     int p, j, strip = g_szSearch[0] ? Sc(STRIP_D, o->dpi) : 0;
     int workW = o->rcWork.right - o->rcWork.left, workH = o->rcWork.bottom - o->rcWork.top;
     int px, py;
     UINT show = g_bVisible ? SWP_SHOWWINDOW : 0;
+    LARGE_INTEGER tL;
+    PerfBegin(&tL);                                   /* µs chronometer: one overlay's full relayout pass */
     o->cnt = 0;
     for (p = 0; p < g_cTile; p++) {
         o->jOf[p] = -1;
@@ -2064,14 +2495,31 @@ static void LayoutOverlay(Overlay* o)
         o->tr[j].left = x; o->tr[j].top = y;
         o->tr[j].right = x + o->L.cw; o->tr[j].bottom = y + o->L.ch;
     }
-    UpdateTooltipTools(o);
     ZeroMemory(o->noThumb, sizeof(o->noThumb));
     px = o->rcWork.left + (workW - o->L.pw) / 2;
     py = o->rcWork.top + (workH - o->L.ph) / 2;
+    if (g_cfg.panelAnchor) {                          /* pin away from the taskbar (Build 2.05) */
+        int mi, e, mx = Sc(MARGIN_X_D, o->dpi), my = Sc(MARGIN_Y_D, o->dpi);
+        for (mi = 0; mi < g_cMon; mi++) if (g_mons[mi].hMon == o->hMon) break;
+        e = mi < g_cMon ? TaskbarEdgeFor(mi) : -1;
+        if (e == 0)      py = o->rcWork.bottom - o->L.ph - my;   /* bar on top: panel to the bottom */
+        else if (e == 1) py = o->rcWork.top + my;                /* bar at the bottom: panel to the top */
+        else if (e == 2) px = o->rcWork.right - o->L.pw - mx;    /* bar on the left: panel to the right */
+        else if (e == 3) px = o->rcWork.left + mx;               /* bar on the right: panel to the left */
+        if (px < o->rcWork.left) px = o->rcWork.left;
+        if (py < o->rcWork.top)  py = o->rcWork.top;
+        if (px + o->L.pw > o->rcWork.right)  px = o->rcWork.right - o->L.pw;
+        if (py + o->L.ph > o->rcWork.bottom) py = o->rcWork.bottom - o->L.ph;
+    }
     EnsureBackbuffer(o);
-    EnterCriticalSection(&g_csWin);
-    RenderFull(o);
-    LeaveCriticalSection(&g_csWin);
+    {
+        LARGE_INTEGER tP;                             /* RenderFull alone: shows how much of the relayout is GDI painting */
+        PerfBegin(&tP);
+        EnterCriticalSection(&g_csWin);
+        RenderFull(o);
+        LeaveCriticalSection(&g_csWin);
+        PerfEnd(&g_perfPaint, &tP);
+    }
     ZeroMemory(o->dirty, sizeof(o->dirty));
     /* paint-then-show: both surfaces already hold their frame while still hidden, so the first
        frame DWM composes is complete — no backdrop-only flash between SetWindowPos and WM_PAINT */
@@ -2085,11 +2533,29 @@ static void LayoutOverlay(Overlay* o)
         }
     }
     BltOverlay(o, NULL);
-    SetWindowPos(o->hBack, HWND_TOPMOST, px, py, o->L.pw, o->L.ph,
-        SWP_NOACTIVATE | SWP_NOCOPYBITS | show);
-    SetWindowPos(o->hFront, HWND_TOPMOST, px, py, o->L.pw, o->L.ph,
-        SWP_NOACTIVATE | SWP_NOCOPYBITS | show);
+    {                                                 /* one batched move+show: DWM updates both surfaces in a single pass */
+        UINT fl = SWP_NOACTIVATE | SWP_NOCOPYBITS | show;
+        UINT fb = PlaceFlags(o->hBack, px, py, o->L.pw, o->L.ph, fl);
+        UINT ff = PlaceFlags(o->hFront, px, py, o->L.pw, o->L.ph, fl);
+        HDWP dw = BeginDeferWindowPos(2);
+        if (dw) dw = DeferWindowPos(dw, o->hBack, HWND_TOPMOST, px, py, o->L.pw, o->L.ph, fb);
+        if (dw) dw = DeferWindowPos(dw, o->hFront, HWND_TOPMOST, px, py, o->L.pw, o->L.ph, ff);
+        if (!dw || !EndDeferWindowPos(dw)) {          /* any failure: the plain pair, same order */
+            SetWindowPos(o->hBack, HWND_TOPMOST, px, py, o->L.pw, o->L.ph, fb);
+            SetWindowPos(o->hFront, HWND_TOPMOST, px, py, o->L.pw, o->L.ph, ff);
+        }
+    }
     BltOverlay(o, NULL);
+    PerfEnd(&g_perfLayout, &tL);
+}
+
+/* the tile tooltips only matter after the pointer has rested on a tile for a while, so their
+   rects are refreshed AFTER the chrome and the live thumbnails are on screen — one control
+   message per tile no longer sits between Alt+Tab and the first visible frame */
+static void UpdateAllTooltips(void)
+{
+    int i;
+    for (i = 0; i < g_cOv; i++) UpdateTooltipTools(&g_ov[i]);
 }
 
 static void RevealAllThumbs(void)
@@ -2102,7 +2568,7 @@ static void RelayoutAll(void)
 {
     int i;
     for (i = 0; i < g_cOv; i++) LayoutOverlay(&g_ov[i]);
-    if (g_bVisible) RevealAllThumbs();
+    if (g_bVisible) { RevealAllThumbs(); UpdateAllTooltips(); }
 }
 
 /* elevated (UIPI-blocked) or not-yet-fetched titles fall back to the exe name */
@@ -2119,6 +2585,14 @@ static HICON TileIcon(const WinInfo* w)
     return w->clsIcon ? w->clsIcon : LoadIconW(NULL, IDI_APPLICATION);
 }
 
+/* does this tile carry a "Desktop N" strip? Only when every desktop is listed (VirtualDesktops=1)
+   and the shell classified the window onto a different one. The strip must sit BELOW the
+   thumbnail area: a live DWM preview composites above any pixels drawn inside its rect. */
+static int TileVdTag(const WinInfo* w)
+{
+    return g_cfg.vdMode && w->vdCur == VD_OTHER && w->vdOk;
+}
+
 /* ---- paint ---- */
 static void PaintTile(const Overlay* o, int j)
 {
@@ -2128,8 +2602,11 @@ static void PaintTile(const Overlay* o, int j)
     int hdr = Sc(HDR_H_D, dpi), R = Sc(CORNER_D, dpi), ic = Sc(ICON_D, dpi);
     int ins = Sc(THUMB_INSET_D, dpi);
     int gap = Sc(RING_GAP_D, dpi), dk = Sc(RING_DARK_D, dpi), rw = Sc(RING_W_D, dpi);
+    int tagH;
     const WinInfo* w = &g_win[g_tile[p]];
     HRGN rg;
+
+    tagH = TileVdTag(w) ? Sc(15, dpi) : 0;            /* "Desktop N" strip below the thumbnail */
 
     clr = t; InflateRect(&clr, RING_INFLATE(dpi), RING_INFLATE(dpi));   /* must cover what the partial-repaint blit clears */
     FillRect(hdc, &clr, g_brKey);
@@ -2154,8 +2631,9 @@ static void PaintTile(const Overlay* o, int j)
     FillRect(hdc, &t, sel ? g_th.bSel : g_th.bUnsel);
 
     /* Windows 11 frames the thumbnail area with a hairline, and when DWM cannot deliver a
-       thumbnail it centres the app icon instead — both stay inside the rounded clip. */
-    br.left = t.left + ins; br.top = t.top + hdr; br.right = t.right - ins; br.bottom = t.bottom - ins;
+       thumbnail it centres the app icon instead — both stay inside the rounded clip. The
+       virtual-desktop tag (if any) carves its strip out of the thumbnail area. */
+    br.left = t.left + ins; br.top = t.top + hdr; br.right = t.right - ins; br.bottom = t.bottom - ins - tagH;
     if (o->noThumb[j]) {
         int fb = Sc(THUMB_FALLBACK_D, dpi);
         if (w->fsClass == 2) {
@@ -2208,6 +2686,17 @@ static void PaintTile(const Overlay* o, int j)
         SelectObject(hdc, o->fGlyph);
         SetTextColor(hdc, g_bHotX ? RGB(255, 255, 255) : g_th.text);
         DrawTextW(hdc, CloseGlyph(), 1, &xr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+
+    if (tagH) {
+        RECT tg;
+        WCHAR lb[48];
+        tg.left = t.left + ins; tg.right = t.right - ins;
+        tg.top = t.bottom - ins - tagH; tg.bottom = t.bottom - ins;
+        wsprintfW(lb, Tr(L"Desktop %d"), VdOrdinal(&w->vdId));
+        SelectObject(hdc, o->fSmall);
+        SetTextColor(hdc, g_th.textDim);
+        DrawTextW(hdc, lb, -1, &tg, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 }
 
@@ -2658,42 +3147,48 @@ static void ShowSwitcher(int dir, int how)
     }
     g_bBigIcons = g_mons[g_iActiveMon].dpi >= 120;
     InterlockedIncrement(&g_colGen);                  /* new generation BEFORE the snapshot: the titles it reads count as fresh */
-    FastCollect();                                    /* message-free snapshot from the persistent cache */
-    RebuildTiles();
-    FsModeRefresh();                                  /* fullscreen classification for this session */
-    FsClassRefresh();
-    if (!g_cWin) { g_hkActive = 0; g_session = SESSION_IDLE; return; }
-    n = g_cTile;
-    g_iSelected = n > 1 ? (dir == 1 ? n - 1 : 1) : (n ? 0 : -1);
-    /* quick tap: switch without ever showing the panel. Alt-chord only — the sticky owners stay
-       panels by definition. The hook's belief (g_hkAlt) is checked too: it saw the Alt-up even
-       if the system key state has not caught up yet. */
-    if (how == 0 && n && (!(GetAsyncKeyState(VK_MENU) & 0x8000) || !g_hkAlt)) {
-        SwitchToWindow(g_win[g_tile[g_iSelected]].hwnd);
-        g_hkActive = 0;
-        g_session = SESSION_IDLE;
-        return;
+    {
+        LARGE_INTEGER tShow;                          /* µs chronometer: show = snapshot to first painted frame */
+        PerfBegin(&tShow);
+        FastCollect();                                /* message-free snapshot from the persistent cache */
+        RebuildTiles();
+        FsModeRefresh();                              /* fullscreen classification for this session */
+        FsClassRefresh();
+        if (!g_cWin) { g_hkActive = 0; g_session = SESSION_IDLE; return; }
+        n = g_cTile;
+        g_iSelected = n > 1 ? (dir == 1 ? n - 1 : 1) : (n ? 0 : -1);
+        /* quick tap: switch without ever showing the panel. Alt-chord only — the sticky owners stay
+           panels by definition. The hook's belief (g_hkAlt) is checked too: it saw the Alt-up even
+           if the system key state has not caught up yet. */
+        if (how == 0 && n && (!(GetAsyncKeyState(VK_MENU) & 0x8000) || !g_hkAlt)) {
+            SwitchToWindow(g_win[g_tile[g_iSelected]].hwnd);
+            g_hkActive = 0;
+            g_session = SESSION_IDLE;
+            return;
+        }
+        if (!g_th.bPanel || g_themeDirty || SystemThemeChanged()) { BuildTheme(); g_themeDirty = 0; }
+        g_hkVis = 1;                                  /* hook, poll and collector see a consistent state */
+        g_bVisible = 1;
+        g_bAltShown = (how == 0);
+        g_hFgAtShow = how ? GetForegroundWindow() : NULL;
+        g_cOv = 0;
+        for (m = 0; m < g_cMon; m++) {
+            Overlay* o;
+            if (!g_cfg.showOnAllMonitors && m != g_iActiveMon) continue;
+            o = &g_ov[g_cOv];
+            if (!o->hFront && !CreateOverlayWindows(o)) continue;
+            o->hMon = g_mons[m].hMon; o->rcWork = g_mons[m].rcWork; o->dpi = g_mons[m].dpi;
+            EnsureFonts(o);
+            PrepareBackdrop(o);
+            g_cOv++;
+        }
+        if (!g_cOv) { g_hkVis = 0; g_bVisible = 0; g_hkActive = 0; g_bAltShown = 0; g_session = SESSION_IDLE; return; }
+        /* all chrome first (every monitor), then one pass of live DWM previews */
+        for (m = 0; m < g_cOv; m++) LayoutOverlay(&g_ov[m]);
+        RevealAllThumbs();
+        PerfEnd(&g_perfShow, &tShow);
     }
-    if (!g_th.bPanel || g_themeDirty || SystemThemeChanged()) { BuildTheme(); g_themeDirty = 0; }
-    g_hkVis = 1;                                      /* hook, poll and collector see a consistent state */
-    g_bVisible = 1;
-    g_bAltShown = (how == 0);
-    g_hFgAtShow = how ? GetForegroundWindow() : NULL;
-    g_cOv = 0;
-    for (m = 0; m < g_cMon; m++) {
-        Overlay* o;
-        if (!g_cfg.showOnAllMonitors && m != g_iActiveMon) continue;
-        o = &g_ov[g_cOv];
-        if (!o->hFront && !CreateOverlayWindows(o)) continue;
-        o->hMon = g_mons[m].hMon; o->rcWork = g_mons[m].rcWork; o->dpi = g_mons[m].dpi;
-        EnsureFonts(o);
-        PrepareBackdrop(o);
-        g_cOv++;
-    }
-    if (!g_cOv) { g_hkVis = 0; g_bVisible = 0; g_hkActive = 0; g_bAltShown = 0; g_session = SESSION_IDLE; return; }
-    /* all chrome first (every monitor), then one pass of live DWM previews */
-    for (m = 0; m < g_cOv; m++) LayoutOverlay(&g_ov[m]);
-    RevealAllThumbs();
+    UpdateAllTooltips();                              /* off the measured show path */
     SetEvent(g_hColWake);                             /* icons/titles complete asynchronously */
     GetCursorPos(&g_ptMouse);
     g_session = how == 0 ? SESSION_ALT_TAB_LATCHED :
@@ -2819,10 +3314,30 @@ static LRESULT CALLBACK OverlayProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         if (o) o->tracking = 0;
         if (g_bVisible) SetHotSel(-1, 0, g_iSelected);
         return 0;
-    case WM_MOUSEWHEEL:
-        if (g_bVisible && g_cTile > 0)
-            SetSel(GET_WHEEL_DELTA_WPARAM(wp) < 0 ? (g_iSelected + 1) % g_cTile : (g_iSelected - 1 + g_cTile) % g_cTile);
+    case WM_MOUSEWHEEL: {
+        /* AltTab/AltSnap-style: hover a tile, roll the wheel, the selection walks from there.
+           Notch accumulation keeps high-resolution wheels honest; WM_MOUSEWHEEL's lParam carries
+           SCREEN coordinates, so the hover hit-test converts them first. */
+        static int s_wheelRem;
+        int d = GET_WHEEL_DELTA_WPARAM(wp), steps;
+        if (!g_bVisible || g_cTile <= 0) { s_wheelRem = 0; return 0; }
+        s_wheelRem += d;
+        steps = s_wheelRem / WHEEL_DELTA;
+        s_wheelRem -= steps * WHEEL_DELTA;
+        if (!steps) return 0;
+        if (o) {
+            POINT pt;
+            int onX, p;
+            pt.x = GET_X_LPARAM(lp); pt.y = GET_Y_LPARAM(lp);
+            ScreenToClient(hWnd, &pt);
+            p = HitTest(o, pt.x, pt.y, &onX);
+            if (p >= 0 && p != g_iSelected) SetSel(p);    /* start from the hovered tile even when
+                                                             select-on-hover is off */
+        }
+        while (steps > 0) { SetSel(MoveSelection(1)); steps--; }   /* wheel up: previous */
+        while (steps < 0) { SetSel(MoveSelection(0)); steps++; }   /* wheel down: next */
         return 0;
+    }
     case WM_LBUTTONDOWN:
         if (o && g_bVisible) {
             g_pressP = HitTest(o, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), &g_pressX);
@@ -2863,14 +3378,16 @@ static LRESULT CALLBACK OverlayProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
 }
 
 /* ---- Find My Mouse ----
-   PowerToys' spotlight, rebuilt leaner. Two CLEAN left-Ctrl presses (the second down only
-   counts after its key-up arrived, so a held key's auto-repeat — a stream of downs without an
-   up — can never fire it; both inside the system double-click time, no other key touched in
-   between, which also keeps AltGr, sent as Ctrl+RAlt on European layouts, and Ctrl+C, Ctrl+C
-   from ever faking it) dim every monitor except a soft circle around the cursor. While
-   active the circle follows the mouse and the first key press or mouse click ends it, exactly
-   like PowerToys; on entry the spotlight zooms from PowerToys' 200 % initial radius down to
-   100 % over its 500 ms animation.
+   PowerToys' spotlight, rebuilt leaner. Two activations, like PowerToys: two CLEAN left-Ctrl
+   presses (the second down only counts after its key-up arrived, so a held key's auto-repeat — a
+   stream of downs without an up — can never fire it; both inside the system double-click time, no
+   other key touched in between, which also keeps AltGr, sent as Ctrl+RAlt on European layouts,
+   and Ctrl+C, Ctrl+C from ever faking it), and — with FindShake=1 — a vigorous mouse shake,
+   detected only while the input has been idle for a few seconds so the idle program never pays a
+   mouse hook (see the shake module below). Either one dims every monitor except a soft circle
+   around the cursor, which zooms in, follows the mouse, and ends at the first key press or mouse
+   click, exactly like PowerToys; on entry the spotlight zooms from PowerToys' 200 % initial
+   radius down to 100 % over its 500 ms animation, and the wheel resizes the circle live.
    Efficiency: ONE layered window covering the whole virtual screen, so no part of any monitor
    can ever escape the dim (a window that slid with the cursor used to leave bright zones near
    the screen edges — that was the "illumination" bug). The texture is premultiplied per-pixel
@@ -2880,14 +3397,15 @@ static LRESULT CALLBACK OverlayProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
    UpdateLayeredWindowIndirect with a dirty rect — the compositor only touches what moved.
    An 8 ms timer guarantees smooth tracking even when the moves are coalesced. The window is
    input-transparent (WS_EX_TRANSPARENT) and owns NO input: a WH_MOUSE_LL observer, installed
-   on show and removed on hide so the idle program never pays a mouse-hook hop, sees every
-   move and click system-wide and never eats one — the click that dismisses the spotlight
-   still lands on the taskbar or the desktop beneath. That is what the old SetCapture design
-   got wrong: capture fed every mouse event to the overlay, so the main monitor's taskbar lost
-   hovers, tooltips and clicks while the dim was up and looked broken. Moves ride the same
-   FmmTrackTick the timer drives, so the circle also follows over the alpha-0 disk and the
-   taskbar, where a layered window's WM_MOUSEMOVE never arrives. A queued second trigger can
-   never restart the zoom, and everything is freed after a minute unused. */
+   only while the spotlight is up or the shake detector is armed and removed afterwards so the
+   idle program never pays a mouse-hook hop, sees every move, click and wheel turn system-wide
+   and never eats one — the click that dismisses the spotlight still lands on the taskbar or
+   the desktop beneath. That is what the old SetCapture design got wrong: capture fed every
+   mouse event to the overlay, so the main monitor's taskbar lost hovers, tooltips and clicks
+   while the dim was up and looked broken. Moves ride the same FmmTrackTick the timer drives,
+   so the circle also follows over the alpha-0 disk and the taskbar, where a layered window's
+   WM_MOUSEMOVE never arrives. A queued second trigger can never restart the zoom, and
+   everything is freed after a minute unused. */
 
 #define FMM_DIM        128                /* backdrop alpha: PowerToys' 50 % black overlay */
 #define FMM_RADIUS_D   100                /* spotlight radius at 96 dpi: PowerToys' default */
@@ -3067,27 +3585,176 @@ static LRESULT CALLBACK FmmProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hWnd, msg, wp, lp);
 }
 
-/* the input observer while the spotlight is up: clicks dismiss (and still go through), moves
-   feed FmmTrackTick at a bounded rate. Never eats an event — see the block comment above. */
+/* the shared WH_MOUSE_LL observer. While the spotlight is up: clicks dismiss (and still go
+   through), moves feed FmmTrackTick at a bounded rate, the wheel resizes the circle live.
+   While the shake detector is armed (FMM hidden, mouse just came back from idle): moves feed
+   ShakeMove only. Never eats an event — see the block comment above. */
 static HHOOK g_hFmmHook;
 static DWORD s_fmmMoveTick;
+static BYTE  s_fmmSaved;                  /* the radius changed while up: persist on hide */
+static int   s_wheelFmm;                  /* wheel remainder, for high-resolution wheels */
+static BYTE  g_bShakeArm;                 /* shake detector armed: the hook exists for it */
 
 static LRESULT CALLBACK FmmMouseProc(int code, WPARAM wp, LPARAM lp)
 {
     const MSLLHOOKSTRUCT* m = (const MSLLHOOKSTRUCT*)lp;
-    if (code == HC_ACTION && g_bFmmOn && m) {
-        if (wp == WM_MOUSEMOVE) {
-            if ((LONG)(m->time - s_fmmMoveTick) >= FMM_TRACK_MS) {   /* ~125 move ticks a second, at most */
-                s_fmmMoveTick = m->time;
-                PostMessageW(g_hMsgWnd, WM_APP_FMM, 2, 0);
-            }
-        } else if (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN || wp == WM_MBUTTONDOWN ||
-                   wp == WM_XBUTTONDOWN || wp == WM_NCLBUTTONDOWN || wp == WM_NCRBUTTONDOWN ||
-                   wp == WM_NCMBUTTONDOWN || wp == WM_NCXBUTTONDOWN)
-            PostMessageW(g_hMsgWnd, WM_APP_FMM, 0, 0);               /* any click dismisses; the click itself
-                                                                        still reaches what was clicked */
+    if (code == HC_ACTION && m) {
+        if (g_bFmmOn) {
+            if (wp == WM_MOUSEMOVE) {
+                if ((LONG)(m->time - s_fmmMoveTick) >= FMM_TRACK_MS) {   /* ~125 move ticks a second, at most */
+                    s_fmmMoveTick = m->time;
+                    PostMessageW(g_hMsgWnd, WM_APP_FMM, 2, 0);
+                }
+            } else if (wp == WM_MOUSEWHEEL) {
+                int d = GET_WHEEL_DELTA_WPARAM((WPARAM)m->mouseData);
+                if (d) PostMessageW(g_hMsgWnd, WM_APP_FMM, 3, (LPARAM)d);   /* resize the circle live */
+            } else if (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN || wp == WM_MBUTTONDOWN ||
+                       wp == WM_XBUTTONDOWN || wp == WM_NCLBUTTONDOWN || wp == WM_NCRBUTTONDOWN ||
+                       wp == WM_NCMBUTTONDOWN || wp == WM_NCXBUTTONDOWN)
+                PostMessageW(g_hMsgWnd, WM_APP_FMM, 0, 0);               /* any click dismisses; the click itself
+                                                                            still reaches what was clicked */
+        } else if (g_bShakeArm && wp == WM_MOUSEMOVE) {
+            ShakeMove(m);
+        }
     }
     return CallNextHookEx(NULL, code, wp, lp);                       /* observe, never eat */
+}
+
+/* one WH_MOUSE_LL observer serves both mouse consumers: the spotlight's tracking feed and the
+   idle-armed shake detector. Installed while either needs it, so the idle program — the 99 %
+   case — never pays a mouse-hook hop. */
+static void MouseHookUpdate(void)
+{
+    if ((g_bFmmOn || g_bShakeArm) && !g_hFmmHook) {
+        s_fmmMoveTick = 0;
+        ShakeReset();
+        g_hFmmHook = SetWindowsHookExW(WH_MOUSE_LL, FmmMouseProc, g_hInst, 0);
+    } else if (!g_bFmmOn && !g_bShakeArm && g_hFmmHook) {
+        UnhookWindowsHookEx(g_hFmmHook);
+        g_hFmmHook = NULL;
+    }
+}
+/* ---- shake to activate (Build 2.05) ----
+   PowerToys' Find My Mouse fires on a mouse shake as well as on its hotkey — this is that
+   activation. A resident WH_MOUSE_LL just to watch for shakes would tax every move the system
+   ever makes, so the detector is armed ONLY after SHAKE_ARM_IDLE_MS of total input silence
+   (GetLastInputInfo is a kernel-cached timestamp one timer poll can read for free) and disarms
+   again once movement resumes and stays normal for SHAKE_RESUME_MS. While armed, a small ring
+   of recent points defines the shake: a long path inside a short window with many direction
+   reversals — physically far more than any gesture a normal resume produces. Observe-only,
+   like everything on this hook. */
+#define SHAKE_ARM_IDLE_MS  3000   /* arm after this much input silence (any input, kernel-cached) */
+#define SHAKE_STROKES      5      /* a shake = this many direction reversals on one axis... */
+#define SHAKE_WINDOW_MS    800    /* ...inside this window... */
+#define SHAKE_PATH_PX      450    /* ...whose strokes add up to at least this much path */
+#define SHAKE_HYST_PX      30     /* a reversal = backing off this far from the stroke's extreme */
+#define SHAKE_RESUME_MS    2000   /* moving this long without a shake disarms again */
+
+/* One axis, streaming: no sample ring (the hook sees up to 1000 moves a second, so a ring of
+   raw points spans a few milliseconds and never contains a whole shake — the old detector's
+   flaw). The axis tracks the extreme of its current stroke; backing off SHAKE_HYST_PX from it
+   closes the stroke (amplitude = extreme - origin) and counts one reversal. The last
+   SHAKE_STROKES reversals live in a tiny ring of (time, amplitude). */
+typedef struct {
+    LONG  org, ext;
+    int   dir, head, n;
+    DWORD t[SHAKE_STROKES];
+    LONG  amp[SHAKE_STROKES];
+} ShakeAxis;
+static ShakeAxis s_shk[2];
+static DWORD     s_shakeT0;                         /* first move seen since the detector was armed */
+static BYTE      s_shakeSeen;
+
+static void ShakeReset(void)
+{
+    ZeroMemory(s_shk, sizeof(s_shk));
+    s_shakeSeen = 0;
+}
+
+/* returns 1 when this sample closed a stroke and the last SHAKE_STROKES strokes make a shake */
+static int ShakeAxisFeed(ShakeAxis* a, LONG v, DWORD now)
+{
+    LONG d;
+    if (!a->dir) {                                  /* direction not known yet */
+        d = v - a->ext;
+        if (d >= SHAKE_HYST_PX || d <= -SHAKE_HYST_PX) { a->dir = d > 0 ? 1 : -1; a->ext = v; }
+        return 0;
+    }
+    d = (v - a->ext) * a->dir;
+    if (d > 0) { a->ext = v; return 0; }             /* the stroke keeps going */
+    if (-d >= SHAKE_HYST_PX) {                       /* backed off: close the stroke, start the opposite one */
+        LONG sum = 0;
+        int i;
+        a->t[a->head] = now;
+        a->amp[a->head] = (a->ext - a->org) * a->dir;
+        a->head = (a->head + 1) % SHAKE_STROKES;
+        if (a->n < SHAKE_STROKES) a->n++;
+        a->org = a->ext; a->ext = v; a->dir = -a->dir;
+        if (a->n == SHAKE_STROKES && (LONG)(now - a->t[a->head]) <= SHAKE_WINDOW_MS) {
+            for (i = 0; i < SHAKE_STROKES; i++) sum += a->amp[i];
+            return sum >= SHAKE_PATH_PX;
+        }
+    }
+    return 0;
+}
+
+static void ShakeMove(const MSLLHOOKSTRUCT* m)
+{
+    if (!s_shakeSeen) {                              /* first move after arming: it is the origin */
+        s_shakeSeen = 1;
+        s_shakeT0 = m->time;
+        s_shk[0].org = s_shk[0].ext = m->pt.x;
+        s_shk[1].org = s_shk[1].ext = m->pt.y;
+        return;
+    }
+    if (ShakeAxisFeed(&s_shk[0], m->pt.x, m->time) | ShakeAxisFeed(&s_shk[1], m->pt.y, m->time)) {
+        ShakeReset();
+        g_bShakeArm = 0;                               /* fire once, then stand down; the timer
+                                                          re-arms after the next idle spell */
+        MouseHookUpdate();
+        PostMessageW(g_hMsgWnd, WM_APP_FMM, 1, 0);
+        return;
+    }
+    if ((LONG)(m->time - s_shakeT0) >= SHAKE_RESUME_MS) {
+        g_bShakeArm = 0;                               /* the user is just moving again */
+        MouseHookUpdate();
+    }
+}
+
+/* TM_SHAKEARM: arm the detector only while the input has been silent for a while — exactly the
+   window in which a human shakes a mouse to find a lost cursor — and never while the panel,
+   the spotlight or a pause already owns the screen. */
+static void ShakeArmTick(void)
+{
+    LASTINPUTINFO li;
+    int want;
+    li.cbSize = sizeof(li);
+    want = !g_bFmmOn && !g_bVisible
+        && GetLastInputInfo(&li)
+        && (LONG)(GetTickCount() - li.dwTime) >= SHAKE_ARM_IDLE_MS;
+    if (want && !g_bShakeArm) {
+        g_bShakeArm = 1;
+        MouseHookUpdate();
+    } else if (!want && g_bShakeArm) {
+        g_bShakeArm = 0;                               /* input resumed elsewhere (or a dialog owns
+                                                          the screen): the hook's SHAKE_RESUME_MS
+                                                          covers a resume mid-stream */
+        MouseHookUpdate();
+    }
+}
+
+/* the 750 ms idle poll exists only while the feature can fire (Find My Mouse + shake, not
+   paused): with the default settings the process now has no recurring timer for it at all */
+static void ShakeTimerSync(void)
+{
+    static BYTE s_on;
+    int want = g_cfg.findMouse && g_cfg.findShake && !g_cfg.paused;
+    if (want && !s_on) SetTimer(g_hMsgWnd, TM_SHAKEARM, 750, NULL);
+    else if (!want && s_on) {
+        KillTimer(g_hMsgWnd, TM_SHAKEARM);
+        if (g_bShakeArm) { g_bShakeArm = 0; MouseHookUpdate(); }
+    }
+    s_on = (BYTE)want;
 }
 
 /* window and texture go together: the system keeps its own copy of a layered window's bitmap,
@@ -3096,7 +3763,7 @@ static void FmmFree(void)
 {
     if (g_hFmm) { DestroyWindow(g_hFmm); g_hFmm = NULL; }
     if (g_hFmmDc) { DeleteDC(g_hFmmDc); g_hFmmDc = NULL; }
-    if (g_hFmmBmp) { DeleteObject(g_hFmmBmp); g_hFmmBmp = NULL; }
+    if (g_hFmmBmp) { DibRelease(g_hFmmBmp); g_hFmmBmp = NULL; }
     g_pFmmBits = NULL;
     g_cxFmm = g_cyFmm = 0;
     SetRectEmpty(&g_rcFmm);
@@ -3105,12 +3772,10 @@ static void FmmFree(void)
 /* the dim texture for the virtual screen rc, fully dim; 0 = allocation failed (all freed again) */
 static int FmmAllocTexture(const RECT* rc)
 {
-    BITMAPINFO bi;
     DWORD* px;
     int W = rc->right - rc->left, H = rc->bottom - rc->top, y;
     size_t i;
-    InitBmi32(&bi, W, H);
-    g_hFmmBmp = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &g_pFmmBits, NULL, 0);
+    g_hFmmBmp = DibAcquire(W, H, &g_pFmmBits);        /* pooled: a same-size virtual screen reuses it */
     g_hFmmDc = g_hFmmBmp ? CreateCompatibleDC(NULL) : NULL;
     if (!g_hFmmDc) { FmmFree(); return 0; }
     SelectObject(g_hFmmDc, g_hFmmBmp);
@@ -3145,12 +3810,14 @@ static void FmmShow(void)
         if (!g_hFmm) return;
     }
     if (!g_hFmmBmp && !FmmAllocTexture(&rc)) return;  /* cold start: the whole texture, dim */
-    R = Sc(FMM_RADIUS_D, (int)MonitorDpi(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)));
+    R = Sc(g_fmmUser ? g_fmmUser : FMM_RADIUS_D,       /* the wheel's live size, else PowerToys' default */
+           (int)MonitorDpi(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)));
     g_rFmmBase = R;
     g_ptFmm = pt; g_rFmm = 2 * R;                     /* PowerToys' entry zoom: 200 % -> 100 % */
     s_fmmMoveTick = 0;                                /* a fresh session must not inherit the old
                                                          throttle stamp: its first real move would
                                                          otherwise risk being swallowed */
+    s_wheelFmm = 0;                                   /* the wheel remainder starts clean each show */
     FmmCarve((DWORD*)g_pFmmBits, g_cxFmm, g_cyFmm, pt.x - g_rcFmm.left, pt.y - g_rcFmm.top, 2 * R);
     g_fmmAnimEnd = GetTickCount() + FMM_ANIM_MS;
     g_bFmmOn = 1;                                     /* set BEFORE the first present: the hook's
@@ -3169,10 +3836,29 @@ static void FmmShow(void)
         SWP_NOACTIVATE | SWP_SHOWWINDOW);
     /* one tracking timer on the message window only (layered NOACTIVATE may miss WM_TIMER) */
     SetTimer(g_hMsgWnd, TM_FMMTRACK, FMM_TRACK_MS, NULL);
-    if (!g_hFmmHook)                                  /* the observer is installed last: if it fails,
+    MouseHookUpdate();                                /* the observer is installed last: if it fails,
                                                          the show still works and dismisses on keys,
                                                          and no click can ever be eaten */
-        g_hFmmHook = SetWindowsHookExW(WH_MOUSE_LL, FmmMouseProc, g_hInst, 0);
+}
+
+/* the wheel over the dim resizes the spotlight live; the hook observes only, so the event also
+   scrolls whatever is under the cursor. The chosen size persists across shows (FmmRadius). */
+static void FmmWheel(int d)
+{
+    int steps;
+    if (!g_bFmmOn) return;
+    s_wheelFmm += d;
+    steps = s_wheelFmm / WHEEL_DELTA;
+    s_wheelFmm -= steps * WHEEL_DELTA;
+    if (!steps) return;
+    if (!g_fmmUser) g_fmmUser = FMM_RADIUS_D;         /* first touch: from the default, not from 0 */
+    g_fmmUser += steps * 12;
+    if (g_fmmUser < 30) g_fmmUser = 30;
+    if (g_fmmUser > 600) g_fmmUser = 600;
+    g_rFmmBase = Sc(g_fmmUser, (int)MonitorDpi(MonitorFromPoint(g_ptFmm, MONITOR_DEFAULTTONEAREST)));
+    s_fmmSaved = 1;
+    FmmTrackTick();                                   /* re-carve at once; mid-zoom the animation
+                                                         picks the new base up on its next pass */
 }
 
 /* dismiss first for perceived speed; free texture after FMM_IDLE_MS if unused */
@@ -3188,14 +3874,18 @@ static void FmmHide(void)
         g_fmmHiRes = 0;
     }
     g_fmmAnimEnd = 0;
-    if (g_hFmmHook) {                                 /* off the input path before anything else */
-        UnhookWindowsHookEx(g_hFmmHook);
-        g_hFmmHook = NULL;
-    }
+    MouseHookUpdate();                                /* off the input path before anything else (the
+                                                         shake detector may still need the hook) */
     KillTimer(g_hMsgWnd, TM_FMMTRACK);
     ShowWindow(g_hFmm, SW_HIDE);
     FmmBox(&b, g_ptFmm.x - g_rcFmm.left, g_ptFmm.y - g_rcFmm.top, g_rFmm);
     if (!IsRectEmpty(&b)) FmmFillDim(&b);
+    if (s_fmmSaved) {                                 /* the wheel size survives the session */
+        WCHAR b2[16];
+        wsprintfW(b2, L"%d", g_fmmUser);
+        WritePrivateProfileStringW(L"Settings", L"FmmRadius", b2, g_szIniPath);
+        s_fmmSaved = 0;
+    }
     if ((LONGLONG)g_cxFmm * g_cyFmm * 4 > FMM_TEXTURE_KEEP)
         FmmFree();                        /* beyond one 4K monitor the resident texture buys nothing
                                              but instant re-shows: give the memory back at once */
@@ -3458,6 +4148,27 @@ static void TaskInfo(HWND owner, LPCWSTR text)
     TaskDialogIndirect(&tc, &sel, NULL, NULL);
 }
 
+/* the About dialog's double-click view: last/min/avg/max µs per instrumented phase. wsprintfW
+   cannot print floats, so the report rounds to whole microseconds — resolution is not the
+   bottleneck when a show costs thousands of them. */
+static void PerfReport(HWND owner)
+{
+    WCHAR b[1024];
+    int i, n;
+    const struct { LPCWSTR name; PerfRing* r; } ph[] = {
+        { L"show", &g_perfShow }, { L"relayout", &g_perfLayout }, { L"paint", &g_perfPaint },
+        { L"collector", &g_perfCollect }, { L"snapshot", &g_perfSnap } };
+    n = wsprintfW(b, L"4Tab timing (\x00B5s per phase)\r\n\r\n");
+    for (i = 0; i < (int)(sizeof(ph) / sizeof(ph[0])); i++) {
+        PerfRing* r = ph[i].r;
+        if (!r->n) { n += wsprintfW(b + n, L"%s: no samples yet\r\n", ph[i].name); continue; }
+        n += wsprintfW(b + n, L"%s: last %lu, min %lu, avg %lu, max %lu, n=%lu\r\n",
+            ph[i].name, (ULONG)(r->last + 0.5), (ULONG)(r->min + 0.5),
+            (ULONG)(r->sum / (double)r->n + 0.5), (ULONG)(r->max + 0.5), r->n);
+    }
+    TaskInfo(owner, b);
+}
+
 /* Bring a window to the foreground after a tray menu. Never synthesize Alt (hook would treat it
    as a real modifier). AttachThreadInput + TOPMOST flash after the window is already shown. */
 static void ForceForeground(HWND h)
@@ -3543,6 +4254,7 @@ static void AboutText(HWND h)
     SetDlgItemTextW(h, IDC_ABOUT_SYS, b);
     wsprintfW(b, L"%s: %s", Tr(L"Compiler"), cc);
     SetDlgItemTextW(h, IDC_ABOUT_CC, b);
+    SetDlgItemTextW(h, IDC_ABOUT_HINT, Tr(L"Double-click here for timing statistics"));
 }
 
 static INT_PTR CALLBACK AboutProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
@@ -3551,8 +4263,12 @@ static INT_PTR CALLBACK AboutProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     (void)lp;
     if (msg == WM_INITDIALOG) {
         LOGFONTW lf;
+        BOOL dark;
         LangDialog(h);
         AboutText(h);
+        if (!g_th.bPanel || g_themeDirty) { BuildTheme(); g_themeDirty = 0; }
+        dark = !g_th.light;                           /* Look 2027: the title bar follows the theme */
+        DwmSetWindowAttribute(h, K_DWM_DARK, &dark, sizeof(dark));
         GetObjectW((HFONT)SendMessageW(h, WM_GETFONT, 0, 0), sizeof(lf), &lf);
         lf.lfWeight = FW_BOLD; lf.lfHeight = lf.lfHeight * 3 / 2;
         hf = CreateFontIndirectW(&lf);
@@ -3562,6 +4278,7 @@ static INT_PTR CALLBACK AboutProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return TRUE;
     }
     if (msg == WM_APP_FORCEFG) { RaiseDialog(h); return TRUE; }
+    if (msg == WM_LBUTTONDBLCLK) { PerfReport(h); return TRUE; }   /* µs per phase, no external tooling */
     if (msg == WM_DESTROY) { if (hf) { DeleteObject(hf); hf = NULL; } return FALSE; }
     if (msg == WM_COMMAND && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)) { EndDialog(h, 0); return TRUE; }
     return FALSE;
@@ -3643,6 +4360,9 @@ static void PrefsInstallTips(HWND hDlg)
         { IDC_PREF_HOVER,      L"Select a window when the pointer moves over its tile (Windows 11 behaviour)." },
         { IDC_PREF_WINTAB,     L"Intercept Win+Tab and show 4Tab instead of the Windows Task View." },
         { IDC_PREF_FRAMES,     L"Capture a small in-memory preview frame of fullscreen apps so their tiles can show a real picture instead of a placeholder. Memory only: never saved to disk and dropped when the panel hides." },
+        { IDC_PREF_SHAKE,      L"Find My Mouse also fires when you shake the mouse, like PowerToys' other activation. The detector is only armed after a few seconds without input, so the idle program never pays a mouse hook." },
+        { IDC_PREF_VD,         L"Alt+Tab lists windows from every virtual desktop, each labelled like Task View. When off, only the windows of the current desktop are listed — the Windows 11 default." },
+        { IDC_PREF_ANCHOR,     L"Pin the switcher panel to the edge that faces away from the taskbar, instead of centring it in the work area. Works with the taskbar on any edge of any monitor." },
     };
     HWND tip;
     TOOLINFOW ti;
@@ -3677,6 +4397,7 @@ static void PrefsApply(HWND h)
 {
     HWND cb = GetDlgItem(h, IDC_PREF_LANG);
     int sel = (int)SendMessageW(cb, CB_GETCURSEL, 0, 0), st, oldBg = g_cfg.background;
+    int oldVd = g_cfg.vdMode, oldAnchor = g_cfg.panelAnchor;
     g_cfg.showOnAllMonitors = IsDlgButtonChecked(h, IDC_PREF_SHOWALL) == BST_CHECKED;
     g_cfg.activeIsCursor    = IsDlgButtonChecked(h, IDC_PREF_CURSOR) == BST_CHECKED;
     g_cfg.onlyOnThisMonitor = IsDlgButtonChecked(h, IDC_PREF_ONLYTHIS) == BST_CHECKED;
@@ -3689,6 +4410,9 @@ static void PrefsApply(HWND h)
     g_cfg.selectOnHover = IsDlgButtonChecked(h, IDC_PREF_HOVER) == BST_CHECKED;
     g_cfg.replaceWinTab = IsDlgButtonChecked(h, IDC_PREF_WINTAB) == BST_CHECKED;
     g_cfg.fullFrames = IsDlgButtonChecked(h, IDC_PREF_FRAMES) == BST_CHECKED;
+    g_cfg.findShake = IsDlgButtonChecked(h, IDC_PREF_SHAKE) == BST_CHECKED;
+    g_cfg.vdMode = IsDlgButtonChecked(h, IDC_PREF_VD) == BST_CHECKED;
+    g_cfg.panelAnchor = IsDlgButtonChecked(h, IDC_PREF_ANCHOR) == BST_CHECKED;
     if (!g_cfg.findMouse) { FmmHide(); FmmFree(); }   /* a just-disabled spotlight leaves the screen and memory */
     if (!g_cfg.fullFrames) FsFrameFree();             /* a just-disabled cache drops its resident frame at once */
     st = IsDlgButtonChecked(h, IDC_PREF_STARTUP) == BST_CHECKED;
@@ -3704,6 +4428,12 @@ static void PrefsApply(HWND h)
     LangReload();                             /* in-memory only: the panel speaks the new language at once */
     g_themeDirty = 1;                         /* colours / theme apply on next show */
     if (g_cfg.background != oldBg) DestroyOverlayWindows(); /* recreate layered vs acrylic vs solid */
+    if (g_bVisible && (oldVd != g_cfg.vdMode || oldAnchor != g_cfg.panelAnchor)) {
+        RebuildTiles();                       /* the desktop filter may have changed the tile set */
+        if (g_iSelected >= g_cTile) g_iSelected = g_cTile ? g_cTile - 1 : -1;
+        RelayoutAll();                        /* the panel moves / relists live */
+    }
+    ShakeTimerSync();
     PostMessageW(g_hMsgWnd, WM_APP_WARM, 0, 0);
 }
 
@@ -3727,6 +4457,21 @@ static INT_PTR CALLBACK PrefsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         CheckDlgButton(h, IDC_PREF_HOVER, g_cfg.selectOnHover ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(h, IDC_PREF_WINTAB, g_cfg.replaceWinTab ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(h, IDC_PREF_FRAMES, g_cfg.fullFrames ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(h, IDC_PREF_SHAKE, g_cfg.findShake ? BST_CHECKED : BST_UNCHECKED);
+        EnableWindow(GetDlgItem(h, IDC_PREF_SHAKE), g_cfg.findMouse);   /* shake is a Find My Mouse activation */
+        if (g_bPackaged) {                        /* the Store owns updates and sign-in launch */
+            EnableWindow(GetDlgItem(h, IDC_PREF_UPDATES), FALSE);
+            EnableWindow(GetDlgItem(h, IDC_PREF_CHECKNOW), FALSE);
+            EnableWindow(GetDlgItem(h, IDC_PREF_STARTUP), FALSE);
+        }
+        CheckDlgButton(h, IDC_PREF_VD, g_cfg.vdMode ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(h, IDC_PREF_ANCHOR, g_cfg.panelAnchor ? BST_CHECKED : BST_UNCHECKED);
+        {
+            BOOL dark;
+            if (!g_th.bPanel || g_themeDirty) { BuildTheme(); g_themeDirty = 0; }
+            dark = !g_th.light;                   /* Look 2027: the title bar follows the theme */
+            DwmSetWindowAttribute(h, K_DWM_DARK, &dark, sizeof(dark));
+        }
         PrefsFillLang(h);
         LangDialog(h);
         PrefsShowLastCheck(h);
@@ -3740,6 +4485,7 @@ static INT_PTR CALLBACK PrefsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (LOWORD(wp) == IDCANCEL) {
             if (IsAutostart() != s_prefsSt0) ApplyAutostart(s_prefsSt0);   /* undo an applied checkbox */
             g_cfg = s_prefsSnap;
+            ShakeTimerSync();
             if (!g_cfg.fullFrames) FsFrameFree();   /* an applied enable rolls back: nothing stays resident */
             LangReload();
             g_themeDirty = 1;
@@ -3754,6 +4500,8 @@ static INT_PTR CALLBACK PrefsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             return TRUE;
         }
         if (LOWORD(wp) == IDC_PREF_CHECKNOW) UpdStart(1);
+        if (LOWORD(wp) == IDC_PREF_FMM && HIWORD(wp) == BN_CLICKED)
+            EnableWindow(GetDlgItem(h, IDC_PREF_SHAKE), IsDlgButtonChecked(h, IDC_PREF_FMM) == BST_CHECKED);
     }
     return FALSE;
 }
@@ -3810,6 +4558,189 @@ static void WarmUp(void)
     }
 }
 
+/* ---- gamepad (RawInput, Build 2.05) ----
+   A controller opens and drives the panel — Windows handhelds (ROG Xbox Ally, Legion Go, MSI
+   Claw) live on Win+Tab gestures, and Task View is clunky with a stick. RawInput with
+   RIDEV_INPUTSINK delivers WM_INPUT to the message window even while a fullscreen game owns
+   the foreground; HidP_* (hid.dll, shipped since XP) reads the standard HID usages so any
+   Xbox-layout pad works without a vendor SDK: buttons 1-8 are A/B/X/Y/LB/RB/View/Menu, the
+   hat switch and the left stick navigate. Buttons act on rising edges here; the D-pad and the
+   stick repeat through TM_GAMEPAD while held, mirroring the keyboard's feel. Everything runs
+   on the UI thread — WM_INPUT lands there — so no gamepad state is ever shared across threads. */
+#define GP_BTN_A      0x0001
+#define GP_BTN_B      0x0002
+#define GP_BTN_X      0x0004
+#define GP_BTN_Y      0x0008
+#define GP_BTN_LB     0x0010
+#define GP_BTN_RB     0x0020
+#define GP_BTN_START  0x0040
+#define GP_STICK_DZ   8                   /* stick deadzone: 1/8 of the axis range */
+#define GP_REPEAT_MS  150                 /* stick / D-pad auto-repeat cadence */
+#define GP_JUMP       8                   /* tiles a shoulder press jumps */
+#define GP_MAX_DEVICES 8
+
+typedef struct {
+    HANDLE dev;
+    PHIDP_PREPARSED_DATA pp;
+    LONG xMin, xMax, yMin, yMax;              /* stick axis ranges from the device's value caps */
+} GpDev;
+
+static GpDev s_gp[GP_MAX_DEVICES];
+static int   s_cGp;
+static UINT  s_gpButtons;                     /* last report: only rising edges act */
+static int   s_gpDir;                         /* held direction (0 none, else MoveSelection dir) */
+static DWORD s_gpTick;                        /* last report seen: the repeat timer stops without fresh input */
+
+/* one navigation step; the repeat rides TM_GAMEPAD while the direction stays held */
+static void GamepadNav(int dir)
+{
+    if (g_bFmmOn) return;
+    if (!g_bVisible) {                        /* a D-pad press opens the sticky panel too */
+        ShowSwitcher(0, 2);
+        return;
+    }
+    if (g_iSelected < 0 && g_cTile > 0) g_iSelected = 0;
+    SetSel(MoveSelection(dir));
+}
+
+static GpDev* GpDevice(HANDLE hDev)
+{
+    GpDev* d = NULL;
+    HIDP_CAPS caps;
+    HIDP_VALUE_CAPS vc[16];
+    USHORT n = 16;                           /* HidP_GetValueCaps takes a PUSHORT length */
+    UINT sz = 0;
+    int i;
+    for (i = 0; i < s_cGp; i++)
+        if (s_gp[i].dev == hDev) return &s_gp[i];
+    if (s_cGp == GP_MAX_DEVICES) return NULL;
+    GetRawInputDeviceInfoW(hDev, RIDI_PREPARSEDDATA, NULL, &sz);   /* required size (return varies) */
+    if (!sz || sz > (1u << 16)) return NULL;
+    d = &s_gp[s_cGp];
+    ZeroMemory(d, sizeof(*d));
+    d->pp = (PHIDP_PREPARSED_DATA)HeapAlloc(GetProcessHeap(), 0, sz);
+    if (!d->pp) return NULL;
+    if (GetRawInputDeviceInfoW(hDev, RIDI_PREPARSEDDATA, d->pp, &sz) != sz ||
+        HidP_GetCaps(d->pp, &caps) != HIDP_STATUS_SUCCESS) {
+        HeapFree(GetProcessHeap(), 0, d->pp);
+        d->pp = NULL;
+        return NULL;
+    }
+    d->xMin = 0; d->xMax = 65535; d->yMin = 0; d->yMax = 65535;    /* sane defaults if caps lack axes */
+    if (HidP_GetValueCaps(HidP_Input, vc, &n, d->pp) == HIDP_STATUS_SUCCESS) {
+        for (i = 0; i < (int)n && i < 16; i++) {
+            if (vc[i].UsagePage != HID_USAGE_PAGE_GENERIC) continue;
+            if (vc[i].Range.UsageMin == HID_USAGE_GENERIC_X) { d->xMin = vc[i].LogicalMin; d->xMax = vc[i].LogicalMax; }
+            else if (vc[i].Range.UsageMin == HID_USAGE_GENERIC_Y) { d->yMin = vc[i].LogicalMin; d->yMax = vc[i].LogicalMax; }
+        }
+    }
+    d->dev = hDev;
+    s_cGp++;
+    return d;
+}
+
+static void GamepadRegister(void)
+{
+    RAWINPUTDEVICE rid[2];
+    rid[0].usUsagePage = HID_USAGE_PAGE_GENERIC;
+    rid[0].usUsage = 4;                           /* joystick */
+    rid[0].dwFlags = RIDEV_INPUTSINK;             /* WM_INPUT even without focus */
+    rid[0].hwndTarget = g_hMsgWnd;
+    rid[1] = rid[0];
+    rid[1].usUsage = 5;                           /* gamepad */
+    RegisterRawInputDevices(rid, 2, sizeof(RAWINPUTDEVICE));
+}
+
+static void GamepadShutdown(void)
+{
+    int i;
+    for (i = 0; i < s_cGp; i++)
+        if (s_gp[i].pp) { HeapFree(GetProcessHeap(), 0, s_gp[i].pp); s_gp[i].pp = NULL; }
+    s_cGp = 0;
+    s_gpButtons = 0;
+    s_gpDir = 0;
+}
+
+/* WM_INPUT: one HID report → panel actions. The standard Xbox layout: usage 1-4 = A/B/X/Y,
+   5-6 = LB/RB, 8 = Start/Menu, hat 0-7 = N/NE/E/SE/S/SW/W/NW. */
+static void GamepadInput(HRAWINPUT hIn, WPARAM wp)
+{
+    ULONGLONG bufA[64];                      /* 512 bytes, 8-aligned: RAWINPUT needs it on x64/ARM64 */
+    BYTE* buf = (BYTE*)bufA;
+    RAWINPUT* ri = (RAWINPUT*)buf;
+    UINT sz = sizeof(bufA), cur = 0, rise, i;
+    GpDev* d;
+    USAGE btn[16];                           /* HidP_GetUsages writes USAGE (USHORT) entries, not ULONGs:
+                                                a ULONG array would pair two usages into one value and
+                                                every button decode would read 0x00050004-style garbage */
+    ULONG nBtn = 16, vx, vy, vhat;
+    int haveX, haveY, haveHat, dir = 0;
+    static const int hatDir[8] = { 3, 0, 0, 2, 2, 1, 1, 3 };   /* diagonal → primary axis */
+    (void)wp;
+    if (GetRawInputData(hIn, RID_INPUT, buf, &sz, sizeof(RAWINPUTHEADER)) == (UINT)-1) return;
+    if (ri->header.dwType != RIM_TYPEHID) return;
+    d = GpDevice(ri->header.hDevice);
+    if (!d) return;
+    for (i = 0; i < 16; i++) btn[i] = 0;
+    if (HidP_GetUsages(HidP_Input, HID_USAGE_PAGE_BUTTON, 0, btn, &nBtn, d->pp,
+                       (PCHAR)ri->data.hid.bRawData, ri->data.hid.dwSizeHid) == HIDP_STATUS_SUCCESS)
+        for (i = 0; i < nBtn && i < 16; i++)
+            if (btn[i] >= 1 && btn[i] <= 16) cur |= 1u << (btn[i] - 1);
+    haveX = HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_X, &vx, d->pp,
+                               (PCHAR)ri->data.hid.bRawData, ri->data.hid.dwSizeHid) == HIDP_STATUS_SUCCESS;
+    haveY = HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_Y, &vy, d->pp,
+                               (PCHAR)ri->data.hid.bRawData, ri->data.hid.dwSizeHid) == HIDP_STATUS_SUCCESS;
+    haveHat = HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_HATSWITCH, &vhat, d->pp,
+                                 (PCHAR)ri->data.hid.bRawData, ri->data.hid.dwSizeHid) == HIDP_STATUS_SUCCESS;
+    rise = cur & ~s_gpButtons;
+    s_gpButtons = cur;
+    if (g_bFmmOn) {                               /* any gamepad press dismisses the spotlight */
+        if (cur) PostMessageW(g_hMsgWnd, WM_APP_FMM, 0, 0);
+        return;
+    }
+    if (!g_bVisible) {
+        if (rise & (GP_BTN_A | GP_BTN_START)) ShowSwitcher(0, 2);   /* sticky: no Alt to release */
+        s_gpDir = 0;
+        KillTimer(g_hMsgWnd, TM_GAMEPAD);
+        return;
+    }
+    if (rise & GP_BTN_A) { HideSwitcher(1); s_gpDir = 0; KillTimer(g_hMsgWnd, TM_GAMEPAD); return; }
+    if (rise & (GP_BTN_B | GP_BTN_START)) { HideSwitcher(0); s_gpDir = 0; KillTimer(g_hMsgWnd, TM_GAMEPAD); return; }
+    if (rise & GP_BTN_X) { if (g_iSelected >= 0) ActionOnTile(g_iSelected, ACT_CLOSE); return; }
+    if (rise & GP_BTN_Y) { if (g_iSelected >= 0) ActionOnTile(g_iSelected, ACT_MIN); return; }
+    if (rise & (GP_BTN_LB | GP_BTN_RB)) {
+        int step = (rise & GP_BTN_RB) ? GP_JUMP : -GP_JUMP;
+        if (g_cTile > 0 && g_iSelected >= 0)
+            SetSel((g_iSelected + step + g_cTile) % g_cTile);
+        return;
+    }
+    /* direction from the hat, else the left stick beyond its deadzone */
+    if (haveHat && vhat <= 7) dir = hatDir[vhat];
+    else if (haveX && haveY) {
+        LONG cx = (d->xMin + d->xMax) / 2, cy = (d->yMin + d->yMax) / 2;
+        LONG dx = vx - cx, dy = vy - cy;
+        LONG ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy;
+        LONG dzx = (d->xMax - d->xMin) / GP_STICK_DZ, dzy = (d->yMax - d->yMin) / GP_STICK_DZ;
+        if (ax > dzx || ay > dzy) {
+            LONGLONG wx = (LONGLONG)ax * (d->yMax - d->yMin), wy = (LONGLONG)ay * (d->xMax - d->xMin);
+            if (wx >= wy) dir = dx > 0 ? 0 : 1;   /* horizontal dominates: E next, W prev */
+            else          dir = dy > 0 ? 2 : 3;   /* vertical dominates: S down, N up */
+        }
+    }
+    if (dir && dir != s_gpDir) {
+        s_gpDir = dir;
+        s_gpTick = GetTickCount();
+        GamepadNav(dir);
+        SetTimer(g_hMsgWnd, TM_GAMEPAD, GP_REPEAT_MS, NULL);   /* armed ONCE per direction: re-arming it
+                                                                  on every ~8 ms report would starve it */
+    } else if (!dir && s_gpDir) {
+        s_gpDir = 0;
+        KillTimer(g_hMsgWnd, TM_GAMEPAD);
+    } else if (dir) {
+        s_gpTick = GetTickCount();             /* same direction still held: fresh report */
+    }
+}
+
 /* ---- message window ---- */
 static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -3837,6 +4768,11 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         FsFrameFree();
         return 0;
     }
+    if (msg == WM_INPUT) {                            /* gamepad reports (RIDEV_INPUTSINK); DefWindowProc
+                                                         releases the raw-input buffer behind the call */
+        GamepadInput((HRAWINPUT)lp, wp);
+        return DefWindowProcW(hWnd, msg, wp, lp);
+    }
     if (msg == WM_POWERBROADCAST && wp == PBT_APMSUSPEND) { FsFrameFree(); return TRUE; }
     if (msg == WM_THEMECHANGED || msg == WM_SYSCOLORCHANGE || msg == WM_DWMCOLORIZATIONCOLORCHANGED) { g_themeDirty = 1; return 0; }
     switch (msg) {
@@ -3848,7 +4784,7 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
             AppendMenuW(m, MF_STRING, ID_OPEN, Tr(L"Open..."));
             AppendMenuW(m, MF_STRING, ID_PREFS, Tr(L"Settings..."));
             AppendMenuW(m, MF_STRING, ID_ABOUT, Tr(L"About 4Tab"));
-            AppendMenuW(m, MF_STRING, ID_UPDATE, Tr(L"Check for updates..."));
+            if (!g_bPackaged) AppendMenuW(m, MF_STRING, ID_UPDATE, Tr(L"Check for updates..."));
             AppendMenuW(m, MF_STRING | (g_cfg.paused ? MF_CHECKED : 0), ID_PAUSE, Tr(L"Pause 4Tab"));
             AppendMenuW(m, MF_SEPARATOR, 0, NULL);
             AppendMenuW(m, MF_STRING, ID_EXIT, Tr(L"Exit"));
@@ -3885,6 +4821,7 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_APP_FMM:
         if (wp == 1) FmmShow();
         else if (wp == 2) FmmTrackTick();             /* hook-delivered move: the same math as the timer tick */
+        else if (wp == 3) FmmWheel((int)lp);          /* hook-delivered wheel: the circle resizes live */
         else FmmHide();
         return 0;
     case WM_APP_WARM: WarmUp(); return 0;
@@ -4004,6 +4941,13 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
             if (!g_bFmmOn) FmmFree();                 /* the spotlight went unused: give the memory back */
         } else if (wp == TM_FMMTRACK) {
             FmmTrackTick();                           /* reliable path: msg window always pumps */
+        } else if (wp == TM_SHAKEARM) {
+            ShakeArmTick();                           /* arm the shake detector on input silence */
+        } else if (wp == TM_GAMEPAD) {
+            if (s_gpDir && g_bVisible && (LONG)(GetTickCount() - s_gpTick) < 300)
+                GamepadNav(s_gpDir);                  /* stick / D-pad auto-repeat; a device that stopped
+                                                         sending reports releases the direction */
+            else { s_gpDir = 0; KillTimer(hWnd, TM_GAMEPAD); }
         } else if (wp == TM_WATCHDOG) {
             AltWatchdog();
         }
@@ -4021,6 +4965,7 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         case ID_UPDATE: UpdStart(1); break;
         case ID_PAUSE:
             g_cfg.paused = !g_cfg.paused;
+            ShakeTimerSync();
             g_session = SESSION_IDLE; g_cLedg = 0;    /* paused: no chord may outlive the flag */
             TrayRefresh();                            /* grey icon + tooltip reflect the pause */
             if (g_cfg.paused && g_bVisible) HideSwitcher(0);
@@ -4031,10 +4976,14 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         g_bShuttingDown = 1;
         UninstallHook();                  /* unhook on this same thread — no orphan worker */
         StopCollector();
+        GamepadShutdown();
         FmmHide();
         FmmFree();
         HideSwitcher(0);
         DestroyOverlayWindows();          /* also unregisters the thumbnails */
+        FsFrameFree();
+        DibPoolFree();                    /* every pooled surface is free by now: the pool empties */
+        FreeWinCache();                   /* the grown window cache and scratch buffers */
         DeleteTheme();
         TrayRemove();
         DeleteCriticalSection(&g_csWin);
@@ -4099,6 +5048,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmd, int show)
         ApplyAutostart(g_cfg.startWithWindows);
     g_brKey = CreateSolidBrush(KEY_COLOR);
     InitializeCriticalSection(&g_csWin);
+    EnsureWinCap(64);                     /* the window cache starts small and grows to the real count */
 
     {
         static const struct { LPCWSTR name; WNDPROC proc; } cls[] = {
@@ -4127,6 +5077,9 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmd, int show)
     WTSRegisterSessionNotification(g_hMsgWnd, NOTIFY_FOR_THIS_SESSION);   /* lock/switch → drop the frame cache */
 
     TrayAdd(); InstallHook(); StartCollector();
+    GamepadRegister();                    /* RawInput sink: A opens the panel, D-pad/stick navigate */
+    ShakeTimerSync();                                /* polls input idleness to arm the shake detector, only when enabled */
+    QueryPerformanceFrequency(&g_perfQpf);           /* µs chronometer: one read, no lazy races */
     SetEvent(g_hColWake);                             /* prime the window cache for the first show */
     PostMessageW(g_hMsgWnd, WM_APP_WARM, 0, 0);       /* theme, overlays, fonts, DWM prime — once, while idle */
     UpdSetNotifyWindow(g_hMsgWnd);
@@ -4135,7 +5088,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmd, int show)
         wsprintfW(b, Tr(L"4Tab updated to %s."), APP_VERSION);
         TrayBalloon(b, APP_NAME);
     }
-    if (UpdAutoDue()) UpdStart(0);                    /* throttled background check */
+    if (!g_bPackaged && UpdAutoDue()) UpdStart(0);                    /* throttled background check */
 
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         TranslateMessage(&msg);

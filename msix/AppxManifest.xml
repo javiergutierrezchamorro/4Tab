@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- MSIX package manifest for 4Tab — runFullTrust desktop application.
+
+     makeappx/signtool build per architecture: Make-Msix.ps1 fills the four
+     __PLACEHOLDER__ values (identity name/publisher, version from 4Tab.h,
+     ProcessorArchitecture from -Arch) and packs the layout directory.
+
+     Windows 10 1809 is the platform floor for packaged full-trust desktop
+     apps; the plain (unpackaged) binaries keep the documented 8.1 floor.
+     For Store submission Partner Center assigns the real Identity Name and
+     Publisher — feed them to Make-Msix.ps1 via -IdentityName/-IdentityPublisher
+     and sign with the Store-issued certificate. -->
+<Package
+    xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+    xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+    xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+    xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+    IgnorableNamespaces="uap rescap desktop">
+
+  <Identity
+      Name="__NAME__"
+      Publisher="__PUBLISHER__"
+      Version="__VERSION__"
+      ProcessorArchitecture="__ARCH__" />
+
+  <Properties>
+    <DisplayName>4Tab</DisplayName>
+    <PublisherDisplayName>Javier Gutierrez Chamorro</PublisherDisplayName>
+    <Logo>assets\StoreLogo.png</Logo>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-us" />
+    <Resource Language="de-de" />
+    <Resource Language="es-es" />
+    <Resource Language="fr-fr" />
+    <Resource Language="it-it" />
+    <Resource Language="pt-pt" />
+    <Resource Language="nl-nl" />
+    <Resource Language="ru-ru" />
+    <Resource Language="ja-jp" />
+    <Resource Language="ko-kr" />
+    <Resource Language="zh-hans" />
+  </Resources>
+
+  <Applications>
+    <Application Id="4Tab" Executable="4Tab.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+          DisplayName="4Tab"
+          Description="Alt-Tab task switcher replacement for Windows, with the Windows 11 look."
+          Square150x150Logo="assets\Square150x150Logo.png"
+          Square44x44Logo="assets\Square44x44Logo.png"
+          BackgroundColor="transparent" />
+      <Extensions>
+        <!-- sign-in launch: the user turns it on in Settings > Apps > Startup (or Task Manager);
+             the Run-key autostart cannot work inside a package, so Preferences disables it there -->
+        <desktop:Extension Category="windows.startupTask" Executable="4Tab.exe" EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask TaskId="4TabStartup" Enabled="false" DisplayName="4Tab" />
+        </desktop:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

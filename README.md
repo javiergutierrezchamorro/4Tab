@@ -68,6 +68,11 @@ Most window switchers force a choice: good-looking *or* fast. 4Tab refuses the t
   busy application can never delay your Alt+Tab. Titles, icons and exe names come from a
   persistent cache and are refreshed by a background collector that repaints only the tiles
   that changed.
+- **It fixes the Alt+Tab freezes Windows 11 24H2/25H2 still ship.** The stock switcher asks
+  every window for data and waits — a wedged app freezes the whole Alt+Tab overlay, a
+  regression Microsoft's own forums keep filing. 4Tab's snapshot never sends a message to any
+  foreign window, so the same wedged app cannot slow the panel down by a single millisecond.
+  New Windows, old bug — solved here.
 - **Cycling that keeps up with you.** Every Alt+Tab repaints exactly two tiles into a
   double-buffered surface and blits them straight to the screen — no repaint round trips, no
   flicker, no perceptible delay even with dozens of windows open.
@@ -114,19 +119,35 @@ Windows ever shipped — and a Windows 11 machine keeps every pixel of it.
   your selection follows the window — not the position (see *The panel stays alive* below).
 - **Tile tooltips**: hover a tile to see the owning process — exe name and PID, current memory
   usage, total CPU time and since when it has been running.
-- **Find My Mouse (optional, off by default)**: double-press left Ctrl and every monitor dims
-  except a spotlight circle around the cursor, which zooms in and follows the mouse until you
-  press any key or click — the same behaviour as the PowerToys utility, from one layered
-  window that always covers the whole desktop: following the mouse rewrites only the alpha of
-  the circle's band, the 1 ms timer boost is scoped to the 500 ms entry zoom (afterwards the
-  mouse itself drives the circle at native event rate), the texture is reused for instant
-  re-shows and freed when heavy or after a minute unused, and holding Ctrl, stuttering keys
-  or Ctrl+C, Ctrl+C can never fire it.
+- **Find My Mouse (optional, off by default)**: double-press left Ctrl — or just shake the mouse
+  after a few idle seconds, PowerToys' other activation — and every monitor dims except a
+  spotlight circle around the cursor, which zooms in and follows the mouse until you press any
+  key or click. The wheel resizes the circle live while it is up, and the size is remembered.
+  The shake detector is only armed while the input has been silent for a few seconds, so the
+  idle program never pays a resident mouse hook. From one layered window that always covers
+  the whole desktop: following the mouse rewrites only the alpha of the circle's band, the 1 ms
+  timer boost is scoped to the 500 ms entry zoom (afterwards the mouse itself drives the circle
+  at native event rate), the texture is reused for instant re-shows and freed when heavy or
+  after a minute unused, and holding Ctrl, stuttering keys or Ctrl+C, Ctrl+C can never fire it.
 - **Multi-monitor**: show the panel on every monitor at once, or only on the active one — and
   optionally list only the windows that live on that monitor.
-- **Number keys 1-9** jump straight to a tile; the mouse wheel cycles; hover selects.
-- **Win+Tab can open 4Tab too** (optional, on by default): the same panel stays up until you press
-  Enter, Esc or click away, with neither Task View nor the Start menu getting in the way.
+- **Virtual desktops, Windows 11 style**: by default 4Tab lists the current desktop's windows,
+  exactly like Windows 11's Alt+Tab. Turn on "Show windows from all desktops" and every desktop
+  joins the list in most-recently-used order, each foreign tile carrying a "Desktop N" strip —
+  the same labelling Task View uses. Switching to a window on another desktop walks you there.
+- **Gamepad-ready for handhelds**: on a ROG Xbox Ally, Legion Go or any PC with a controller,
+  press **A** (or Start) to open the panel and drive it entirely with the pad — D-pad/stick to
+  navigate with auto-repeat, A to switch, B to cancel, LB/RB to jump, X/Y to close/minimize.
+  No keyboard required.
+- **Number keys 1-9** jump straight to a tile; the mouse wheel cycles (roll over the tile you
+  are hovering and the selection walks from there); hover selects.
+- **Win+Tab can open 4Tab too** (optional, on by default): 4Tab intercepts the Win+Tab chord
+  and shows its own panel instead of Task View — the full-screen window grid Windows ships for
+  touch and handhelds. That is what "replacing Task View" means: the gesture stays Windows'
+  (the hook even passes it through when the real Task View is already open), but the panel it
+  opens is 4Tab's, and unlike the built-in one it is fast, mouse-first and — with the gamepad
+  support above — fully navigable from a controller. Handy on handhelds, where Task View is
+  the de-facto home screen and the slowest part of Windows.
 - **Window actions without leaving the keyboard**: close (Delete), minimize (F5), maximize
   (F6), end task (F9). Middle-click closes, right-click opens a context menu.
 - **Built-in updater**: 4Tab checks the GitHub continuous release in the background (at most
@@ -162,6 +183,9 @@ Windows ever shipped — and a Windows 11 machine keeps every pixel of it.
 | 1-9 | Jump to a tile |
 | Esc | Cancel |
 | Double left Ctrl | Find My Mouse spotlight (when enabled in Settings) |
+| shake the mouse | Find My Mouse spotlight, after a few idle seconds (when enabled) |
+| Mouse wheel | Cycle the selection — starts from the hovered tile. Over the Find My Mouse dim: resize the spotlight live |
+| Gamepad | A open/switch · B/Start cancel · D-pad or left stick navigate (auto-repeat) · LB/RB jump 8 tiles · X close · Y minimize |
 | Delete | Close the selected window |
 | F5 / F6 / F9 | Minimize / maximize / end task |
 | Mouse | Hover selects; click switches; ✕ closes; middle-click closes; right-click menu |
@@ -273,6 +297,8 @@ updater downloads.
 - Show the switcher on every monitor / on the active monitor only
 - Active monitor = mouse / foreground window
 - Each monitor shows only its own windows
+- Panel opposite the taskbar: pin the panel to the edge away from the taskbar (`PanelAnchor`)
+- Show windows from all desktops: virtual-desktop listing with "Desktop N" labels (`VirtualDesktops`)
 - Background: see-through / blurred (acrylic) / solid
 - Select a tile when the pointer moves over it (on by default)
 - Replace Win+Tab: show 4Tab instead of Task View (on by default)
@@ -281,6 +307,8 @@ updater downloads.
   (opt-in, off by default, memory-only — never written to disk)
 - Check for updates (background, weekly throttle)
 - Find My Mouse: double left-Ctrl spotlight around the cursor (off by default)
+- Shake mouse to spot the cursor: PowerToys' other FMM activation (`FindShake`, on by default);
+  the circle size set with the wheel persists (`FmmRadius`)
 - Language: Auto / English / any catalogue beside the exe
 - Start with Windows
 - Pause 4Tab (gives Alt+Tab back to Windows)

@@ -1,0 +1,34 @@
+# winget installer manifest — 4Tab release trio (version / installer / defaultLocale).
+# One entry per architecture: the release ZIP carries all three binaries
+# (4Tab32.exe x86, 4Tab64.exe x64, 4TabA64.exe ARM64) and winget installs only the one that
+# matches the machine, all under the same "4tab" command alias. make-manifest.ps1 fills the
+# placeholders — the SHA256 comes from the exact 4Tab.zip the tag publishes (the asset of a
+# release tag must never be re-uploaded: winget-pkgs pins its hash).
+PackageIdentifier: JavierGutierrezChamorro.4Tab
+PackageVersion: __PKGVERSION__
+Channel: stable
+InstallerLocale: en-US
+InstallerType: zip
+NestedInstallerType: portable
+UpgradeBehavior: install
+Installers:
+  - Architecture: x86
+    NestedInstallerFiles:
+      - RelativeFilePath: 4Tab32.exe
+        PortableCommandAlias: 4tab
+    InstallerUrl: __REPO__/releases/download/__TAG__/4Tab.zip
+    InstallerSha256: __SHA256__
+  - Architecture: x64
+    NestedInstallerFiles:
+      - RelativeFilePath: 4Tab64.exe
+        PortableCommandAlias: 4tab
+    InstallerUrl: __REPO__/releases/download/__TAG__/4Tab.zip
+    InstallerSha256: __SHA256__
+  - Architecture: arm64
+    NestedInstallerFiles:
+      - RelativeFilePath: 4TabA64.exe
+        PortableCommandAlias: 4tab
+    InstallerUrl: __REPO__/releases/download/__TAG__/4Tab.zip
+    InstallerSha256: __SHA256__
+ManifestType: installer
+ManifestVersion: 1.6.0

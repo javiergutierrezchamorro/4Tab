@@ -1,0 +1,9 @@
+# winget version manifest — 4Tab release trio (version / installer / defaultLocale).
+# The trio ships with placeholders; make-manifest.ps1 fills them from a built
+# 4Tab.zip (SHA256) and 4Tab.h (version), and writes the submittable copies to
+# winget/out/. The filled trio goes to the microsoft/winget-pkgs pull request.
+PackageIdentifier: JavierGutierrezChamorro.4Tab
+PackageVersion: __PKGVERSION__
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.6.0

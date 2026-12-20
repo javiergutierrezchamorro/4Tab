@@ -20,6 +20,7 @@
 #define IDC_ABOUT_DESC          1005
 #define IDC_ABOUT_SYS           1006
 #define IDC_ABOUT_CC            1008
+#define IDC_ABOUT_HINT          1009
 
 #define IDC_PREF_SHOWALL        1101
 #define IDC_PREF_SHOWACTIVE     1102
@@ -43,5 +44,8 @@
 #define IDC_PREF_WINTAB         1137
 #define IDC_PREF_APPLY          1138
 #define IDC_PREF_FRAMES         1139
+#define IDC_PREF_VD             1140
+#define IDC_PREF_ANCHOR         1141
+#define IDC_PREF_SHAKE          1142
 
 #endif

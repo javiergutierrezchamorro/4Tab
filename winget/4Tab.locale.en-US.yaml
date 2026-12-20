@@ -1,0 +1,32 @@
+# winget defaultLocale manifest — 4Tab release trio (version / installer / defaultLocale).
+# Placeholders are filled by make-manifest.ps1; __REPO__ also drives the URLs.
+PackageIdentifier: JavierGutierrezChamorro.4Tab
+PackageVersion: __PKGVERSION__
+PackageLocale: en-US
+Publisher: Javier Gutierrez Chamorro
+PublisherUrl: __REPO__
+PublisherSupportUrl: __REPO__/issues
+PackageName: 4Tab
+PackageUrl: __REPO__
+License: MIT
+LicenseUrl: __REPO__/blob/main/LICENSE
+Copyright: Copyright (c) 2026 Javier Gutierrez Chamorro (MIT)
+ShortDescription: Alt-Tab task switcher replacement for Windows, with the Windows 11 look.
+Description: |
+  4Tab is a native Alt-Tab replacement that reproduces the Windows 11 switcher on Windows 10
+  and later, and the same classic switcher on Windows 8.1, 8, 7 SP1 and Vista SP2. It adds
+  multimonitor support, live DWM thumbnails, per-monitor filtering, session reconciliation
+  that follows window identity, Find-My-Mouse (with shake activation and live wheel sizing),
+  virtual-desktop awareness, full gamepad control for handhelds, fullscreen-game handling,
+  Win+Tab replacement, search, jump lists and an idle-free input design. One C source tree,
+  three native binaries, no external dependencies.
+Tags:
+  - alt-tab
+  - task-switcher
+  - switcher
+  - windows
+  - multitasking
+  - utilities
+Moniker: 4tab
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

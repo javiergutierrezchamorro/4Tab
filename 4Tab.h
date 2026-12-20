@@ -1,4 +1,4 @@
-/* 4Tab.h — Build 2.02 */
+/* 4Tab.h — Build 2.05 */
 #ifndef _4TAB_H_
 #define _4TAB_H_
 
@@ -23,7 +23,7 @@
 #include "resource.h"
 
 #define APP_NAME        L"4Tab"
-#define APP_VERSION     L"2.04"
+#define APP_VERSION     L"2.05"
 #define APP_AUTHOR      L"Javier Gutierrez Chamorro"
 #define APP_YEAR        L"2026"
 #define APP_CLASS       L"4TabMsgWnd"
@@ -98,6 +98,12 @@ typedef struct {
     int   replaceWinTab;/* intercept Win+Tab and show 4Tab instead of Task View (on by default) */
     int   fullFrames;   /* opt-in: keep one small in-memory frame of a fullscreen-mode foreground
                            so its tile can show a real preview (off by default; memory only) */
+    int   findShake;    /* Find My Mouse also fires on a mouse shake, PowerToys' other activation
+                           (the detector is armed only after seconds of input silence) */
+    int   vdMode;       /* 0 list the current virtual desktop only (Windows 11 Alt+Tab default),
+                           1 list every desktop, foreign tiles labelled like Task View */
+    int   panelAnchor;  /* 0 centre the panel in the work area (default), 1 pin it to the edge
+                           opposite the taskbar */
     WCHAR lang[16];
 } Settings;
 
@@ -121,6 +127,9 @@ typedef struct {
                                          would be black — frame cache or fallback tile) */
     HTHUMBNAIL thumbs[MAX_MONITORS];  /* one DWM thumbnail per overlay slot */
     RECT   thumbRc[MAX_MONITORS];     /* destination last given to each thumbnail: unchanged = no DWM call */
+    GUID   vdId;                      /* virtual desktop the window sits on (shell, collector thread) */
+    BYTE   vdCur;                     /* 0 unknown, 1 on the current desktop, 2 on another one */
+    BYTE   vdOk;                      /* vdId is valid (the shell answered GetWindowDesktopId) */
 } WinInfo;
 
 /* useful identity is more than HWND: Windows reuses HWND values, so the process id rides along */

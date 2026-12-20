@@ -1,5 +1,5 @@
 @ECHO OFF
-REM 4Tab Build 2.04 - local packager (mirrors .github/workflows/build.yml)
+REM 4Tab Build 2.05 - local packager (mirrors .github/workflows/build.yml)
 REM No miniz. UPX --ultra-brute --no-lzma --overlay=strip + 7z ZIP at max Deflate.
 SET U=D:\FICHEROS\UTIL
 DEL /Q 4Tab32.exe 4Tab64.exe 4TabA64.exe 2>NUL

@@ -18,6 +18,23 @@ One tiny native binary. **x86, x64 and ARM64.** No .NET, no runtime, no installe
 <img width="1823" height="599" alt="image" src="https://github.com/user-attachments/assets/2eaa0e2a-3dd6-455f-8a5c-243b8eaf3b89" />
 
 
+## Download
+
+**[⬇ Download 4Tab.zip](https://raw.githubusercontent.com/javiergutierrezchamorro/4Tab/refs/heads/main/4Tab.zip)**
+— the latest packaged build for every architecture, plus `4Tab.ini` and the language
+catalogues. Unzip anywhere and run the EXE that matches your Windows:
+
+| Your Windows | Run |
+|--------------|-----|
+| 64-bit Intel / AMD | `4Tab64.exe` |
+| ARM64 (Windows on ARM, e.g. Snapdragon) | `4TabA64.exe` |
+| 32-bit | `4Tab32.exe` |
+
+Prefer a single architecture? CI builds `4Tab-x86.zip`, `4Tab-x64.zip` and `4Tab-ARM64.zip` from
+every push to `main`; they are on the
+[continuous release](https://github.com/javiergutierrezchamorro/4Tab/releases/tag/continuous).
+No installer, no runtime: 4Tab then keeps itself up to date (see *Built-in updater* below).
+
 ## Why 4Tab?
 
 Most window switchers force a choice: good-looking *or* fast. 4Tab refuses the trade-off.
@@ -60,13 +77,16 @@ Most window switchers force a choice: good-looking *or* fast. 4Tab refuses the t
 - **Multi-monitor**: show the panel on every monitor at once, or only on the active one — and
   optionally list only the windows that live on that monitor.
 - **Number keys 1-9** jump straight to a tile; the mouse wheel cycles; hover selects.
+- **Win+Tab can open 4Tab too** (optional, on by default): the same panel stays up until you press
+  Enter, Esc or click away, with neither Task View nor the Start menu getting in the way.
 - **Window actions without leaving the keyboard**: close (Delete), minimize (F5), maximize
   (F6), end task (F9). Middle-click closes, right-click opens a context menu.
 - **Built-in updater**: 4Tab checks the GitHub continuous release in the background (at most
   one small fetch per week), downloads a newer build together with the language catalogues,
-  stages them safely beside the running files and applies everything at the next start. The
-  version comes straight from the downloaded EXE's VERSIONINFO header, so a stale package can
-  never roll a build back.
+  stages them safely beside the running files and applies everything at the next start — which
+  relaunches the new build on the spot, so you never run the old image twice. The version comes
+  straight from the downloaded EXE's VERSIONINFO header, so a stale package can never roll a
+  build back.
 - **Elevated (administrator) windows are listed too**, with graceful fallbacks under UIPI.
 - **Tray icon** with Open (bold, shows the same panel as Alt+Tab), Settings, About, Check for
   updates, Pause, Start with Windows, Exit.
@@ -83,6 +103,7 @@ Most window switchers force a choice: good-looking *or* fast. 4Tab refuses the t
 |-----|--------|
 | Alt+Tab | Open the switcher / next window |
 | Alt+Shift+Tab | Open the switcher / previous window |
+| Win+Tab | Open the switcher as a panel that stays up (when enabled in Settings) |
 | ← → ↑ ↓ / Tab | Navigate tiles |
 | Letters / digits / Space | Filter by title or exe name |
 | Backspace | Edit the filter |
@@ -144,7 +165,8 @@ msbuild 4Tab.vcxproj /p:Configuration=Release /p:Platform=x64
 ```
 
 `_DoIt.bat` packages the three executables (optionally UPX-compressed) together with the INI
-catalogues into `4Tab.zip`. The GitHub workflow builds the same three ZIPs and publishes them
+catalogues into `4Tab.zip` — the file the **Download** link above points at, so commit it after
+every release build. The GitHub workflow builds the same three ZIPs and publishes them
 on every push to `main` as the **continuous** release — which is exactly what the built-in
 updater downloads.
 
@@ -154,6 +176,8 @@ updater downloads.
 - Active monitor = mouse / foreground window
 - Each monitor shows only its own windows
 - Background: see-through / blurred (acrylic) / solid
+- Select a tile when the pointer moves over it (on by default)
+- Replace Win+Tab: show 4Tab instead of Task View (on by default)
 - Colours: follow Windows / dark / light
 - Check for updates (background, weekly throttle)
 - Find My Mouse: double left-Ctrl spotlight around the cursor (off by default)

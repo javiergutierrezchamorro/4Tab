@@ -59,8 +59,8 @@ BEGIN
 END
 
 1 VERSIONINFO
-FILEVERSION 1,6,5,0
-PRODUCTVERSION 1,6,5,0
+FILEVERSION 1,6,6,0
+PRODUCTVERSION 1,6,6,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -73,12 +73,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Javier Gutierrez Chamorro"
             VALUE "FileDescription", "4Tab - Alt-Tab task switcher"
-            VALUE "FileVersion", "1.65"
+            VALUE "FileVersion", "1.66"
             VALUE "InternalName", "4Tab"
             VALUE "LegalCopyright", "Copyright (c) 2026 Javier Gutierrez Chamorro (MIT)"
             VALUE "OriginalFilename", "4Tab.exe"
             VALUE "ProductName", "4Tab"
-            VALUE "ProductVersion", "1.65"
+            VALUE "ProductVersion", "1.66"
         END
     END
     BLOCK "VarFileInfo"

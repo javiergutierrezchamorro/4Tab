@@ -1,4 +1,4 @@
-/* 4Tab.h — Build 1.65 */
+/* 4Tab.h — Build 1.66 */
 #ifndef _4TAB_H_
 #define _4TAB_H_
 
@@ -22,7 +22,7 @@
 #include "resource.h"
 
 #define APP_NAME        L"4Tab"
-#define APP_VERSION     L"1.65"
+#define APP_VERSION     L"1.66"
 #define APP_AUTHOR      L"Javier Gutierrez Chamorro"
 #define APP_YEAR        L"2026"
 #define APP_CLASS       L"4TabMsgWnd"
@@ -64,7 +64,7 @@
 #define PANEL_MAX_H_PCT 74
 
 #define WM_APP_TRAY     (WM_APP + 1)
-#define WM_APP_HOTKEY   (WM_APP + 2)   /* wParam: 1 = backwards */
+#define WM_APP_HOTKEY   (WM_APP + 2)   /* wParam: direction (0 next, 1 prev, 2 down, 3 up); lParam 1 = open as a panel (Win+Tab) */
 #define WM_APP_WARM     (WM_APP + 3)   /* startup: build the theme, overlay windows and fonts while idle */
 #define WM_APP_HIDE     (WM_APP + 4)   /* wParam: 1 = switch to the selection */
 #define WM_APP_SEARCH   (WM_APP + 5)   /* wParam: character, or VK_BACK */
@@ -73,6 +73,8 @@
 #define WM_APP_FMM      (WM_APP + 8)   /* Find My Mouse: wParam 1 = show, 0 = hide */
 #define WM_APP_ASYNC    (WM_APP + 9)   /* collector thread published new data; wParam: 1 = fields changed, 2 = the window set changed */
                                   /* (WM_APP + 10) = WM_APP_UPDATEDONE, see 4TabUpdate.h */
+#define WM_APP_PREFS    (WM_APP + 20)  /* deferred from the tray menu: Settings dialog */
+#define WM_APP_ABOUT    (WM_APP + 21)  /* deferred from the tray menu: About dialog */
 #define WM_APP_FORCEFG  (WM_APP + 40) /* activate a tray dialog after it is shown (optional) */
 
 #define ACT_CLOSE       1

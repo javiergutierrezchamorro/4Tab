@@ -245,10 +245,11 @@ static int InfDynamic(Inf* s)
     short lengths[286 + 30];
     int nlen, ndist, ncode, index = 0, symbol, err;
     Huff lit, dist;
-    nlen  = InfBits(s, 5) + 257;
-    ndist = InfBits(s, 5) + 1;
-    ncode = InfBits(s, 4) + 4;
-    if (nlen < 0 || ndist < 0 || ncode < 0) return -1;
+    nlen  = InfBits(s, 5);
+    ndist = InfBits(s, 5);
+    ncode = InfBits(s, 4);
+    if (nlen < 0 || ndist < 0 || ncode < 0) return -1;          /* checked BEFORE the bias is added */
+    nlen += 257; ndist += 1; ncode += 4;
     if (nlen > 286 || ndist > 30) return -8;
     for (index = 0; index < ncode; index++) {
         symbol = InfBits(s, 3);
@@ -362,6 +363,7 @@ static U32 ZipExtract(const ZipWalk* z, const ZipEnt* ent, BYTE** out)
     if ((size_t)ent->lho + 30u + nlen + elen > z->cb) return 0;
     data = c + 30 + nlen + elen;
     if ((size_t)ent->csize > z->cb - (size_t)(data - z->p)) return 0;
+    if (ent->usize > UPD_CAP * 16u) return 0;           /* a release EXE/INI is ~100 KB: refuse absurd sizes */
     buf = (BYTE*)malloc(ent->usize ? ent->usize : 1);
     if (!buf) return 0;
     if (ent->method == 0) {                             /* stored */
@@ -515,7 +517,6 @@ struct UpdState {
     int   bRunning;
     int   bSwapped;
     WCHAR szExe[MAX_PATH], szDir[MAX_PATH], szTmp[MAX_PATH], szNew[MAX_PATH], szOld[MAX_PATH];
-    WCHAR szSwapVer[32];
 };
 static struct UpdState s_upd;
 
@@ -524,7 +525,6 @@ WCHAR g_szUpdVer[32] = L"";
 
 void UpdSetNotifyWindow(HWND hWnd) { s_upd.hNotify = hWnd; }
 int  UpdSwappedThisStart(void) { return s_upd.bSwapped; }
-LPCWSTR UpdSwappedVer(void) { return s_upd.szSwapVer; }
 
 static long UpdNow(void)
 {
@@ -566,6 +566,24 @@ static LPCWSTR UpdIniPath(void)
         wnsprintfW(szIni, MAX_PATH, L"%s\\%s", s_upd.szDir, INI_NAME);
     }
     return szIni;
+}
+
+/* an applied update replaced the EXE on disk, but the running process is still the old image:
+   start the new one (the caller releases the single-instance mutex it still holds; the child
+   waits for it) */
+int UpdRelaunch(LPCWSTR args)
+{
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    WCHAR cmd[MAX_PATH + 32];
+    if (!UpdInitPaths()) return 0;
+    wnsprintfW(cmd, ARRAYSIZE(cmd), L"\"%s\" %s", s_upd.szExe, args);
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    if (!CreateProcessW(s_upd.szExe, cmd, NULL, NULL, FALSE, 0, NULL, s_upd.szDir, &si, &pi)) return 0;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 1;
 }
 
 /* one GET of the release ZIP for this arch only (~100 KB). FALSE = offline / 404 / etc.
@@ -622,22 +640,21 @@ fail:
     return FALSE;
 }
 
-/* whole-file read, capped; the version walk of the running EXE and of the staged one share it */
-static int UpdVerFile(LPCWSTR path, DWORD share, LONGLONG cap, ULONGLONG* pqVer, WCHAR* pszText, int cchText)
+/* version quad of the running EXE, read from disk (whole-file read, capped) */
+static int UpdVerFile(LPCWSTR path, ULONGLONG* pqVer)
 {
     HANDLE h;
     LARGE_INTEGER li;
     int ok = 0;
     *pqVer = 0;
-    if (pszText && cchText > 0) pszText[0] = 0;
-    h = CreateFileW(path, GENERIC_READ, share, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return 0;
-    if (GetFileSizeEx(h, &li) && li.QuadPart > 0 && li.QuadPart <= cap) {
+    if (GetFileSizeEx(h, &li) && li.QuadPart > 0 && li.QuadPart <= (256LL << 20)) {
         BYTE* p = (BYTE*)malloc((size_t)li.QuadPart);
         if (p) {
             DWORD got = 0;
             if (ReadFile(h, p, (DWORD)li.QuadPart, &got, NULL) && got == (DWORD)li.QuadPart)
-                ok = UpdVerFromMem(p, got, pqVer, pszText, cchText);
+                ok = UpdVerFromMem(p, got, pqVer, NULL, 0);
             free(p);
         }
     }
@@ -708,7 +725,7 @@ static DWORD WINAPI UpdThreadProc(LPVOID pv)
 
     lstrcpynW(g_szUpdResult, L"Update check failed (offline or server error).", 512);
     g_szUpdVer[0] = 0;
-    haveLoc = UpdInitPaths() && UpdVerFile(s_upd.szExe, FILE_SHARE_READ | FILE_SHARE_WRITE, 256LL << 20, &qLoc, NULL, 0);
+    haveLoc = UpdInitPaths() && UpdVerFile(s_upd.szExe, &qLoc);
 
     if (UpdFetch(&pZip, &cbZip)) {
         ZipWalk z;
@@ -816,9 +833,6 @@ void UpdApplyStaged(void)
         if (!UpdPeMachineOk(s_upd.szNew)) {
             DeleteFileW(s_upd.szNew);                   /* corrupt while parked: drop it */
         } else {
-            ULONGLONG q;
-            WCHAR szVer[32] = L"";
-            UpdVerFile(s_upd.szNew, FILE_SHARE_READ, 64LL << 20, &q, szVer, 32);
             DeleteFileW(s_upd.szOld);                   /* retire the previous update's leftover */
             if (!MoveFileExW(s_upd.szExe, s_upd.szOld, 0))
                 return;                                 /* AV holding the running EXE: keep both */
@@ -827,7 +841,6 @@ void UpdApplyStaged(void)
                 return;
             }
             s_upd.bSwapped = 1;
-            lstrcpynW(s_upd.szSwapVer, szVer, 32);
         }
     }
     DeleteFileW(s_upd.szTmp);

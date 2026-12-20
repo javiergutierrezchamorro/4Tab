@@ -7,7 +7,8 @@
      the same ZIP — is written to ".tmp", flushed, PE-checked and atomically
      renamed to ".new". Nothing is replaced while 4Tab runs.
    - APPLY: UpdApplyStaged() runs before any window exists at the next start
-     and swaps the files in (with rollback if the rename chain breaks).
+     and swaps the files in (with rollback if the rename chain breaks); the caller then
+     relaunches the new build right away (UpdRelaunch) so it does not wait for yet another start.
    - The automatic check is opt-out, runs in the background and is throttled to
      one fetch every 7 days; the user is only told when something was staged. */
 #pragma once
@@ -31,7 +32,7 @@ int  UpdAutoDue(void);              /* enabled + the 7-day throttle */
 long UpdLastCheckTime(void);        /* UTC seconds since 1970 of the last answered check; 0 = never */
 void UpdNoteCheckDone(int bServerAnswered); /* UI thread: burn a throttle day only on a real answer */
 void UpdApplyStaged(void);          /* swap a staged .new before any window exists */
-int  UpdSwappedThisStart(void);     /* was the swap done? (for the one-shot balloon) */
-LPCWSTR UpdSwappedVer(void);        /* version text of the staged build that was applied */
+int  UpdSwappedThisStart(void);     /* was the swap done? then this process is still the OLD image */
+int  UpdRelaunch(LPCWSTR args);     /* start the (swapped-in) EXE with args; 1 = started */
 
 #endif /* _4TAB_UPDATE_H_ */

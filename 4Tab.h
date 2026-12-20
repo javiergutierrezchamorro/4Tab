@@ -1,4 +1,4 @@
-/* 4Tab.h — Build 1.66 */
+/* 4Tab.h — Build 2.02 */
 #ifndef _4TAB_H_
 #define _4TAB_H_
 
@@ -13,7 +13,8 @@
 #include <windowsx.h>
 #include <shellapi.h>
 #include <shlwapi.h>
-#include <shellscalingapi.h>
+/* NOTE: shellscalingapi.h (shcore.dll) is deliberately NOT included: its GetDpiForMonitor
+   would add a Windows 8.1+ load-time import. 4Tab binds it at run time (MonitorDpi in 4Tab.c). */
 #include <dwmapi.h>
 #include <wchar.h>
 #include <shobjidl.h>                /* IShellItem / IShellItemImageFactory: Store app icons */
@@ -22,7 +23,7 @@
 #include "resource.h"
 
 #define APP_NAME        L"4Tab"
-#define APP_VERSION     L"1.80"
+#define APP_VERSION     L"2.04"
 #define APP_AUTHOR      L"Javier Gutierrez Chamorro"
 #define APP_YEAR        L"2026"
 #define APP_CLASS       L"4TabMsgWnd"
@@ -73,6 +74,7 @@
 #define WM_APP_FMM      (WM_APP + 8)   /* Find My Mouse: wParam 1 = show, 0 = hide */
 #define WM_APP_ASYNC    (WM_APP + 9)   /* collector thread published new data; wParam: 1 = fields changed, 2 = the window set changed */
                                   /* (WM_APP + 10) = WM_APP_UPDATEDONE, see 4TabUpdate.h */
+#define WM_APP_RECONCILE (WM_APP + 11) /* a watched session window died or retitled: reconcile the visible session */
 #define WM_APP_PREFS    (WM_APP + 20)  /* deferred from the tray menu: Settings dialog */
 #define WM_APP_ABOUT    (WM_APP + 21)  /* deferred from the tray menu: About dialog */
 #define WM_APP_FORCEFG  (WM_APP + 40) /* activate a tray dialog after it is shown (optional) */
@@ -94,6 +96,8 @@ typedef struct {
     int   findMouse;    /* Find My Mouse: double left-Ctrl spotlight (off by default) */
     int   selectOnHover;/* select the tile under the pointer (Windows 11 behaviour, on by default) */
     int   replaceWinTab;/* intercept Win+Tab and show 4Tab instead of Task View (on by default) */
+    int   fullFrames;   /* opt-in: keep one small in-memory frame of a fullscreen-mode foreground
+                           so its tile can show a real preview (off by default; memory only) */
     WCHAR lang[16];
 } Settings;
 
@@ -111,9 +115,16 @@ typedef struct {
     WCHAR  title[MAX_TITLE];
     WCHAR  exe[64];
     WCHAR  cls[40];                   /* window class name: one GetClassNameW per new window, no message */
+    RECT   rcWin;                     /* window rect, fetched message-free at every snapshot pass */
+    BYTE   fsClass;                   /* 0 windowed, 1 covers a monitor (borderless: thumbnail ok),
+                                         2 covers a monitor whose mode changed (exclusive: thumbnail
+                                         would be black — frame cache or fallback tile) */
     HTHUMBNAIL thumbs[MAX_MONITORS];  /* one DWM thumbnail per overlay slot */
     RECT   thumbRc[MAX_MONITORS];     /* destination last given to each thumbnail: unchanged = no DWM call */
 } WinInfo;
+
+/* useful identity is more than HWND: Windows reuses HWND values, so the process id rides along */
+typedef struct { HWND hwnd; DWORD pid; } WinIdent;
 
 typedef struct { WCHAR eng[128]; WCHAR tr[256]; } TrPair;
 

@@ -105,11 +105,12 @@ Most window switchers force a choice: good-looking *or* fast. 4Tab refuses the t
 | Alt+Tab | Open the switcher / next window |
 | Alt+Shift+Tab | Open the switcher / previous window |
 | Win+Tab | Open the switcher as a panel that stays up (when enabled in Settings) |
+| Ctrl+Alt+Tab | Open the sticky switcher panel: it stays up without Alt held, like Windows' own |
 | ← → ↑ ↓ / Tab | Navigate tiles |
 | Letters / digits / Space | Filter by title or exe name |
 | Backspace | Edit the filter |
 | Enter | Switch to the selected window |
-| release Alt | Switch to the selected task (always, even mid-search) |
+| release Alt | Switch to the selected task (Alt+Tab panel only — always, even mid-search; the sticky panels stay up) |
 | 1-9 | Jump to a tile |
 | Esc | Cancel |
 | Double left Ctrl | Find My Mouse spotlight (when enabled in Settings) |

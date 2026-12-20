@@ -1,4 +1,4 @@
-/* 4Tab — Build 1.70
+/* 4Tab — Build 1.80
    Windows 11 look (panel sized to its tiles, large thumbnails, close button on rollover),
    keyboard hook on the UI thread + 500 ms watchdog, cached icons/fonts/theme,
    double-buffered partial repaints painted immediately (no round-trip through the queue).
@@ -12,8 +12,10 @@
    A tile's monitor is recomputed at every snapshot: MonitorFromWindow answers the parked
    (-32000,-32000) frame for minimized windows, so for those the restore position decides —
    a stale monitor once made the per-monitor filter drop groups of real windows.
-   Hovering a tile pops a tooltip with the owning process: exe name + PID, working set,
-   total CPU time, and the local start time with uptime (queried only while it shows).
+   Hovering a tile pops a tooltip with the owning process: exe name + PID, working set with
+   its peak, commit charge, total CPU time, the local start time with uptime, and the window
+   class (queried only while it shows; peak/commit/class come from calls the tooltip already
+   made).
    Store (UWP) apps answer the generic frame-host icon over WM_GETICON; their real icon is
    resolved from the window's AppUserModelID through the shell's AppsFolder, on the collector
    thread. Thumbnails get the Windows 11 hairline frame, and when DWM cannot deliver one the
@@ -65,7 +67,33 @@
    timers otherwise fire every ~15.6 ms, quartering the animation's frame rate). Typing in the
    search box and collector updates under an active search repaint one strip band plus the moved
    selection instead of a full relayout + DWM thumbnail pass, and the parked-thumbnail calls no
-   longer sit between the panel hide and the switch. */
+   longer sit between the panel hide and the switch.
+   Chord-ledger pass: the switcher session is now one explicit state machine instead of a pile of
+   independent flags (SESSION_IDLE, SESSION_ALT_ARMED, SESSION_ALT_TAB_TRANSIENT,
+   SESSION_ALT_TAB_LATCHED, SESSION_CTRL_ALT_TAB_STICKY, SESSION_WIN_TAB_STICKY, SESSION_MENU,
+   SESSION_REPLAY); the volatile flags stay as the hook's fast-path view, derived at every
+   transition. Every key the hook consumes is logged in a ledger and teardown balances it exactly:
+   replay goes out in reverse consumption order (LIFO), and modifiers the hook never swallowed —
+   a Shift held since before the chord, an AltGr — are never synthesized (suppression by entry
+   order). Ctrl+Alt+Tab now opens the sticky panel like Windows' own (it used to be excluded by
+   the Ctrl check); the sticky states survive the Alt release and commit on Enter / tile click /
+   click-away, Esc cancels. If Windows' own switcher (MultitaskingViewFrame: Task View, the
+   Alt+Tab overlay, the Win11 XAML host) is already foreground — our hook arrived late — the hook
+   passes the Tab through instead of stacking our panel on top, and a claim that raced one at
+   pump time replays the swallowed Tabs back to the foreign view (quarantine).
+   Hook-thread budget: everything that shares the hook's thread is bounded to 200 ms (since
+   Windows 7 a LL callback that exceeds LowLevelHooksTimeout is silently removed, and PowerToys
+   learned the same rule applies to joins on the hook's thread): the collector join at Exit used
+   to wait 2000 ms and now waits 200, and the commit spins (restore + foreground waits) share one
+   200 ms deadline instead of each stacking its own.
+   Build 1.80: release sweep. The tile tooltip gains the peak working set (in parentheses after
+   the current memory, from the same PSAPI call), the commit charge and the window class — the
+   class is cached once per window by the collector's seeding block (one GetClassNameW, no
+   message). The tile context menu shows each command's shortcut as a reminder (Close Del,
+   Minimize F5, Maximize F6, End Task F9 — exactly the keys the hook processes). Preferences
+   puts Apply rightmost in the property-sheet order (OK, Cancel, Apply). No dead symbols in the
+   reference scan, no debug remnants; language keys Peak/Commit/Class added to all ten
+   catalogues. */
 
 #include "4Tab.h"
 #include "4TabUpdate.h"
@@ -120,6 +148,10 @@
 #define TM_FMMTRACK     4                  /* FMM circle follow: on the msg window so it always pumps */
 #define TM_WATCHDOG     5                  /* Alt state / hook-alive check (was on the old hook thread) */
 #define WATCHDOG_MS     500                /* hook-thread watchdog: Alt state check interval */
+#define HOOK_BUDGET_MS  200                /* everything on the hook's thread parks it at most this
+                                              long: since Windows 7 a LL callback over
+                                              LowLevelHooksTimeout is silently removed, and joins
+                                              on the hook thread count too (the PowerToys rule) */
 #define KEY_COLOR       RGB(255, 0, 255)   /* transparent colour of the front window */
 #define RING_INFLATE(dpi) (Sc(RING_GAP_D + RING_DARK_D + RING_W_D, dpi) + 3)  /* tile clear-out margin */
 #define COLLECT_BUDGET_MS 150              /* collector-thread budget per pass (ms) */
@@ -224,6 +256,31 @@ static volatile LONG g_hkVis;           /* 1 while the panel is visible (Alt+Tab
 static volatile LONG g_bFmmOn;          /* Find My Mouse spotlight is on screen */
 static HHOOK     g_hHook;                 /* WH_KEYBOARD_LL on the UI thread (same as g_hMsgWnd) */
 
+/* ---- chord ledger ----
+   One explicit session state answers "what is the switcher doing right now" instead of a pile of
+   independent flags; the volatile flags above stay as the hook's fast-path view and are derived
+   at every transition. Hook, pump, watchdog, timers and dialogs all run on the UI thread, so a
+   plain int is safe. */
+typedef enum {
+    SESSION_IDLE = 0,            /* no chord: the hook is pass-through */
+    SESSION_ALT_ARMED,           /* an Alt is down, Tab not yet seen */
+    SESSION_ALT_TAB_TRANSIENT,   /* Alt+Tab claimed: quick tap or panel, decided by the Alt-up */
+    SESSION_ALT_TAB_LATCHED,     /* panel visible, Alt held: each new Tab cycles */
+    SESSION_CTRL_ALT_TAB_STICKY, /* Ctrl+Alt+Tab: sticky panel, survives the Alt release */
+    SESSION_WIN_TAB_STICKY,      /* Win+Tab: sticky panel, Win masked */
+    SESSION_MENU,                /* tile context menu open above the session's base state */
+    SESSION_REPLAY               /* teardown in flight: the ledger is being balanced */
+} SESSION_STATE;
+static SESSION_STATE g_session;
+static SESSION_STATE g_sessionBase;       /* what SESSION_MENU returns to */
+/* Keys the hook consumed and the system never saw, in consumption order. Teardown balances
+   exactly these and nothing else: a Shift held since before the chord, or an AltGr, went through
+   untouched and must stay that way (suppression by entry order). The swallowed Alt-up is not
+   logged here — its balance is the g_hkAteUp flag and RepairAltState owns it. */
+typedef enum { LED_TAB = 1, LED_WINMASK = 2 } LEDGER_EVENT;
+static struct { BYTE ev; WORD vk; } g_ledg[16];
+static int       g_cLedg;
+
 static LRESULT CALLBACK MsgWndProc(HWND, UINT, WPARAM, LPARAM);
 static LRESULT CALLBACK OverlayProc(HWND, UINT, WPARAM, LPARAM);
 static LRESULT CALLBACK BackdropProc(HWND, UINT, WPARAM, LPARAM);
@@ -233,7 +290,7 @@ static INT_PTR CALLBACK AboutProc(HWND, UINT, WPARAM, LPARAM);
 static INT_PTR CALLBACK PrefsProc(HWND, UINT, WPARAM, LPARAM);
 static void HideSwitcher(int doSwitch);
 static void RelayoutAll(void);
-static void ShowSwitcher(int dir, int forcePanel);
+static void ShowSwitcher(int dir, int how);
 static void RenderFull(const Overlay* o);
 
 /* Scale a design-pixel length by the monitor DPI. MulDiv's 64-bit intermediate is not needed:
@@ -869,6 +926,7 @@ static void FastCollect(void)
         if (!nw[i].seeded) {
             nw[i].seeded = 1;
             FastExeIcon(nw[i].hwnd, nw[i].pid, nw[i].exe, &nw[i].clsIcon);
+            GetClassNameW(nw[i].hwnd, nw[i].cls, 40);   /* tooltip: identify the app by its class (no message) */
         }
         if (pIntTitle) {                              /* the kernel's own caption: no message, no UIPI limit, */
             WCHAR t[MAX_TITLE];                       /* so the first frame already carries the real titles */
@@ -972,7 +1030,15 @@ static void StopCollector(void)
 {
     g_bRun = 0;
     if (g_hColWake) SetEvent(g_hColWake);
-    if (g_hColThread) { WaitForSingleObject(g_hColThread, 2000); CloseHandle(g_hColThread); g_hColThread = NULL; }
+    if (g_hColThread) {
+        /* Exit runs on the hook's thread: a join there may park it no longer than 200 ms or
+           Windows may silently drop the LL hook (LowLevelHooksTimeout; the PowerToys rule). The
+           collector answers within its COLLECT_BUDGET_MS pass; a straggler keeps running and
+           its handle is left for the process exit to reap. */
+        if (WaitForSingleObject(g_hColThread, HOOK_BUDGET_MS) == WAIT_OBJECT_0)
+            CloseHandle(g_hColThread);
+        g_hColThread = NULL;
+    }
     if (g_hColWake) { CloseHandle(g_hColWake); g_hColWake = NULL; }
 }
 
@@ -1230,15 +1296,16 @@ static void FmtDuration(DWORD64 sec, WCHAR* psz)
     else wsprintfW(psz, L"%u:%02u", m, s);
 }
 
-/* the tooltip body: exe + PID (+ 32-bit marker), working set, total CPU time, and the local
-   start time with uptime. exe/pid are copied under the lock — the collector updates them. */
+/* the tooltip body: exe + PID (+ 32-bit marker), working set with its peak, commit charge,
+   total CPU time, the local start time with uptime, and the window class. exe/pid/cls are
+   copied under the lock — the collector updates them. */
 static LPCWSTR TileTipText(const WinInfo* w)
 {
     static WCHAR s_tip[1600];             /* Tr() values may be long; wsprintfW caps at 1024 */
-    WCHAR exe[64], line[320], num[64];
+    WCHAR exe[64], cls[40], line[320], num[64];
     HANDLE hp;
     DWORD pid;
-    DWORD64 k, u, cpu = 0, created = 0, now, up = 0, mem = 0;
+    DWORD64 k, u, cpu = 0, created = 0, now, up = 0, mem = 0, peak = 0, commit = 0;
     FILETIME ftC, ftX, ftK, ftU, ftNow;
     SYSTEMTIME stC, stL;
     PROCESS_MEMORY_COUNTERS pmc;
@@ -1247,6 +1314,7 @@ static LPCWSTR TileTipText(const WinInfo* w)
     EnterCriticalSection(&g_csWin);
     pid = w->pid;
     lstrcpynW(exe, w->exe, 64);
+    lstrcpynW(cls, w->cls, 40);
     LeaveCriticalSection(&g_csWin);
     hp = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : NULL;
     if (hp) {
@@ -1263,14 +1331,27 @@ static LPCWSTR TileTipText(const WinInfo* w)
         IsWow64Process(hp, &wow);                     /* stays FALSE when it fails or is native */
         ZeroMemory(&pmc, sizeof(pmc));
         pmc.cb = sizeof(pmc);
-        if (K32GetProcessMemoryInfo(hp, &pmc, sizeof(pmc))) mem = pmc.WorkingSetSize;
+        if (K32GetProcessMemoryInfo(hp, &pmc, sizeof(pmc))) {
+            mem = pmc.WorkingSetSize;
+            peak = pmc.PeakWorkingSetSize;            /* the high-water mark: how much it used at worst */
+            commit = pmc.PagefileUsage;               /* commit charge: what it actually allocated */
+        }
         CloseHandle(hp);
     }
     if (exe[0]) wsprintfW(s_tip, L"%s (PID %lu%s%s)", exe, pid, wow ? L", " : L"", wow ? Tr(L"32-bit") : L"");
     else wsprintfW(s_tip, L"PID %lu", pid);
     if (mem) {
         FmtBytes(mem, num);
-        wsprintfW(line, L"\r\n%s: %s", Tr(L"Memory"), num);
+        if (peak > mem) {
+            WCHAR num2[64];
+            FmtBytes(peak, num2);
+            wsprintfW(line, L"\r\n%s: %s (%s: %s)", Tr(L"Memory"), num, Tr(L"Peak"), num2);
+        } else wsprintfW(line, L"\r\n%s: %s", Tr(L"Memory"), num);
+        lstrcatW(s_tip, line);
+    }
+    if (commit) {
+        FmtBytes(commit, num);
+        wsprintfW(line, L"\r\n%s: %s", Tr(L"Commit"), num);
         lstrcatW(s_tip, line);
     }
     if (haveTimes) {
@@ -1283,6 +1364,10 @@ static LPCWSTR TileTipText(const WinInfo* w)
             FmtDuration(up, num);
             wsprintfW(line, L"\r\n%s: %02u:%02u (%s)", Tr(L"Started"), stL.wHour, stL.wMinute, num);
         } else wsprintfW(line, L"\r\n%s: %02u:%02u", Tr(L"Started"), stL.wHour, stL.wMinute);
+        lstrcatW(s_tip, line);
+    }
+    if (cls[0]) {
+        wsprintfW(line, L"\r\n%s: %s", Tr(L"Class"), cls);
         lstrcatW(s_tip, line);
     }
     return s_tip;
@@ -1770,11 +1855,14 @@ static int IsInFront(HWND hwnd)
     return GetAncestor(fg, GA_ROOTOWNER) == GetAncestor(hwnd, GA_ROOTOWNER);
 }
 
-static void WaitFront(HWND hwnd, int ms)
+static void WaitFront(HWND hwnd, int ms, DWORD dl)
 {
     DWORD t0 = GetTickCount();
     int n = 0;
     if (IsInFront(hwnd)) return;
+    if (dl && (int)(dl - t0) < ms) ms = (int)(dl - t0);   /* every commit wait shares one 200 ms
+                                                             deadline: this runs on the hook's thread */
+    if (ms <= 0) return;
     while (!IsInFront(hwnd) && GetTickCount() - t0 < (DWORD)ms) {
         Sleep(n++ < 8 ? 0 : 1);                       /* yield first: most switches land in <5 ms */
         if (n > 32) break;                            /* hard cap on iterations (ARM64 coarse timers) */
@@ -1812,39 +1900,93 @@ static void RepairAltState(void)
     g_hkAteUp = 0;
 }
 
+/* ---- chord ledger: formal exit semantics ----
+   What the hook consumed must come back out exactly balanced, in reverse consumption order
+   (LIFO), and nothing else is ever synthesized: a Shift that entered before the chord, or an
+   AltGr, went through untouched and stays that way (suppression by entry order).
+   - commit (Alt-up / Enter / tile click): consumed Tabs are suppressed on purpose — the switch
+     already happened, and replaying them into the freshly activated app would double-fire.
+   - quarantine (a foreign switcher won the race): consumed Tabs are handed back down+up with
+     HK_MAGIC, so Windows' own view advances as the user intended.
+   The swallowed Alt-up is not in the ledger: its balance is the g_hkAteUp flag, and
+   RepairAltState synthesizes it once, only while the system still believes Alt is down. */
+static void LedgerAdd(BYTE ev, WORD vk)
+{
+    if (g_cLedg < (int)(sizeof(g_ledg) / sizeof(g_ledg[0]))) {
+        g_ledg[g_cLedg].ev = ev;
+        g_ledg[g_cLedg].vk = vk;
+        g_cLedg++;
+    }                                     /* full: Tabs keep cycling the panel; only the quarantine
+                                             replay is capped at the recorded ones */
+}
+static void LedgerDrain(int replayTabs)
+{
+    int i;
+    for (i = g_cLedg - 1; i >= 0; i--)    /* LIFO: balanced replay in reverse consumption order */
+        if (replayTabs && g_ledg[i].ev == LED_TAB) SendKeyTap(g_ledg[i].vk);
+    g_cLedg = 0;
+}
+static void SessionEnd(void)
+{
+    LedgerDrain(0);                       /* commit/cancel: consumed Tabs are dropped, not replayed */
+    RepairAltState();
+    g_session = SESSION_IDLE;
+}
+/* our hook claimed a Tab, but a foreign switcher is foreground — ours arrived late and Windows
+   already showed its own (MultitaskingViewFrame: the Alt+Tab overlay and Task View, or the Win11
+   XAML host). Hand the swallowed Tabs back and leave Alt alone: its physical up was never
+   consumed, so there is nothing to repair and the release passes through untouched. */
+static void SessionQuarantine(void)
+{
+    LedgerDrain(1);
+    g_hkActive = 0;
+    g_session = SESSION_IDLE;
+}
+/* Windows' own switcher on top? Two kernel queries, no message pump — cheap enough for a hook. */
+static BOOL IsSystemSwitcherFg(void)
+{
+    WCHAR cls[64];
+    HWND fg = GetForegroundWindow();
+    return fg && GetClassNameW(fg, cls, 64) &&
+        (!lstrcmpW(cls, L"MultitaskingViewFrame") || !lstrcmpW(cls, L"XamlExplorerHostIslandWindow"));
+}
+
 /* A minimized window must come back exactly as it was: maximized if it was maximized when it
    was minimized (the system remembers that in WPF_RESTORETOMAXIMIZED), restored otherwise.
    The restore is posted to the target's own thread, so the switch waits (bounded) until it has
    fully landed — no longer minimized AND, when it was maximized, maximized again: activating
    a half-restored window was flattening the remembered state. */
-static int RestoreMinimized(HWND hwnd)
+static int RestoreMinimized(HWND hwnd, DWORD dl)
 {
     WINDOWPLACEMENT wp = { sizeof(wp) };
     int max = (GetWindowPlacement(hwnd, &wp) && (wp.flags & WPF_RESTORETOMAXIMIZED)) || IsZoomed(hwnd);
     if (ShowWindowAsync(hwnd, max ? SW_SHOWMAXIMIZED : SW_RESTORE) && !IsHungAppWindow(hwnd)) {
         DWORD t0 = GetTickCount();
-        int n = 0;
-        while ((IsIconic(hwnd) || (max && !IsZoomed(hwnd))) && GetTickCount() - t0 < 150)
-            Sleep(n++ < 16 ? 0 : 1);                  /* yield first: the restore usually lands within a few ms */
+        int n = 0, budget = 150;
+        if (dl && (int)(dl - t0) < budget) budget = (int)(dl - t0);   /* shared commit deadline */
+        if (budget > 0)
+            while ((IsIconic(hwnd) || (max && !IsZoomed(hwnd))) && GetTickCount() - t0 < (DWORD)budget)
+                Sleep(n++ < 16 ? 0 : 1);              /* yield first: the restore usually lands within a few ms */
     }
     return max;
 }
 
 static void SwitchToWindow(HWND hwnd)
 {
+    DWORD dl = GetTickCount() + HOOK_BUDGET_MS;       /* every wait below shares the hook-thread budget */
     if (IsWindow(hwnd)) {
-        int max = IsIconic(hwnd) ? RestoreMinimized(hwnd) : 0;
+        int max = IsIconic(hwnd) ? RestoreMinimized(hwnd, dl) : 0;
         /* 1) historical fast path */
         if (pSwitchToThisWindow) {
             pSwitchToThisWindow(hwnd, TRUE);
-            if (!IsInFront(hwnd)) WaitFront(hwnd, 40);
+            if (!IsInFront(hwnd)) WaitFront(hwnd, 40, dl);
         }
         /* 2) synthetic Alt only when Alt is not held; then SetForegroundWindow */
         if (!IsInFront(hwnd)) {
             if (!(GetAsyncKeyState(VK_MENU) & 0x8000)) SendKeyTap(VK_MENU);
             BringWindowToTop(hwnd);
             SetForegroundWindow(hwnd);
-            WaitFront(hwnd, 50);
+            WaitFront(hwnd, 50, dl);
         }
         /* 3) AttachThreadInput only as last resort (OmniTab: fallback only) */
         if (!IsInFront(hwnd)) {
@@ -1855,7 +1997,7 @@ static void SwitchToWindow(HWND hwnd)
                 BringWindowToTop(hwnd);
                 SetForegroundWindow(hwnd);
                 if (ok) AttachThreadInput(us, fg, FALSE);
-                WaitFront(hwnd, 40);
+                WaitFront(hwnd, 40, dl);
             }
         }
         /* final guard: whatever raced the activation, a window that was maximized stays maximized */
@@ -1916,6 +2058,7 @@ static void TileMenu(HWND owner, int p)
     POINT pt;
     HMENU m;
     int cmd;
+    WCHAR label[128];
     WinInfo* w;
     HWND target;
     DWORD pid;
@@ -1925,24 +2068,39 @@ static void TileMenu(HWND owner, int p)
     SetSel(p);
     GetCursorPos(&pt);
     m = CreatePopupMenu();
-    AppendMenuW(m, MF_STRING, ACT_CLOSE,   Tr(L"Close"));
-    AppendMenuW(m, MF_STRING, ACT_MIN,     Tr(L"Minimize"));
-    AppendMenuW(m, MF_STRING, ACT_MAX,     Tr(L"Maximize"));
+    wsprintfW(label, L"%s\tDel", Tr(L"Close"));
+    AppendMenuW(m, MF_STRING, ACT_CLOSE, label);
+    wsprintfW(label, L"%s\tF5", Tr(L"Minimize"));
+    AppendMenuW(m, MF_STRING, ACT_MIN, label);
+    wsprintfW(label, L"%s\tF6", Tr(L"Maximize"));
+    AppendMenuW(m, MF_STRING, ACT_MAX, label);
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m, MF_STRING, ACT_ENDTASK, Tr(L"End Task"));
+    wsprintfW(label, L"%s\tF9", Tr(L"End Task"));
+    AppendMenuW(m, MF_STRING, ACT_ENDTASK, label);
     InterlockedExchange(&g_hkMenu, 1);
+    g_sessionBase = g_session;
+    g_session = SESSION_MENU;                         /* Alt-up means nothing while the menu is open */
     cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, owner, NULL);
+    g_session = g_sessionBase;
     InterlockedExchange(&g_hkMenu, 0);
     DestroyMenu(m);
     if (cmd && g_bVisible) DoWindowAction(target, pid, cmd);
 }
 
 /* ---- switcher ---- */
-/* dir: 0 = next/Tab, 1 = prev/Shift+Tab, 2 = ↓ row, 3 = ↑ row. forcePanel: open the panel even without
-   Alt held (tray Open, Win+Tab): it then stays up until Enter / Esc / a click away. */
-static void ShowSwitcher(int dir, int forcePanel)
+/* dir: 0 = next/Tab, 1 = prev/Shift+Tab, 2 = ↓ row, 3 = ↑ row. how: the chord owner —
+   0 Alt+Tab (transient: commits on the Alt release), 1 no chord (tray Open),
+   2 Ctrl+Alt+Tab sticky, 3 Win+Tab sticky (both stay up until Enter / click / Esc). */
+static void ShowSwitcher(int dir, int how)
 {
     int m, n;
+    if (IsSystemSwitcherFg()) {                       /* a foreign switcher owns the screen: ours
+                                                         would stack on top of it (our hook arrived
+                                                         late); consumed Tabs go back to it */
+        if (g_bVisible) HideSwitcher(0);
+        SessionQuarantine();
+        return;
+    }
     if (g_cfg.paused) return;
     if (g_bVisible) {
         if (g_hkMenu) EndMenu();                      /* another Tab closes an open context menu */
@@ -1955,7 +2113,7 @@ static void ShowSwitcher(int dir, int forcePanel)
         g_cMon = 0; EnumDisplayMonitors(NULL, NULL, EnumMonCb, 0);
         g_monDirty = 0;
     }
-    if (!g_cMon) { g_hkActive = 0; return; }
+    if (!g_cMon) { g_hkActive = 0; g_session = SESSION_IDLE; return; }
     {
         HMONITOR act = g_cfg.activeIsCursor ? MonitorFromCursor() : MonitorFromForeground();
         g_iActiveMon = 0;
@@ -1965,21 +2123,23 @@ static void ShowSwitcher(int dir, int forcePanel)
     InterlockedIncrement(&g_colGen);                  /* new generation BEFORE the snapshot: the titles it reads count as fresh */
     FastCollect();                                    /* message-free snapshot from the persistent cache */
     RebuildTiles();
-    if (!g_cWin) { g_hkActive = 0; return; }
+    if (!g_cWin) { g_hkActive = 0; g_session = SESSION_IDLE; return; }
     n = g_cTile;
     g_iSelected = n > 1 ? (dir == 1 ? n - 1 : 1) : (n ? 0 : -1);
-    /* quick tap: switch without ever showing the panel. The hook's belief (g_hkAlt) is checked
-       too: it saw the Alt-up even if the system key state has not caught up yet. */
-    if (!forcePanel && n && (!(GetAsyncKeyState(VK_MENU) & 0x8000) || !g_hkAlt)) {
+    /* quick tap: switch without ever showing the panel. Alt-chord only — the sticky owners stay
+       panels by definition. The hook's belief (g_hkAlt) is checked too: it saw the Alt-up even
+       if the system key state has not caught up yet. */
+    if (how == 0 && n && (!(GetAsyncKeyState(VK_MENU) & 0x8000) || !g_hkAlt)) {
         SwitchToWindow(g_win[g_tile[g_iSelected]].hwnd);
         g_hkActive = 0;
+        g_session = SESSION_IDLE;
         return;
     }
     if (!g_th.bPanel || g_themeDirty || SystemThemeChanged()) { BuildTheme(); g_themeDirty = 0; }
     g_hkVis = 1;                                      /* hook, poll and collector see a consistent state */
     g_bVisible = 1;
-    g_bAltShown = !forcePanel;
-    g_hFgAtShow = forcePanel ? GetForegroundWindow() : NULL;
+    g_bAltShown = (how == 0);
+    g_hFgAtShow = how ? GetForegroundWindow() : NULL;
     g_cOv = 0;
     for (m = 0; m < g_cMon; m++) {
         Overlay* o;
@@ -1991,19 +2151,22 @@ static void ShowSwitcher(int dir, int forcePanel)
         PrepareBackdrop(o);
         g_cOv++;
     }
-    if (!g_cOv) { g_hkVis = 0; g_bVisible = 0; g_hkActive = 0; g_bAltShown = 0; return; }
+    if (!g_cOv) { g_hkVis = 0; g_bVisible = 0; g_hkActive = 0; g_bAltShown = 0; g_session = SESSION_IDLE; return; }
     /* all chrome first (every monitor), then one pass of live DWM previews */
     for (m = 0; m < g_cOv; m++) LayoutOverlay(&g_ov[m]);
     RevealAllThumbs();
     SetEvent(g_hColWake);                             /* icons/titles complete asynchronously */
     GetCursorPos(&g_ptMouse);
+    g_session = how == 0 ? SESSION_ALT_TAB_LATCHED :
+                how == 2 ? SESSION_CTRL_ALT_TAB_STICKY :
+                how == 3 ? SESSION_WIN_TAB_STICKY : g_session;   /* tray open: no chord at all */
     SetTimer(g_hMsgWnd, TM_POLL, 16, NULL);           /* ~60 Hz: Alt-up / click-away feel snappier than 30 ms */
 }
 
 static void HideSwitcher(int doSwitch)
 {
     int i;
-    if (!g_bVisible) { g_hkActive = 0; RepairAltState(); return; }   /* a queued second commit still repairs */
+    if (!g_bVisible) { g_hkActive = 0; SessionEnd(); return; }   /* a queued second commit still repairs */
     if (g_hkMenu) EndMenu();
     for (i = 0; i < g_cOv; i++)                       /* release any tile click-capture so the next */
         if (GetCapture() == g_ov[i].hFront) { ReleaseCapture(); break; }   /* foreground window gets the mouse */
@@ -2026,7 +2189,7 @@ static void HideSwitcher(int doSwitch)
                                                          busy sets) must not delay the target coming forward */
     for (i = 0; i < g_cOv; i++) FreeBackbuffer(&g_ov[i], 0);
     g_szSearch[0] = 0; g_iHot = -1; g_bHotX = 0; g_pressP = -1;
-    RepairAltState();
+    SessionEnd();
 }
 
 /* ---- overlay window procedures ---- */
@@ -2491,10 +2654,17 @@ static LRESULT CALLBACK LLKeyboardProc(int code, WPARAM wp, LPARAM lp)
                 if (w) SetEvent(w);
             }
             g_hkAlt = 1;
+            if (g_session == SESSION_IDLE) g_session = SESSION_ALT_ARMED;
         } else {
             g_hkAlt = 0;
-            if (ctx && !g_hkMenu) {
+            if (g_session == SESSION_ALT_ARMED) g_session = SESSION_IDLE;   /* plain Alt tap / AltGr: no chord happened */
+            /* commit on the Alt release — but only an Alt-chord session owns that release. The
+               sticky states (Ctrl+Alt / Win+Tab) and the tray panel survive it, exactly like
+               Windows' own sticky switcher; a menu blocks it as before. */
+            if ((g_session == SESSION_ALT_TAB_TRANSIENT || g_session == SESSION_ALT_TAB_LATCHED) &&
+                ctx && !g_hkMenu) {
                 g_hkActive = 0;
+                g_session = SESSION_REPLAY;           /* teardown balances the ledger */
                 g_hkAteUp = 1;      /* commit: swallow the up (no bare Alt tap in the app behind);
                                        RepairAltState synthesizes it after the switch */
                 PostMessageW(g_hMsgWnd, WM_APP_HIDE, 1, 0);
@@ -2509,33 +2679,48 @@ static LRESULT CALLBACK LLKeyboardProc(int code, WPARAM wp, LPARAM lp)
     /* Alt+Tab: the LLKHF_ALTDOWN flag, the hook's own belief and the async Alt state all
        decide. The async check is what revives the second Tab after a mouse-click commit:
        the user is still holding Alt, and after injected key events the flag can lag one
-       event behind the physical state. Windows' own switcher keys off the same state. */
+       event behind the physical state. Windows' own switcher keys off the same state.
+       The foreign-switcher guard: when Windows' own view is already foreground (Task View
+       open, or our hook arrived late and it showed first) the Tab passes through untouched —
+       never stack our panel on top of theirs. Ctrl held turns the chord sticky: Ctrl+Alt+Tab
+       opens the panel that survives the Alt release, like Windows' own (an AltGr — Ctrl+RAlt
+       — decides the same way Windows does: it cannot tell them apart either). */
     if (vk == VK_TAB && ((k->flags & LLKHF_ALTDOWN) || ctx || (GetAsyncKeyState(VK_MENU) & 0x8000)) &&
-        GetAsyncKeyState(VK_CONTROL) >= 0) {
+        !IsSystemSwitcherFg()) {
         int shift = GetAsyncKeyState(VK_SHIFT) < 0;   /* direction only when Tab is Tab */
+        int sticky = GetAsyncKeyState(VK_CONTROL) < 0;
         InterlockedExchange(&g_hkActive, 1);
-        PostMessageW(g_hMsgWnd, WM_APP_HOTKEY, shift, 0);
+        LedgerAdd(LED_TAB, VK_TAB);
+        g_session = SESSION_ALT_TAB_TRANSIENT;        /* owner refined at the pump (Ctrl → sticky) */
+        PostMessageW(g_hMsgWnd, WM_APP_HOTKEY, shift, sticky ? 2 : 0);
         return 1;
     }
     /* Win+Tab → 4Tab (optional). Same panel as Alt+Tab; swallow so Task View never opens. */
-    if (vk == VK_TAB && g_cfg.replaceWinTab && !ctx &&
+    if (vk == VK_TAB && g_cfg.replaceWinTab && !ctx && !IsSystemSwitcherFg() &&
         (GetAsyncKeyState(VK_LWIN) < 0 || GetAsyncKeyState(VK_RWIN) < 0) &&
         GetAsyncKeyState(VK_CONTROL) >= 0 && GetAsyncKeyState(VK_MENU) >= 0) {
         int shift = GetAsyncKeyState(VK_SHIFT) < 0;
         InterlockedExchange(&g_hkActive, 1);
+        LedgerAdd(LED_TAB, VK_TAB);
+        LedgerAdd(LED_WINMASK, 0xE8);                 /* the record of the mask tap below: nothing to
+                                                         replay later, the release is masked up front */
+        g_session = SESSION_WIN_TAB_STICKY;
         SendKeyTap(0xE8);                             /* the system never saw the Tab: mask the Win release */
-        PostMessageW(g_hMsgWnd, WM_APP_HOTKEY, shift, 1);   /* lParam 1: open as a panel, no Alt involved */
+        PostMessageW(g_hMsgWnd, WM_APP_HOTKEY, shift, 3);   /* lParam 3: sticky Win chord */
         return 1;
     }
     if (!ctx) return CallNextHookEx(NULL, code, wp, lp);
 
     if (vk == VK_ESCAPE) {
-        if (!g_hkMenu) g_hkActive = 0;     /* with a menu open Esc only closes the menu */
+        if (!g_hkMenu) {                              /* with a menu open Esc only closes the menu */
+            g_hkActive = 0;
+            g_session = SESSION_REPLAY;               /* teardown balances the ledger */
+        }
         PostMessageW(g_hMsgWnd, WM_APP_HIDE, 0, 0);
         return 1;
     }
     if (g_hkMenu) return CallNextHookEx(NULL, code, wp, lp);
-    if (vk == VK_RETURN) { g_hkActive = 0; PostMessageW(g_hMsgWnd, WM_APP_HIDE, 1, 0); return 1; }
+    if (vk == VK_RETURN) { g_hkActive = 0; g_session = SESSION_REPLAY; PostMessageW(g_hMsgWnd, WM_APP_HIDE, 1, 0); return 1; }
     if (vk == VK_RIGHT || vk == VK_DOWN || vk == VK_LEFT || vk == VK_UP || vk == VK_TAB) {
         int d = 0;                                    /* 0 next, 1 prev, 2 down, 3 up */
         if (vk == VK_LEFT) d = 1;
@@ -2551,6 +2736,7 @@ static LRESULT CALLBACK LLKeyboardProc(int code, WPARAM wp, LPARAM lp)
     if (vk == VK_F9) { PostMessageW(g_hMsgWnd, WM_APP_ACTION, ACT_ENDTASK, 0); return 1; }
     if (!g_hkSearch && ((vk >= '1' && vk <= '9') || (vk >= VK_NUMPAD1 && vk <= VK_NUMPAD9))) {
         g_hkActive = 0;
+        g_session = SESSION_REPLAY;                   /* jump = commit: teardown balances the ledger */
         PostMessageW(g_hMsgWnd, WM_APP_JUMP, vk <= '9' ? vk - '1' : vk - VK_NUMPAD1, 0);
         return 1;
     }
@@ -2572,9 +2758,11 @@ static LRESULT CALLBACK LLKeyboardProc(int code, WPARAM wp, LPARAM lp)
     return CallNextHookEx(NULL, code, wp, lp);
 }
 
-/* watchdog every WATCHDOG_MS on the UI thread; reconciles the hook with physical reality:
-   - Alt physically up but the hook still believes it down → commit
-   - Alt physically down but never reported → Windows dropped the hook → reinstall */
+/* watchdog every WATCHDOG_MS on the UI thread; reconciles the hook with physical reality —
+   now as a ledger writer, so the session state itself stays truthful:
+   - Alt physically up but the hook still believes it down → commit an Alt-chord session
+   - Alt physically down but never reported → Windows dropped the hook → reinstall + fold
+     the missed Alt into the session */
 static BYTE g_altMiss;
 
 static void AltWatchdog(void)
@@ -2587,8 +2775,11 @@ static void AltWatchdog(void)
     if (!down && seen) {
         g_altMiss = 0;
         g_hkAlt = 0;
-        if ((g_hkActive || g_hkVis) && !g_hkMenu) {
+        if (!g_hkMenu && (g_hkActive || g_hkVis) &&
+            (g_session == SESSION_ALT_TAB_TRANSIENT || g_session == SESSION_ALT_TAB_LATCHED)) {
             g_hkActive = 0;
+            g_session = SESSION_REPLAY;
+            g_hkAteUp = 1;                            /* the physical up was never seen: balance it */
             PostMessageW(g_hMsgWnd, WM_APP_HIDE, 1, 0);
         }
         return;
@@ -2598,6 +2789,9 @@ static void AltWatchdog(void)
     if (g_hHook) UnhookWindowsHookEx(g_hHook);
     g_hHook = SetWindowsHookExW(WH_KEYBOARD_LL, LLKeyboardProc, g_hInst, 0);
     g_hkAlt = 1;                                      /* the hook missed the Alt-down: trust the physical state */
+    /* fold the missed modifier into the ledger: the session reconciles with reality */
+    if (g_bVisible && g_bAltShown) g_session = SESSION_ALT_TAB_LATCHED;
+    else if (g_session == SESSION_IDLE) g_session = SESSION_ALT_ARMED;
 }
 
 /* WH_KEYBOARD_LL lives on the UI thread (same message pump as g_hMsgWnd). A dedicated hook
@@ -2677,6 +2871,7 @@ static void RunTrayDialog(int idd, DLGPROC proc)
 {
     if (g_bVisible) HideSwitcher(0);                  /* panel, thumbnails, timers: one clean teardown */
     g_hkActive = 0; g_hkVis = 0; g_hkSearch = 0; g_hkMenu = 0; g_hkAteUp = 0; g_hkAlt = 0;
+    g_session = SESSION_IDLE; g_cLedg = 0;            /* no chord survives a dialog */
     if (g_bFmmOn) FmmHide();
     LockSetForegroundWindow(LSFW_UNLOCK);
     SetForegroundWindow(g_hMsgWnd);
@@ -3022,7 +3217,7 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
             PostMessageW(hWnd, WM_NULL, 0, 0);
         }
         return 0;
-    case WM_APP_HOTKEY: ShowSwitcher((int)wp, lp != 0); return 0;
+    case WM_APP_HOTKEY: ShowSwitcher((int)wp, (int)lp); return 0;
     case WM_APP_HIDE:
         if (wp == 0 && g_hkMenu) { EndMenu(); return 0; }
         HideSwitcher((int)wp);
@@ -3154,7 +3349,8 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         case ID_UPDATE: UpdStart(1); break;
         case ID_PAUSE:
             g_cfg.paused = !g_cfg.paused;
-            TrayRefresh();                              /* grey icon + tooltip reflect the pause */
+            g_session = SESSION_IDLE; g_cLedg = 0;    /* paused: no chord may outlive the flag */
+            TrayRefresh();                            /* grey icon + tooltip reflect the pause */
             if (g_cfg.paused && g_bVisible) HideSwitcher(0);
             break;
         }

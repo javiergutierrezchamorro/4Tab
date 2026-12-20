@@ -40,7 +40,7 @@
    changed band of the texture is rewritten.
    Build 1.65: tray dialogs no longer need a real Alt press (no synthetic Alt; LockSetForeground
    + brief TOPMOST; owner=NULL); FMM circle moves again; chrome-before-thumbs show path;
-   updater fails fast offline. Keys 1-9, mouse wheel, min/max/close/end-task.
+   updater fails fast offline. Keys 1-9 and 0, mouse wheel, min/max/close/end-task.
    Build 1.66: full review pass. Win+Tab really opens the panel (it used to behave like a quick
    Alt+Tab tap) and no longer lets the Start menu pop up on the Win release; an applied update
    relaunches the new build at once instead of running the old image until the next start;
@@ -49,7 +49,7 @@
    longer takes a screen DC per frame; dead code, duplicate start-up work and no-op parameters gone.
    Build 1.70: the type-to-search filter accepts letters while Alt is still held — the flag that
    marks "Alt is down" used to exclude every key from the search branch, so in the natural
-   Alt+Tab flow (panel up, Alt not released) only digits 1-9 did anything (window jump); the
+   Alt+Tab flow (panel up, Alt not released) only digits 1-9 (and now 0) did anything (window jump); the
    hook now swallows those keys, so neither the system menu nor the app behind sees them.
    Preferences gains an Apply button: it reads the controls, applies everything live (theme,
    background kind, language, autostart, the Find My Mouse teardown) and stays open without
@@ -247,6 +247,27 @@
    wnsprintfW/StrCatBuffW; the overlay pair is placed with one batched DeferWindowPos that skips an
    unchanged position or size (no DWM surface reallocation on repeated Alt+Tabs); a "paint" ring in the
    About splits RenderFull out of the relayout figure.
+
+   Build 2.10: memory and keys.
+   - Growth from 9 to 46 MB over hours was the shared DIB pool, not a handle leak: it kept every
+     released surface (each distinct tile count is a new size) up to 96 MB, parked the 4K dim texture
+     and the fullscreen preview frame it was supposed to free, and was driven by the UI and the
+     collector thread with no lock (two threads could claim one slot and lose a DIB). It is now locked,
+     capped at 24 MB of free surfaces, aged out by the watchdog after 20 s idle, and screen-content or
+     texture surfaces are discarded at once (DibDiscard). A stray icon from a collector pass that raced
+     the cache is destroyed instead of dropped.
+   - 0 jumps to the tenth tile (and is its label), after 9; keypad 0 too.
+   - Preferences: "Check for updates" sits just above the last-check line and "Check now"; the other
+     options close up (Hover/Shake, Frame cache/Replace Win+Tab).
+   - The Find My Mouse radius is persisted when the texture is given back, not in FmmHide, so the
+     dismiss never waits on an INI write.
+   Build 2.10b: shake and dialogs.
+   - Shake: the 750 ms idle poll used to DISARM the detector as soon as input flowed, i.e. in the
+     middle of the shake it was waiting for (GetLastInputInfo is no longer idle once the mouse
+     moves), so a poll landing inside the first ~0.5 s cancelled it. The poll now only arms (and
+     resets the detector clean); standing down after plain movement is the hook's job.
+   - Dialogs: the Settings tooltip control is tracked and destroyed explicitly (never two per open),
+     and the About title font is released from its control before it is deleted.
    README spells out the Task View / handheld story and the 24H2/25H2 Alt+Tab freeze argument. */
 
 #include "4Tab.h"
@@ -617,7 +638,8 @@ static void RenderFull(const Overlay* o);
 static void FsFrameCapture(void);                 /* collector's fullscreen frame step */
 static HBITMAP DibAcquire(int w, int h, void** bits);   /* shared 32-bpp DIB pool (Build 2.05) */
 static void DibRelease(HBITMAP hbm);
-static void DibPoolFree(void);
+static void DibDiscard(HBITMAP hbm);
+static void DibPoolAge(int all);
 static void EnsureWinCap(int n);                  /* window cache grows to the real window count */
 static void FreeWinCache(void);
 static int  TaskbarEdgeFor(int m);                /* which edge of a monitor hosts its taskbar */
@@ -885,26 +907,33 @@ static void InitBmi32(BITMAPINFO* bi, int w, int h)
     bi->bmiHeader.biCompression = BI_RGB;
 }
 
-/* ---- shared DIB pool (Build 2.05) ----
+/* ---- shared DIB pool (Build 2.05, bounded + aged in 2.10) ----
    The overlay backbuffers, the Find My Mouse dim texture and the fullscreen preview frame are
    all 32 bpp top-down DIB sections whose size tracks DPI and monitor topology; every resize
-   used to free + recreate, and two overlays of one size could never share. A small bounded
-   pool keeps released surfaces resident, so an equal-size acquire — the common case on DPI
-   changes and dual-monitor shows — is a pointer swap instead of an allocation. The resident
-   set is byte-bounded (DIB_POOL_KEEP); over the budget, releases delete immediately, so the
-   worst case is exactly the old behaviour, not growth. Slots also bound the pool; a surface
-   that finds no free slot is simply never tracked and deletes normally on release. */
-typedef struct { HBITMAP hbm; void* bits; int w, h; BYTE used; } DibSlot;
+   used to free + recreate, and two overlays of one size could never share. A small pool keeps
+   RELEASED surfaces resident so an equal-size acquire — DPI changes, dual-monitor shows — is a
+   pointer swap instead of an allocation.
+   2.10 fixes what made this look like a leak: (1) the budget counted every slot and let up to
+   96 MB of stale sizes sit free forever (every distinct tile count is a new size), so the
+   process grew from 9 to 46 MB over a day; free surfaces are now capped at DIB_POOL_KEEP and
+   any free surface idle for DIB_IDLE_MS is deleted by the watchdog tick; (2) surfaces holding
+   screen content or the 4K dim texture are DibDiscard()ed at once — pooling them contradicted
+   "the frame cache dies at hide" and kept memory the idle timers had promised to give back;
+   (3) the collector thread (frame grabs) and the UI thread both drive the pool, so the slot
+   table is now behind an SRW lock — two threads picking the same free slot lost a DIB. */
+typedef struct { HBITMAP hbm; void* bits; int w, h; BYTE used; DWORD rel; } DibSlot;
 #define DIB_POOL_SLOTS 20
-#define DIB_POOL_KEEP  (96u * 1024 * 1024)        /* ~ one 4K dim texture + the panels + slack */
+#define DIB_POOL_KEEP  (24u * 1024 * 1024)        /* free (unused) bytes kept resident */
+#define DIB_IDLE_MS    20000                      /* a free surface unused this long is deleted */
 static DibSlot s_dib[DIB_POOL_SLOTS];
+static SRWLOCK s_dibLock = SRWLOCK_INIT;
 
-static DWORD DibPoolBytes(void)
+static DWORD DibFreeBytes(void)                   /* lock held */
 {
     DWORD b = 0;
     int i;
     for (i = 0; i < DIB_POOL_SLOTS; i++)
-        if (s_dib[i].hbm) b += (DWORD)s_dib[i].w * (DWORD)s_dib[i].h * 4;
+        if (s_dib[i].hbm && !s_dib[i].used) b += (DWORD)s_dib[i].w * (DWORD)s_dib[i].h * 4;
     return b;
 }
 
@@ -914,43 +943,62 @@ static HBITMAP DibAcquire(int w, int h, void** bits)
     HBITMAP hbm;
     void* p = NULL;
     int i, slot = -1;
+    AcquireSRWLockExclusive(&s_dibLock);
     for (i = 0; i < DIB_POOL_SLOTS; i++)
         if (s_dib[i].hbm && !s_dib[i].used && s_dib[i].w == w && s_dib[i].h == h) {
             s_dib[i].used = 1;                    /* warm hit: same size, already resident */
             if (bits) *bits = s_dib[i].bits;
-            return s_dib[i].hbm;
+            hbm = s_dib[i].hbm;
+            ReleaseSRWLockExclusive(&s_dibLock);
+            return hbm;
         }
     InitBmi32(&bi, w, h);
     hbm = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &p, NULL, 0);
-    if (!hbm) { if (bits) *bits = NULL; return NULL; }
+    if (!hbm) { ReleaseSRWLockExclusive(&s_dibLock); if (bits) *bits = NULL; return NULL; }
     for (i = 0; i < DIB_POOL_SLOTS; i++)
         if (!s_dib[i].hbm) { slot = i; break; }
     if (slot >= 0) {
         s_dib[slot].hbm = hbm; s_dib[slot].bits = p; s_dib[slot].w = w; s_dib[slot].h = h;
         s_dib[slot].used = 1;
     }                                             /* no slot: untracked, deletes on release */
+    ReleaseSRWLockExclusive(&s_dibLock);
     if (bits) *bits = p;
     return hbm;
 }
 
-static void DibRelease(HBITMAP hbm)
+/* keep=1: back to the pool (warm reuse, aged out by DibPoolAge); keep=0: gone now */
+static void DibDrop(HBITMAP hbm, int keep)
 {
     int i;
     if (!hbm) return;
+    AcquireSRWLockExclusive(&s_dibLock);
     for (i = 0; i < DIB_POOL_SLOTS; i++)
         if (s_dib[i].hbm == hbm) {
             s_dib[i].used = 0;
-            if (DibPoolBytes() > DIB_POOL_KEEP) { DeleteObject(hbm); ZeroMemory(&s_dib[i], sizeof(s_dib[i])); }
+            s_dib[i].rel = GetTickCount();
+            if (!keep || DibFreeBytes() > DIB_POOL_KEEP) { DeleteObject(hbm); ZeroMemory(&s_dib[i], sizeof(s_dib[i])); }
+            ReleaseSRWLockExclusive(&s_dibLock);
             return;
         }
+    ReleaseSRWLockExclusive(&s_dibLock);
     DeleteObject(hbm);                            /* never tracked: the plain old free path */
 }
 
-static void DibPoolFree(void)
+static void DibRelease(HBITMAP hbm) { DibDrop(hbm, 1); }
+static void DibDiscard(HBITMAP hbm) { DibDrop(hbm, 0); }
+
+/* watchdog tick: a free surface idle past DIB_IDLE_MS goes back to the system (all = shutdown) */
+static void DibPoolAge(int all)
 {
+    DWORD now = GetTickCount();
     int i;
+    AcquireSRWLockExclusive(&s_dibLock);
     for (i = 0; i < DIB_POOL_SLOTS; i++)
-        if (s_dib[i].hbm) { DeleteObject(s_dib[i].hbm); ZeroMemory(&s_dib[i], sizeof(s_dib[i])); }
+        if (s_dib[i].hbm && !s_dib[i].used && (all || now - s_dib[i].rel >= DIB_IDLE_MS)) {
+            DeleteObject(s_dib[i].hbm);
+            ZeroMemory(&s_dib[i], sizeof(s_dib[i]));
+        }
+    ReleaseSRWLockExclusive(&s_dibLock);
 }
 
 /* a desaturated copy of the tray icon, shown while 4Tab is paused. The colour bitmaps of a
@@ -1585,7 +1633,7 @@ static int CollectStep(void)
             w->ownIcon = (BYTE)r->ownIcon;
             w->haveIcon = !r->aumidMiss;             /* a Store app that answered only the generic frame icon is asked again at the next show */
             w->dirty = 1; changed = 1;
-        }
+        } else if (r->ownIcon && r->icon) DestroyIcon(r->icon);   /* answered meanwhile: nobody else owns this one */
         if (r->vd && (r->vd != w->vdCur || (r->vdOk && !w->vdOk))) {
             w->vdCur = r->vd;                            /* label repaints via dirty; a tile that left
                                                             the current desktop leaves the panel at
@@ -2248,7 +2296,7 @@ static void FsFrameFree(void)
 {
     EnterCriticalSection(&g_csWin);
     g_fsId.hwnd = NULL; g_fsId.pid = 0;
-    if (g_fsHbm) { DibRelease(g_fsHbm); g_fsHbm = NULL; }
+    if (g_fsHbm) { DibDiscard(g_fsHbm); g_fsHbm = NULL; }   /* screen content: never parked in the pool */
     g_fsW = g_fsH = 0;
     LeaveCriticalSection(&g_csWin);
 }
@@ -2277,7 +2325,7 @@ static BOOL FsFrameDraw(HDC hdc, const RECT* br, const WinInfo* w)
             SelectObject(mdc, old);
             DeleteDC(mdc);
         }
-        DibRelease(hb);                               /* back to the pool, ready for the next blit */
+        DibDiscard(hb);                               /* the frame was stolen out of the cache: it ends here */
         return mdc != NULL;
     }
 }
@@ -2311,7 +2359,7 @@ static void FsFrameCapture(void)
     if (!sdc) return;
     mdc = CreateCompatibleDC(sdc);
     if (mdc) {
-        hb = DibAcquire(fw, fh, (void**)&bits);       /* pooled: the next grab of the same shape reuses it */
+        hb = DibAcquire(fw, fh, (void**)&bits);
         if (hb) {                                     /* a DIB section always delivers its bits pointer */
             HGDIOBJ old = SelectObject(mdc, hb);
             SetStretchBltMode(mdc, COLORONCOLOR);
@@ -2328,12 +2376,12 @@ static void FsFrameCapture(void)
     ReleaseDC(NULL, sdc);
     if (hb && lit) {
         EnterCriticalSection(&g_csWin);
-        if (g_fsHbm) DibRelease(g_fsHbm);
+        if (g_fsHbm) DibDiscard(g_fsHbm);
         g_fsHbm = hb; g_fsW = fw; g_fsH = fh;
         g_fsId = req;
         LeaveCriticalSection(&g_csWin);
     } else if (hb) {
-        DibRelease(hb);
+        DibDiscard(hb);
     }
 }
 
@@ -2668,10 +2716,10 @@ static void PaintTile(const Overlay* o, int j)
     DrawIconEx(hdc, t.left + Sc(ICON_X_D, dpi), t.top + (hdr - ic) / 2, TileIcon(w), ic, ic, 0, NULL, DI_NORMAL);
 
     tr.left = t.left + Sc(TEXT_X_D, dpi); tr.top = t.top; tr.right = t.right - hdr; tr.bottom = t.top + hdr;
-    if (p < 9) {
+    if (p < 10) {
         WCHAR num[2];
         RECT nr = tr;
-        num[0] = (WCHAR)(L'1' + p); num[1] = 0;
+        num[0] = (WCHAR)(p < 9 ? L'1' + p : L'0'); num[1] = 0;      /* the tenth tile answers to 0 */
         nr.left = tr.right - Sc(16, dpi);
         SelectObject(hdc, o->fSmall);
         SetTextColor(hdc, g_th.textDim);
@@ -3727,18 +3775,18 @@ static void ShakeMove(const MSLLHOOKSTRUCT* m)
 static void ShakeArmTick(void)
 {
     LASTINPUTINFO li;
-    int want;
     li.cbSize = sizeof(li);
-    want = !g_bFmmOn && !g_bVisible
-        && GetLastInputInfo(&li)
-        && (LONG)(GetTickCount() - li.dwTime) >= SHAKE_ARM_IDLE_MS;
-    if (want && !g_bShakeArm) {
+    if (g_bFmmOn || g_bVisible) {                      /* the spotlight or the panel owns the screen */
+        if (g_bShakeArm) { g_bShakeArm = 0; MouseHookUpdate(); }
+        return;
+    }
+    /* This poll only ARMS. It must never disarm because input is flowing: the very moment the
+       user starts shaking, GetLastInputInfo stops being idle, and a poll landing mid-shake used to
+       switch the detector off before it could fire (roughly every other shake was lost). Standing
+       down after plain movement is the hook's own job (SHAKE_RESUME_MS in ShakeMove). */
+    if (!g_bShakeArm && GetLastInputInfo(&li) && (LONG)(GetTickCount() - li.dwTime) >= SHAKE_ARM_IDLE_MS) {
+        ShakeReset();                                  /* a clean detector every time it arms */
         g_bShakeArm = 1;
-        MouseHookUpdate();
-    } else if (!want && g_bShakeArm) {
-        g_bShakeArm = 0;                               /* input resumed elsewhere (or a dialog owns
-                                                          the screen): the hook's SHAKE_RESUME_MS
-                                                          covers a resume mid-stream */
         MouseHookUpdate();
     }
 }
@@ -3759,11 +3807,24 @@ static void ShakeTimerSync(void)
 
 /* window and texture go together: the system keeps its own copy of a layered window's bitmap,
    so freeing only the texture would not give the memory back */
+/* the wheel size survives restarts. It is written when the spotlight texture is given back (idle
+   timer, desktop change, exit, logoff) and never inside FmmHide: a synchronous INI write there —
+   tens of milliseconds behind a busy antivirus — would stall the UI thread right after the dismiss */
+static void FmmFlushRadius(void)
+{
+    WCHAR b[16];
+    if (!s_fmmSaved) return;
+    wsprintfW(b, L"%d", g_fmmUser);
+    WritePrivateProfileStringW(L"Settings", L"FmmRadius", b, g_szIniPath);
+    s_fmmSaved = 0;
+}
+
 static void FmmFree(void)
 {
+    FmmFlushRadius();
     if (g_hFmm) { DestroyWindow(g_hFmm); g_hFmm = NULL; }
     if (g_hFmmDc) { DeleteDC(g_hFmmDc); g_hFmmDc = NULL; }
-    if (g_hFmmBmp) { DibRelease(g_hFmmBmp); g_hFmmBmp = NULL; }
+    if (g_hFmmBmp) { DibDiscard(g_hFmmBmp); g_hFmmBmp = NULL; }   /* up to 33 MB: really freed, not pooled */
     g_pFmmBits = NULL;
     g_cxFmm = g_cyFmm = 0;
     SetRectEmpty(&g_rcFmm);
@@ -3775,7 +3836,7 @@ static int FmmAllocTexture(const RECT* rc)
     DWORD* px;
     int W = rc->right - rc->left, H = rc->bottom - rc->top, y;
     size_t i;
-    g_hFmmBmp = DibAcquire(W, H, &g_pFmmBits);        /* pooled: a same-size virtual screen reuses it */
+    g_hFmmBmp = DibAcquire(W, H, &g_pFmmBits);
     g_hFmmDc = g_hFmmBmp ? CreateCompatibleDC(NULL) : NULL;
     if (!g_hFmmDc) { FmmFree(); return 0; }
     SelectObject(g_hFmmDc, g_hFmmBmp);
@@ -3880,12 +3941,6 @@ static void FmmHide(void)
     ShowWindow(g_hFmm, SW_HIDE);
     FmmBox(&b, g_ptFmm.x - g_rcFmm.left, g_ptFmm.y - g_rcFmm.top, g_rFmm);
     if (!IsRectEmpty(&b)) FmmFillDim(&b);
-    if (s_fmmSaved) {                                 /* the wheel size survives the session */
-        WCHAR b2[16];
-        wsprintfW(b2, L"%d", g_fmmUser);
-        WritePrivateProfileStringW(L"Settings", L"FmmRadius", b2, g_szIniPath);
-        s_fmmSaved = 0;
-    }
     if ((LONGLONG)g_cxFmm * g_cyFmm * 4 > FMM_TEXTURE_KEEP)
         FmmFree();                        /* beyond one 4K monitor the resident texture buys nothing
                                              but instant re-shows: give the memory back at once */
@@ -4044,10 +4099,11 @@ static LRESULT CALLBACK LLKeyboardProc(int code, WPARAM wp, LPARAM lp)
     if (vk == VK_F5) { PostMessageW(g_hMsgWnd, WM_APP_ACTION, ACT_MIN, 0); return 1; }
     if (vk == VK_F6) { PostMessageW(g_hMsgWnd, WM_APP_ACTION, ACT_MAX, 0); return 1; }
     if (vk == VK_F9) { PostMessageW(g_hMsgWnd, WM_APP_ACTION, ACT_ENDTASK, 0); return 1; }
-    if (!g_hkSearch && ((vk >= '1' && vk <= '9') || (vk >= VK_NUMPAD1 && vk <= VK_NUMPAD9))) {
+    if (!g_hkSearch && ((vk >= '0' && vk <= '9') || (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9))) {
+        UINT d = vk <= '9' ? vk - '0' : vk - VK_NUMPAD0;
         g_hkActive = 0;
         g_session = SESSION_REPLAY;                   /* jump = commit: teardown balances the ledger */
-        PostMessageW(g_hMsgWnd, WM_APP_JUMP, vk <= '9' ? vk - '1' : vk - VK_NUMPAD1, 0);
+        PostMessageW(g_hMsgWnd, WM_APP_JUMP, d ? d - 1 : 9, 0);   /* 1..9 = tiles 1..9, 0 = the tenth */
         return 1;
     }
     if (vk == VK_BACK) { PostMessageW(g_hMsgWnd, WM_APP_SEARCH, VK_BACK, 0); return 1; }
@@ -4279,7 +4335,13 @@ static INT_PTR CALLBACK AboutProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     }
     if (msg == WM_APP_FORCEFG) { RaiseDialog(h); return TRUE; }
     if (msg == WM_LBUTTONDBLCLK) { PerfReport(h); return TRUE; }   /* µs per phase, no external tooling */
-    if (msg == WM_DESTROY) { if (hf) { DeleteObject(hf); hf = NULL; } return FALSE; }
+    if (msg == WM_DESTROY) {
+        if (hf) {
+            SendDlgItemMessageW(h, IDC_ABOUT_TITLE, WM_SETFONT, 0, FALSE);   /* the control lets go before the font dies */
+            DeleteObject(hf); hf = NULL;
+        }
+        return FALSE;
+    }
     if (msg == WM_COMMAND && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)) { EndDialog(h, 0); return TRUE; }
     return FALSE;
 }
@@ -4287,6 +4349,7 @@ static INT_PTR CALLBACK AboutProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 static WCHAR s_codes[MAX_LANGS][8];
 static int   s_nCodes;
 static HWND  g_hPrefs;                /* the Settings dialog while it is open: a finished check refreshes its label */
+static HWND  s_hPrefsTip;             /* its tooltip control, destroyed with it */
 
 /* "Last check: <local date> <time>" under the update options; the stored stamp is UTC seconds
    since 1970 and only a real server answer sets it */
@@ -4367,9 +4430,11 @@ static void PrefsInstallTips(HWND hDlg)
     HWND tip;
     TOOLINFOW ti;
     int i;
+    if (s_hPrefsTip) { DestroyWindow(s_hPrefsTip); s_hPrefsTip = NULL; }   /* never two per open */
     tip = CreateWindowExW(0, TOOLTIPS_CLASSW, NULL, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
                           0, 0, 0, 0, hDlg, NULL, g_hInst, NULL);
     if (!tip) return;
+    s_hPrefsTip = tip;
     SendMessageW(tip, TTM_SETMAXTIPWIDTH, 0, 320);
     ZeroMemory(&ti, sizeof(ti));
     ti.cbSize = sizeof(ti);
@@ -4440,7 +4505,11 @@ static void PrefsApply(HWND h)
 static INT_PTR CALLBACK PrefsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     (void)lp;
-    if (msg == WM_DESTROY) { g_hPrefs = NULL; return FALSE; }
+    if (msg == WM_DESTROY) {
+        if (s_hPrefsTip) { DestroyWindow(s_hPrefsTip); s_hPrefsTip = NULL; }   /* owned popups die with the owner, but do not rely on it */
+        g_hPrefs = NULL;
+        return FALSE;
+    }
     if (msg == WM_INITDIALOG) {
         g_hPrefs = h;
         s_prefsSnap = g_cfg;
@@ -4949,6 +5018,7 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
                                                          sending reports releases the direction */
             else { s_gpDir = 0; KillTimer(hWnd, TM_GAMEPAD); }
         } else if (wp == TM_WATCHDOG) {
+            DibPoolAge(0);                            /* stale free surfaces go back to the system */
             AltWatchdog();
         }
         return 0;
@@ -4972,6 +5042,9 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
             break;
         }
         return 0;
+    case WM_ENDSESSION:
+        if (wp) FmmFlushRadius();                     /* logoff / shutdown: the process may be killed without WM_DESTROY */
+        return 0;
     case WM_DESTROY:
         g_bShuttingDown = 1;
         UninstallHook();                  /* unhook on this same thread — no orphan worker */
@@ -4982,7 +5055,7 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         HideSwitcher(0);
         DestroyOverlayWindows();          /* also unregisters the thumbnails */
         FsFrameFree();
-        DibPoolFree();                    /* every pooled surface is free by now: the pool empties */
+        DibPoolAge(1);                    /* every pooled surface is free by now: the pool empties */
         FreeWinCache();                   /* the grown window cache and scratch buffers */
         DeleteTheme();
         TrayRemove();

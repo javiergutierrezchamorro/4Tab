@@ -19,7 +19,8 @@ One tiny native binary. **x86, x64 and ARM64.** No .NET, no runtime, no installe
   the panel is open, fullscreen-game handling, window actions, Microsoft Store app icons,
   elevated-window support, a built-in updater and full keyboard control.
 
-<img width="1835" height="626" alt="image" src="https://github.com/user-attachments/assets/9fb0436a-c7e5-4d1c-aa6e-5bd280933091" />
+
+<img width="1823" height="599" alt="image" src="https://github.com/user-attachments/assets/2eaa0e2a-3dd6-455f-8a5c-243b8eaf3b89" />
 
 
 ## Download
@@ -82,9 +83,6 @@ Most window switchers force a choice: good-looking *or* fast. 4Tab refuses the t
   real Microsoft Store app icons, accent-coloured selection ring, close button on hover,
   acrylic or see-through backdrop, dark and light themes that follow Windows.
 
-<img width="702" height="819" alt="image" src="https://github.com/user-attachments/assets/09de8c64-1ef7-4452-a724-bb8cb4c71403" />
-
-
 ## The modern Alt+Tab, delivered to old Windows
 
 Windows 8, 7 and Vista still run — but their Alt+Tab froze in another decade: a narrow strip
@@ -141,7 +139,7 @@ Windows ever shipped — and a Windows 11 machine keeps every pixel of it.
   press **A** (or Start) to open the panel and drive it entirely with the pad — D-pad/stick to
   navigate with auto-repeat, A to switch, B to cancel, LB/RB to jump, X/Y to close/minimize.
   No keyboard required.
-- **Number keys 1-9** jump straight to a tile; the mouse wheel cycles (roll over the tile you
+- **Number keys 1-9 and 0** (the tenth tile) jump straight to a tile; the mouse wheel cycles (roll over the tile you
   are hovering and the selection walks from there); hover selects.
 - **Win+Tab can open 4Tab too** (optional, on by default): 4Tab intercepts the Win+Tab chord
   and shows its own panel instead of Task View — the full-screen window grid Windows ships for
@@ -166,9 +164,7 @@ Windows ever shipped — and a Windows 11 machine keeps every pixel of it.
   Windows picks the right one automatically.
 - **`4Tab.ini` persistence** for every setting.
 
-<img width="1868" height="632" alt="image" src="https://github.com/user-attachments/assets/18668259-9838-4102-a786-414f464a482b" />
-
-<img width="1870" height="435" alt="image" src="https://github.com/user-attachments/assets/81cd45da-3079-4dd3-bb25-06deb4604da9" />
+<img width="702" height="709" alt="image" src="https://github.com/user-attachments/assets/cad7df41-506e-4877-95c8-2e052e31ff81" />
 
 
 ## Keys
@@ -184,7 +180,7 @@ Windows ever shipped — and a Windows 11 machine keeps every pixel of it.
 | Backspace | Edit the filter |
 | Enter | Switch to the selected window |
 | release Alt | Switch to the selected task (Alt+Tab panel only — always, even mid-search; the sticky panels stay up) |
-| 1-9 | Jump to a tile |
+| 1-9, 0 | Jump to a tile (0 = the tenth) |
 | Esc | Cancel |
 | Double left Ctrl | Find My Mouse spotlight (when enabled in Settings) |
 | shake the mouse | Find My Mouse spotlight, after a few idle seconds (when enabled) |
@@ -193,7 +189,6 @@ Windows ever shipped — and a Windows 11 machine keeps every pixel of it.
 | Delete | Close the selected window |
 | F5 / F6 / F9 | Minimize / maximize / end task |
 | Mouse | Hover selects; click switches; ✕ closes; middle-click closes; right-click menu |
-
 
 ## The panel stays alive
 

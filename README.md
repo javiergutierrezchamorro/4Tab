@@ -90,8 +90,9 @@ Most window switchers force a choice: good-looking *or* fast. 4Tab refuses the t
 - **Elevated (administrator) windows are listed too**, with graceful fallbacks under UIPI.
 - **Tray icon** with Open (bold, shows the same panel as Alt+Tab), Settings, About, Check for
   updates, Pause, Start with Windows, Exit.
-- **Translations** (Spanish, French, German, Italian and more) via simple INI catalogues next
-  to the exe; the UI language of Windows picks the right one automatically.
+- **Translations** (English, Spanish, French, German, Italian, Portuguese, Dutch, Russian,
+  Japanese, Korean and Chinese) via simple INI catalogues next to the exe; the UI language of
+  Windows picks the right one automatically.
 - **`4Tab.ini` persistence** for every setting.
 
 <img width="702" height="709" alt="image" src="https://github.com/user-attachments/assets/cad7df41-506e-4877-95c8-2e052e31ff81" />

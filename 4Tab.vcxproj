@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 4Tab Build 1.49 — codegen policy mirrors 4More's vcxproj -->
+<!-- 4Tab Build 1.66 — codegen policy mirrors 4More's vcxproj -->
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Debug|Win32">
@@ -66,7 +66,7 @@
     <ConfigurationType>Application</ConfigurationType>
     <UseDebugLibraries>true</UseDebugLibraries>
     <PlatformToolset>v145</PlatformToolset>
-    <!-- ARM64: same toolset; SSE2/AVX paths are compiled out -->
+    <!-- ARM64: same toolset; the x86 SSE2 floor does not apply here -->
     <CharacterSet>Unicode</CharacterSet>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'" Label="Configuration">
@@ -224,10 +224,11 @@
     </Link>
   </ItemDefinitionGroup>
   <!-- ==================== Release | x64 ==================== -->
-  <!-- Same codegen policy as Win32 Release + /arch:AVX.
-       AVX (Sandy Bridge / Bulldozer, 2011+) is a reasonable modern floor for x64
-       while still covering the vast majority of machines in practice.
-       NOT used: AVX2 (Haswell+) to keep the requirement a bit lower. -->
+  <!-- Same codegen policy as Win32 Release. No /arch:AVX on purpose: nothing in this code is
+       vectorizable (the pixel work lives in DWM and GDI), and an AVX binary refuses to start on
+       pre-2011 CPUs and on VMs without AVX passthrough. The SSE2 baseline keeps the EXE
+       bootable on every x64 machine.
+       NOT used: AVX/AVX2 for the same compatibility reason. -->
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
@@ -252,7 +253,6 @@
       <LanguageStandard_C>stdc17</LanguageStandard_C>
       <CompileAs>CompileAsC</CompileAs>
       <RemoveUnreferencedCodeData>true</RemoveUnreferencedCodeData>
-      <EnableEnhancedInstructionSet>AdvancedVectorExtensions</EnableEnhancedInstructionSet>
       <ExceptionHandling>Sync</ExceptionHandling>
       <RuntimeTypeInfo>false</RuntimeTypeInfo>
       <AdditionalOptions>/utf-8 /Gw /Ob3 /Zc:inline %(AdditionalOptions)</AdditionalOptions>
@@ -271,7 +271,7 @@
     </Link>
   </ItemDefinitionGroup>
   <!-- ==================== Debug | ARM64 ==================== -->
-  <!-- Same as x64 Debug. SSE2/AVX are compiled out; plain C paths run. -->
+  <!-- Same as x64 Debug. No arch-specific settings; plain C paths run. -->
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|ARM64'">
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
@@ -297,8 +297,8 @@
   </ItemDefinitionGroup>
   <!-- ==================== Release | ARM64 ==================== -->
   <!-- Same codegen policy as x64 Release (MaxSpeed, LTCG, /Ob3, /Gw, /Zc:inline, static CRT).
-       No EnableEnhancedInstructionSet: the ARM64 baseline already includes NEON (the
-       architectural equivalent of the AVX floor used on x64). There is no AVX on ARM. -->
+       No EnableEnhancedInstructionSet anywhere: like x64 (SSE2 floor) and x86, ARM64 keeps its
+       architectural baseline (NEON is part of it). There is no AVX on ARM. -->
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'">
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>

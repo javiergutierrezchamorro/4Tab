@@ -41,5 +41,6 @@
 #define IDC_PREF_LASTCHECK      1135
 #define IDC_PREF_HOVER          1136
 #define IDC_PREF_WINTAB         1137
+#define IDC_PREF_APPLY          1138
 
 #endif

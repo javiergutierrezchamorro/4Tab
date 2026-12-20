@@ -95,7 +95,8 @@ Most window switchers force a choice: good-looking *or* fast. 4Tab refuses the t
   Windows picks the right one automatically.
 - **`4Tab.ini` persistence** for every setting.
 
-<img width="702" height="709" alt="image" src="https://github.com/user-attachments/assets/cad7df41-506e-4877-95c8-2e052e31ff81" />
+<img width="1462" height="489" alt="image" src="https://github.com/user-attachments/assets/8a441b49-f43e-4b33-92a4-747323e5be21" />
+
 
 
 ## Keys
@@ -117,6 +118,9 @@ Most window switchers force a choice: good-looking *or* fast. 4Tab refuses the t
 | Delete | Close the selected window |
 | F5 / F6 / F9 | Minimize / maximize / end task |
 | Mouse | Hover selects; click switches; ✕ closes; middle-click closes; right-click menu |
+
+<img width="1470" height="314" alt="image" src="https://github.com/user-attachments/assets/6cc37aa3-e18c-4d49-8888-28f492c4e051" />
+
 
 ## How it stays fast
 

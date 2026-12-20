@@ -194,8 +194,6 @@ Windows ever shipped — and a Windows 11 machine keeps every pixel of it.
 | F5 / F6 / F9 | Minimize / maximize / end task |
 | Mouse | Hover selects; click switches; ✕ closes; middle-click closes; right-click menu |
 
-<img width="1870" height="435" alt="image" src="https://github.com/user-attachments/assets/81cd45da-3079-4dd3-bb25-06deb4604da9" />
-
 
 ## The panel stays alive
 

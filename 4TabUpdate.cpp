@@ -1,6 +1,6 @@
-/* 4TabUpdate.c — background self-update (Build 1.58)
+/* 4TabUpdate.cpp — background self-update (Build 1.58)
    ---------------------------------------------------------------------------------------
-   4More's tested update mechanics, ported to 4Tab's C. One fetch, one verdict, one staging:
+   4More's tested update mechanics, ported to 4Tab (built as C++23 like the rest):
 
    CHECK   The continuous release ZIP for this architecture is fetched from GitHub
            (github.com/.../releases/download/continuous/4Tab-<arch>.zip). The VERSIONINFO
@@ -27,7 +27,7 @@
 #include <winhttp.h>
 
 #pragma comment(lib, "winhttp.lib")
-#pragma comment(lib, "ole32.lib")
+/* (no COM is used in this module; 4Tab.cpp links ole32 for the binary) */
 
 /* ---- this build's identity inside the release ZIP (names from build.yml) ---- */
 #if defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__aarch64__)
@@ -376,7 +376,7 @@ static U32 ZipExtract(const ZipWalk* z, const ZipEnt* ent, BYTE** out)
     return ent->usize;
 }
 
-/* ---- VERSIONINFO straight from the PE (file layout: works on UPX output too) ---- */
+/* ---- VERSIONINFO straight from the PE (file layout, not the resource table) ---- */
 
 /* RVA -> file offset through the section table (raw bytes only); -1 = unmapped */
 static long UpdRvaToOff(const BYTE* pSec, WORD nSec, U32 rva)

@@ -1,4 +1,4 @@
-/* 4Tab — Build 2.19
+/* 4Tab.cpp — Build 3.13
    Windows 11 look (panel sized to its tiles, large thumbnails, close button on rollover),
    keyboard hook on the UI thread + 500 ms watchdog, cached icons/fonts/theme,
    double-buffered partial repaints painted immediately (no round-trip through the queue).
@@ -342,9 +342,313 @@
    - FmmHide kills TM_FMMFREE before the free-or-rearm choice.
    - FmmWheel restored (lost in the 2.17 multi-mon rewrite; C4013/LNK2001).
    Build 2.19: release polish.
+   Build 3.00: optional Direct2D chrome (Preferences → Use Direct2D Experimental).
+   - ID2D1Factory + IDWriteFactory warmed at startup; per-overlay ID2D1DCRenderTarget.
+   - Direct2D (optional): paints chrome into the same panel DIB via ID2D1DCRenderTarget; present is
+     always COLORKEY+BitBlt (DWM thumbs, tooltips). Factories stay while the option is on; RT/icons
+     drop with the DIB on hide. Hover/selection uses dirty-tile invalidation.
+
    - FmmMon.surf removed (write-only; never read).
    - StopCollector always CloseHandle's the collector thread (timeout path no longer leaks
      the HANDLE).
+   Build 3.01: dead-code, duplication and drift sweep — no behaviour changes.
+   - The stale pure-C tree (4Tab.c / 4TabUpdate.c) is gone: the project builds 4Tab.cpp /
+     4TabUpdate.cpp / 4TabD2D.cpp as C++23 and CI rejects the .c twins. One source of truth.
+   - The Win11 geometry constants now live once, in 4TabD2D.h, included by both paint paths
+     (the D2D module's private copy had already drifted risk with every edit).
+   - GetWinIcon's anyOk could only be read after every icon route had already returned, so
+     it was always 0 there: the timeout flag is now set unconditionally at that point.
+   - PaintChromeDirty's D2D-fallback loop was a byte-for-byte copy of the shared GDI tail —
+     one loop again; RepaintTiles calls PaintChromeDirty from one place; FmmAllocMon reuses
+     FmmFillDim instead of re-rolling the row-fill; EnsureTooltip cleared tipTools twice;
+     EnsureBrushes zeroed its HEAP_ZERO_MEMORY allocation a second time; TaskInfo passed a
+     selected-button out-param nobody reads; PrefsApply posted WM_APP_WARM twice on a
+     renderer change (the unconditional tail already posts it); the snapshot-and-compare
+     logic of WM_APP_SEARCH and WM_APP_ASYNC is one TilesUnchanged helper.
+   - Sc() in the D2D module uses the same bounded inline integer formula as the rest (was
+     MulDiv, a library call). After a D2D failure mid-repaint the GDI path blits exactly the
+     painted tile rects instead of the whole union.
+   - The shipped default 4Tab.ini is back in sync with the code defaults (it had drifted
+     into a personal config: StartWithWindows=1, FindMyMouse=1, UseDirect2D=1, Language=es)
+     and back to the documented UTF-16LE + LF form. README/AGENTS describe the C++23 build.
+   Build 3.02: drawing-path performance pass (GDI, Direct2D, DWM thumbnails, frame cache).
+   - ALT-down pre-paint: the hook's existing throttled warm-up (≤1 Hz) now also paints the
+     full chrome into the hidden backbuffers while Alt travels to Tab — the same PaintChromeFull
+     the show uses, strictly message-free, nothing moved or shown. The painted frame is stamped
+     with a fingerprint of every paint input; a show whose fingerprint still matches skips its
+     own paint, so the first visible frame is one present away. Tab never comes → one off-screen
+     paint per Alt press and a one-shot idle timer (TM_PREPAINT) returns the D2D surfaces to the
+     post-hide state. The collector's follow-up burst re-paints off-screen with the fetched
+     icons/titles (coalesced WM_APP_PREPAINT) so the show still hits the stamp.
+   - GDI: per-dpi paint metrics cached on the overlay (one Sc() per metric per DPI change, not
+     per tile per paint) and each tile's rounded clip region built once per layout instead of
+     CreateRoundRectRgn/DeleteObject per painted tile.
+   - Show: the second full-panel present after SetWindowPos only happens when the layered size
+     actually changed — repeat shows over the same tile count skip a full-panel BitBlt.
+   - DWM thumbnails: the source size round trip per tile per show is cached per window and
+     re-queried only on (re)registration or window resize (rcWin decides, message-free);
+     tiles whose thumbnail fell back repaint in the same reveal tick, so the centred-icon /
+     "Fullscreen app" fallback is on the first frame instead of appearing at first hover.
+   - Search typing under Direct2D repaints the search band plus the moved tiles (partial
+     present) instead of the whole chrome per keystroke; D2dRenderDirty carries the band label.
+   - The opt-in fullscreen frame returns to the cache after its blit (hover no longer flickers
+     to the fallback) and is captured once per covering identity instead of ~4×/s while visible.
+   - FsFrameDraw/UpdateThumbs/PaintTile/RepaintTiles no longer rescale design pixels per call.
+   Build 3.03: SIMD, the spotlight joins the D2D path, fullscreen parity, no packer.
+   - Find My Mouse rides DirectComposition when the D2D option is on (Build 3.03): one DComp
+     visual per monitor whose surface D2D paints — the solid dim plus the radial hole as a
+     five-stop gradient placed exactly on the carve's own quadratic ramp (alpha =
+     DIM·(d²−r²)/((r+f)²−r²)). No CPU dim DIB, no per-pixel carve, no win32k layered copy
+     while the spotlight is up, and zero resident once it hides (the GDI path kept its
+     textures until the idle timer). The zoom, the wheel resize, the follow tick and the
+     input-transparent observe-only hook behave exactly as before; the present updates the
+     same union band, just on the GPU. d3d11.dll and dcomp.dll bind at run time (WARP picks
+     up where a GPU driver is missing), so the load-time import set stays Vista-clean; any
+     failure — an old d2d1.dll without D2D 1.1, no dcomp.dll — falls back to the classic
+     layered windows for the whole session, one decision per FMM rebuild.
+   - The D2D panel path reaches parity on the exclusive-fullscreen tile: the cached frame is
+     drawn like FsFrameDraw does on GDI (the bits ride the tile descriptor, the bitmap is
+     cached per frame generation and released on every RT recreate), and without a frame the
+     tile shows the black "Fullscreen app" fallback with the app icon centred.
+   - SIMD: the feather ramp of the GDI spotlight — the one CPU-bound pixel loop in the
+     program (up to ~125 passes/s while the circle follows) — is hand-vectorized in SSE2 on
+     x86/x64: four pixels per pass, |dx| squares through _mm_mul_epu32 and one 64-bit exact
+     multiply, bit-identical to the scalar body. No CPUID dispatch and no per-arch fork: SSE2
+     is the architectural baseline of x86 and x64 alike; ARM64 compiles the same plain C and
+     the compiler emits NEON on its own.
+   - AVX stays out on purpose (documented in the Release|x64 vcxproj comment): a flat
+     /arch:AVX image refuses to start on pre-2011 x64 CPUs and on VMs without AVX passthrough,
+     while the vector loop already saturates that path's memory bandwidth; ARM64 has no AVX —
+     NEON is the baseline and is used automatically.
+   - Leak/robustness sweep: FreeFontsPens deletes each font and pen on its own guard (a
+     failed MkFont used to strand the rest on the next rebuild); the D2D overlay state
+     releases the fullscreen-frame bitmap on every render-target recreate path; the DComp
+     target is released before its window is destroyed; FmmTotalBytes counts only GDI
+     textures, so the budget logic stays honest on the D2D path.
+   - No packer: UPX is gone from _DoIt.bat, the CI workflow (no download, no pack step — the
+     built EXEs are staged straight into the ZIP) and every document.
+   Build 3.04: the D2D spotlight carves for real; 4TabD2D.cpp compiles clean again.
+   - 4TabD2D.cpp had four compile errors (invented D2D1_FACTORY_VERSION_2_0/2_1 factory
+     "versions", a D2D1_SIZE_F written into the radial gradient's origin-offset slot with the
+     radii left at 0 and 1, and the nonexistent D2D1_GAMMA_2): the factory now requests its
+     version the way the API actually works — D2D1CreateFactory(..., __uuidof(ID2D1Factory1),
+     ...) with a 1.0-IID retry for old d2d1.dll — and the brush properties and the gamma are
+     fixed (D2D1_GAMMA_2_2).
+   - The spotlight also rendered inverted: dim rectangle first, gradient ellipse on top, and
+     SourceOver only ever adds darkness, so the hole stayed dimmed and the ring looked darker
+     than the rest. ONE FillRectangle with the radial gradient now does the whole carve, and
+     the five stops sit at (r + f·x)/(r+f) on the carve's own curve instead of 0..1: CLAMP
+     keeps the hole transparent and the dim constant beyond r+f — the same pixels FmmFillDim
+     + FmmCarve produce on the GDI path (FmmUpdate's "the gradient does the whole carve"
+     comment is finally true). The solid-dim brush and its cache became dead code and are
+     gone.
+   - The D2D virtual-desktop tag used a hardcoded English "Desktop %d"; the tile descriptor
+     now carries the label pre-formatted with the same translated string the GDI paint uses.
+   Build 3.05: the DirectComposition spotlight actually tracks the cursor; D2D audit.
+   - FindMyMouse on the D2D path froze after the first frame and laid the dim in the wrong
+     place. Two independent protocol violations against IDCompositionSurface::BeginDraw in
+     FmmD2dRender, both fixed:
+     * The context BeginDraw returns is ALREADY inside its draw session — the API forbids
+       calling its own BeginDraw/EndDraw, and 3.04 called EndDraw on it before the surface's
+       EndDraw. The doc is explicit about the result: until the surface's EndDraw succeeds,
+       "the surface continues to display the contents it had prior to BeginDraw" — every
+       update after the first was dropped, so the circle never moved. Only the surface's
+       EndDraw closes the session now.
+     * The gradient brush sat at raw (cx, cy) while the update rect must be painted AT the
+       offset BeginDraw reports — which the docs warn "is not necessarily the same as the
+       top-left corner of the requested update rectangle" and which can even be non-(0,0)
+       for a full-surface update. The hole therefore drifted by (offset − rect origin) the
+       moment the follow ticks started. The brush now rides the same anchor as the fill
+       rectangle: when the offset matches the request the translation is exactly (cx, cy),
+       and when dcomp.dll shifts the anchor the spotlight stays under the cursor.
+   - A lost D3D device (TDR, driver update, RDP) used to freeze the spotlight for the rest
+     of the activation: every BeginDraw failed and nothing fell back. FmmUpdate/FmmShow now
+     count consecutive frames that failed to land — three in a row rebuild the running
+     spotlight on the layered path immediately (the monitors' targets freed before the
+     device chain, FmmFree's exact order) and the session stays on GDI from then on, like
+     every other one-shot fallback.
+   - BeginDraw's contract ("the application must update every pixel... failing to update
+     every pixel leads to undefined behavior") was unmet when the gradient brush failed to
+     build: the locked region kept garbage. The fallback now Clears the update rect to the
+     plain dim — degraded, never corrupt.
+   - Memory: the D2D host windows now carry WS_EX_NOREDIRECTIONBITMAP. The window is never
+     GDI-painted, so DWM's monitor-sized redirection surface (8 MB at 1440p, 33 MB per 4K
+     monitor, held for the lifetime of the hidden window) is simply not allocated anymore.
+     The path is Win8+ already (ID2D1Factory1 + dcomp.dll), so nothing older regresses.
+   - Full D2D audit, rest of the path: the panel renderer's teardowns (device-lost, RT
+     recreate, overlay release, shutdown) release brushes, fonts, icon bitmaps and the
+     fullscreen bitmap correctly and stay as they are; the icon LRU releases its bitmaps on
+     RT switch and evicts at 96 entries; FmmD2dWarm's failure paths release the factory on
+     every exit; FmmFree and WM_DESTROY release targets-then-chain in the right order; the
+     spotlight surfaces are dropped at hide followed by a commit, so nothing stays resident
+     while idle.
+   Build 3.06: the FindMyMouse D2D branch never recorded the monitor rect (FmmEnsure's D2D
+     path skipped FmmAllocMon), so every D2D session opened with m->rc empty — the misplaced
+     layer and the dead hole; the language-change combos lost their keyboard window (the Alt
+     repair now injects the moment the hook swallows the up, and the FG-granting Alt tap is
+     vetoed while Shift/Ctrl is held); handle accounting on the FmmEnsure failure paths.
+   Build 3.07: the D2D spotlight's trails and wrong-shade backdrop were one word — SourceOver
+     (the carve composites instead of writing; now D2D1_PRIMITIVE_BLEND_COPY + aliased, the
+     fill rect integer-aligned); the feather ramp is the GDI quadratic at 65 GAMMA_1_0 stops
+     and r-independent, so the zoom no longer rebuilds the brush 125 times a second; the
+     surface protocol lost its premature Commits and its partial first BeginDraw; tracking
+     state only advances when a pass lands.
+   Build 3.08: the prewarn (ALT-down pre-paint) can no longer deliver a first frame the show
+     would not have painted, and both pipelines got the remaining cheap wins.
+   - The per-monitor filter can never widen again: FilterList clamped a stale g_iActiveMon to
+     monitor 0. The old fallback (index >= count) dropped the restriction entirely, so one
+     out-of-range rebuild listed every monitor's windows — the "all windows on the first open"
+     report. Restricting to monitor 0 is always the conservative side of the same mistake.
+   - The pre-paint's fingerprint (PaintHash) now covers g_iActiveMon, g_cMon and g_cWin: the
+     ALT-down pre-paint and the show resolve the active monitor independently, and a topology
+     change or a fresh snapshot re-filters the set without moving any stamped tile. Both
+     call sites share one helper (ActiveMonitorIndex), so the two monitor decisions cannot
+     drift the way two hand-copied loops can.
+   - The pre-painted frame now stands in for a show for 10 s instead of 2: with the
+     fingerprint complete (monitor + snapshot folded in above), a long TTL is safe, and the
+     common "wrong window, one more Tab" flow stops paying a full chrome repaint every time.
+     TM_PREPAINT still returns the surfaces at 20 s, so the frame is always younger than the
+     surfaces that hold it.
+   - The D2D factories drop 5 s after a hide (TM_D2DFREE) instead of inside it: the repeat
+     chords the prewarn's ≤1 Hz throttle misses re-create them off the show path; idle RSS
+     still settles when no chord comes back. ShowSwitcher, PrePaintIdle and WarmUp cancel
+     the timer the moment a paint is about to happen.
+   - OverlayProc's WM_PAINT on the D2D path repaints only the invalid band (the same
+     dirty-region discipline GDI's RenderDirty has always had) instead of Clear + full chrome
+     on every stray invalidation; the one-shot D2D→GDI fallback there rebuilds the whole
+     panel, because the clipped pass painted nothing.
+   - A relayout that lands the very same tile rects keeps the cached clip regions
+     (TileRgnsRebuild compares against the rects they were built for) instead of a
+     DeleteObject + CreateRoundRectRgn pair per tile per relayout.
+   - The hidden backdrop's erase is only repainted when the geometry or the theme actually
+     changed (g_themeEpoch decides): the same unchanged-geometry persistence the second
+     present after SetWindowPos already trusts, now applied to the fill that backs the
+     panel's transparent gaps.
+   Build 3.08b: maintenance sweep — no behaviour change except where noted.
+   - TrPair.eng grew to 224 chars: LangReload copied catalogue keys with a hardcoded 128,
+     the four longest preference-tooltip keys (Frame cache / Shake / Virtual desktops /
+     Panel anchor, 160-191 chars) were truncated at load and Tr() then never matched them
+     again — those four tooltips silently stayed English in all ten languages. The copy
+     sizes now ride the struct.
+   - The shipped 4Tab.ini is back in sync with the code defaults (it had drifted into a
+     personal config again: StartWithWindows/FindMyMouse/FullscreenFrames/UseDirect2D on,
+     SelectOnHover/ReplaceWinTab/FindShake/VirtualDesktops flipped, a stale LastUpdateCheck
+     and no FmmRadius), back to UTF-16LE + BOM + LF.
+   - The manifest's assembly version said 3.07 while the build is 3.08 — aligned.
+   - QueryPerformanceFrequency runs before the raw-input sinks are registered: a WM_INPUT
+     delivered in between used to threshold on QPF == 0 and run the FMM track tick on every
+     raw mouse event.
+   - Unification: FillD2dTheme (three hand-copied theme blocks), MakeSearchLabel (four
+     hand-copied "Search: …" formats), WinIndexByHwnd (two hand-copied cache scans in
+     CollectStep), FmmUpdate's one shared clip computation (the D2D and GDI branches copied
+     it, and the write-only local RECT is gone), PresentOverlay removed (BltOverlay is the
+     present). The D2D tile descriptors live in one static array instead of a ~190 KB stack
+     array per paint call.
+   - UpdateThumbs sends DWM no call when a repeat pass moved nothing: HideThumbs empties the
+     parked destination rect, so the first pass after a show restores visibility and the old
+     per-tile-per-pass VISIBLE touch is gone.
+   - Dead weight removed: the stdio.h include in 4TabD2D.cpp (nothing from stdio) and the
+     ole32.lib pragma in 4TabUpdate.cpp (the module makes no COM calls; 4Tab.cpp links it).
+   Build 3.08c: user-reported fixes — Apply, keyboard, the D2D memory growth.
+   - Preferences' Apply really applies now: the open panel rebuilt itself only for the
+     desktops/anchor pair, so every other change waited for the next Alt+Tab. PrefsApplyLive
+     (theme → slot set → tile set → layout) runs for Apply AND for Cancel's rollback, and
+     Cancel persists its rollback too — Apply had already written the INI, so backing out
+     used to resurrect the applied values on the next start.
+   - Verified: every MessageBox-class dialog is TaskDialogIndirect with
+     TDF_ALLOW_DIALOG_CANCELLATION (ESC closes it with the single OK button); the code base
+     has no MessageBoxW calls at all.
+   - Keyboard: a plain Tab in any app paid six to eight syscalls in the LL hook (async Alt
+     state + a foreground query + two Win keys). The async-Alt revive is now gated on
+     g_hkAteUp — only live while a swallowed commit is being balanced — and the Win+Tab
+     branch tests the Win keys before the foreground query, so a plain Tab costs next to
+     nothing. KeyChar no longer resolves the foreground thread per keystroke when the show
+     already captured the layout. AltGr (Ctrl+RAlt) is no longer mistaken for a real Ctrl:
+     AltGr characters reach the search, and AltGr+digit types instead of jumping.
+   - The 14→16 MB private-bytes climb over an hour: the D2D factories (and with them
+     DWrite's font caches) were dropped five seconds after every hide and rebuilt on the
+     next show — a full D2D stack create/release cycle per use. The factories stay warm now
+     (only the per-overlay RTs/fonts/brushes/icon bitmaps still drop at hide, which is what
+     keeps idle RSS low), and the icon LRU is per-RT: the old single global "current RT" key
+     made the two overlays thrash each other on multimon, recreating every icon bitmap
+     (DrawIconEx + CreateDIBSection + CreateBitmap per tile) on every paint pass.
+   - C++23: Settings' defaults ride the struct as default member initializers — the
+     17-field positional aggregate at g_cfg (one wrong index from flipped defaults) is gone.
+     The code stays C-style Win32 on purpose: no STL containers, no exceptions, no
+     std::format — the project's own rule.
+   - Tr() carries a one-entry cache (LangReload clears it): the paint loops asked for the
+     same few keys per frame and paid up to 98 lstrcmpW each time.
+   - BuildOverlaySlots() unifies the three hand-written overlay slot loops (show, pre-paint
+     and the new live-apply) that had already started to drift.
+   Build 3.09: compile fixes for the 3.08c round, a performance pass, and the D2D/GDI
+   parity audit.
+   - C7626: MSVC rejects default member initializers inside an unnamed class used in a
+     typedef name — Settings carries a tag now; the initializers were fine all along.
+   - C3861: BuildOverlaySlots called PrepareBackdrop before its definition; the missing
+     forward declaration is in place, and the verification battery gained a use-before-
+     declaration checker so this error class cannot come back silently.
+   - D2D parity (audited feature by feature against the GDI paint: selection ring, tile
+     fill, thumbnail frame, fullscreen fallback frame/label/icon, close hover, glyphs,
+     number, title, VD tag, search band — all match): the EMPTY session did not. The band
+     was never drawn with zero tiles (GDI draws it whenever a filter is active), and the
+     "No windows match" message centred over the whole panel instead of below the band.
+     D2dRenderPanel now takes the band label and the empty message separately.
+   - D2D optimization: D2dFillTiles zeroed every ~800-byte tile descriptor before filling
+     it (~190 KB of memset traffic per full paint on a 256-window session); every field a
+     paint reads is written under the same guard its reader uses, so only the label and
+     fullscreen fields get explicit small resets now.
+   - Show path: PaintHit caches the fingerprint it folds on a miss and the PaintStamp that
+     follows reuses it — one tile fold per show instead of two.
+   - Known accepted deviation: the thumbnail hairline's corner pixels may paint ~1 dp
+     outside the tile's rounded corner on the D2D path (GDI clips them with the region);
+     everything inside the inset area is verified inside the rounded shape, and a geometry
+     mask per tile to clip one hairline corner would cost more than the deviation shows.
+   - Version 3.09 across 4Tab.h (APP_VERSION), the manifest and the VERSIONINFO block.
+   Build 3.10: the full code audit (every file, every function), the user's checklist —
+   errors, dead code, dead variables, unused code, simplification, leaks, per-arch
+   performance and perceived responsiveness.
+   - The audit battery came out CLEAN on the dead-code side: no write-only variable (the
+     sweep's g_fmmBrDim hit is a false positive — it is read as the FMM brush cache key
+     in 4TabD2D.cpp), no unused parameter, no unreferenced static, no unreferenced define
+     beyond include guards, no new leak (the three DC-creates the leak scanner flags are
+     the intentional backbuffer/FMM caches, released by their owners). 4TabUpdate.cpp was
+     re-walked handle by handle and buffer by buffer: clean.
+   - ShowSwitcher's four early-outs (no monitors / no windows / no slot / quick tap) reset
+     the hook's view but left the chord ledger loaded; they call SessionEnd() now, so the
+     consumed Tabs are always balanced exactly once.
+   - HitTest (every WM_MOUSEMOVE / wheel / click) scaled the header metric per call; it
+     reads the overlay's cached per-dpi metric now.
+   - The D2D icon cache evicted FIFO (the comment said LRU): on multimon two overlays x
+     two sizes per icon outgrew the 96 entries and the tiles the user was looking at were
+     the ones being recreated. A hit now rides its entry to the end — a true LRU for one
+     3 KB memmove, still an order below the DrawIconEx+CreateBitmap it avoids.
+   - AboutProc's LOGFONTW was uninitialized when GetObjectW failed; zero-initialized.
+   - Version 3.10 across 4Tab.h (APP_VERSION), the manifest and the VERSIONINFO block.
+   Build 3.11: the stable-release qualification pass — the keyboard / Alt+Tab session core,
+   Find My Mouse and the gamepad block read end to end, plus tray, prefs, search, startup.
+   - The keyboard core (LLKeyboardProc, AltWatchdog, the chord ledger, RepairAltState,
+     SessionEnd/SessionQuarantine, the four commit paths) came out clean: the Alt-up commit,
+     the swallowed-up gate, the 3.08c sticky/AltGr refinements and the watchdog's
+     hook-reinstall all hold; no change needed.
+   - Gamepad shoulder-button page jumps wrapped with C's signed remainder: with fewer tiles
+     than a jump (e.g. 5 tiles, jump 8, LB from tile 0) the index went negative and CLEARED
+     the selection instead of landing where the wrap should place it. Normalized explicitly.
+   - GamepadNav's hidden-panel branch was unreachable (both callers — GamepadInput and the
+     TM_GAMEPAD repeat — run only while the panel is visible, and the hidden case is
+     handled in GamepadInput itself); removed.
+   - Find My Mouse re-walked (FmmUpdate's restore-union, FmmShow's pre-show carve, FmmHide's
+     warm restore band, FmmKey's clean double-Ctrl, the raw-input dedup, the shake detector's
+     stroke streaming): the 3.06/3.07 fixes hold, the hide restore exactly matches the state
+     the screen shows; no change needed.
+   - wWinMain, tray icon lifecycle (both icons freed on remove), the WM_APP_SEARCH fast path
+     and RawInputMsg's 512-byte report buffer re-verified: clean.
+   - Version 3.11 across 4Tab.h (APP_VERSION), the manifest and the VERSIONINFO block.
+   Build 3.12: regressions since 3.07.
+   - Tr()'s cache matched by pointer: every dialog control after the first got its text.
+   - 3.13: the panel's D2D target is software (no GPU driver in the process); 3.12's idle
+     release of the factories is gone (rebuilding them stalled the keyboard hook's thread).
+   - Show-on-all-monitors could leave secondary panels unpainted; Cancel now switches the
+     renderer back; Apply re-translates the dialog; RC FILEVERSION matched APP_VERSION.
 */
 
 
@@ -363,6 +667,10 @@ typedef LONG NTSTATUS;               /* hidpi.h needs it; WIN32_LEAN_AND_MEAN le
 #include <hidusage.h>                /* gamepad usages (HID_USAGE_PAGE_GENERIC, HATSWITCH) */
 #include <hidpi.h>                   /* HidP_*: parse raw gamepad reports without vendor SDKs */
 #include <malloc.h>                  /* _aligned_malloc/_aligned_realloc: the grown window cache */
+#if defined(_M_IX86) || defined(_M_X64)
+#include <emmintrin.h>               /* SSE2: the feather ramp's 4-pixel vector fill (baseline on
+                                          x86 and x64 alike; ARM64 compiles the plain-C body) */
+#endif
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "winmm.lib")
@@ -398,9 +706,12 @@ typedef LONG NTSTATUS;               /* hidpi.h needs it; WIN32_LEAN_AND_MEAN le
    - all architectures: Sc() replaces the MulDiv library call with bounded 32-bit math, the
      flags shared with the keyboard hook go through volatile/Interlocked accesses, and no struct
      is packed in a way that would create unaligned 64-bit accesses.
-   - The toolset covers the rest: /O2 + /GL + /LTCG per platform in the vcxproj, SSE2 baseline
-     on x86, native load/store pairing on ARM64. Hand-written SIMD would not help: the pixel
-     work lives in DWM and GDI, not in this code. */
+   - SIMD: the one CPU-bound pixel loop is the Find My Mouse feather ramp, and it is hand-
+     vectorized in SSE2 on x86/x64 (the baseline of both, so every CPU runs it) while ARM64
+     compiles the plain-C body the compiler turns into NEON. The toolset covers the rest:
+     /O2 + /GL + /LTCG per platform, SSE2 baseline on x86. There is no /arch:AVX: see the
+     Release|x64 comment in 4Tab.vcxproj — an AVX image would refuse to start on pre-2011
+     x64 CPUs, and nothing here is worth that trade. */
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
 #define CACHEALIGN __declspec(align(64))
 #else
@@ -415,13 +726,19 @@ typedef LONG NTSTATUS;               /* hidpi.h needs it; WIN32_LEAN_AND_MEAN le
 #define TM_DISPDEB      6                  /* display-change burst: one relayout once it settles */
 #define TM_SHAKEARM     7                  /* arms/disarms the shake detector from input-idle polls */
 #define TM_GAMEPAD      8                  /* stick / D-pad auto-repeat while the panel is open */
+#define TM_PREPAINT     9                  /* one-shot: the ALT-down pre-paint's surfaces idle out */
+#define PREPAINT_TTL_MS  10000             /* a pre-painted frame may stand in for a show this long
+                                              (the fingerprint covers every paint input now, so a
+                                              long TTL is safe: the 2 s limit predates the monitor/
+                                              snapshot folding and cost a full repaint on the
+                                              "wrong window, one more Tab" flow every time) */
+#define PREPAINT_IDLE_MS 20000             /* Tab never came: the pre-paint surfaces idle out this long */
 #define WATCHDOG_MS     500                /* hook-thread watchdog: Alt state check interval */
 #define HOOK_BUDGET_MS  200                /* everything on the hook's thread parks it at most this
                                               long: since Windows 7 a LL callback over
                                               LowLevelHooksTimeout is silently removed, and joins
                                               on the hook thread count too (the PowerToys rule) */
 #define KEY_COLOR       RGB(255, 0, 255)   /* transparent colour of the front window */
-#define RING_INFLATE(dpi) (Sc(RING_GAP_D + RING_DARK_D + RING_W_D, dpi) + 3)  /* tile clear-out margin */
 #define COLLECT_BUDGET_MS 150              /* collector-thread budget per pass (ms) */
 #define TITLE_TIMEOUT_MS  40               /* collector: WM_GETTEXT timeout per window (ms) */
 #define ICON_TIMEOUT_MS   10               /* collector: WM_GETICON timeout per attempt (ms) */
@@ -447,7 +764,7 @@ typedef HRESULT (WINAPI *PFN_GetDpiForMon)(HMONITOR, UINT, UINT*, UINT*);   /* s
 static PFN_GetDpiForMon pGetDpiMon;
 static HMODULE g_hShcore;                 /* LoadLibraryEx of shcore.dll — FreeLibrary on exit */
 
-typedef struct { int cw, ch, cols, rows, pw, ph, ox, oy; } Layout;
+typedef struct { int cw, ch, cols, rows, pw, ph, ox, oy, gap; } Layout;
 
 /* ---- OS-version compatibility (the binaries run from Windows Vista SP2 up) ----
    The load-time import set must stay free of anything newer than Vista; every later API is
@@ -513,7 +830,20 @@ typedef struct {
     HFONT fTitle, fSmall, fSearch, fGlyph; int fontDpi;
     HPEN penAccent, penDark;            /* cached selection ring, rebuilt with the theme */
     int penEpoch;
+    int eraseEpoch;                     /* theme epoch the backdrop erase was painted for */
     HWND hTip; int tipTools;            /* one tooltip tool per tile, text via TTN_GETDISPINFO */
+    /* per-dpi paint metrics (Build 3.02): one Sc() per metric per DPI change, never per tile
+       per paint — PaintTile, RepaintTiles and UpdateThumbs read them straight away */
+    int mDpi;
+    int mHdr, mR, mIc, mIns, mGap, mDk, mRw, mTag, mFb, mIconX, mTextX, mNumW, mNumGap, mRingInf;
+    /* per-tile rounded clip regions, built once per layout (TileRgnsRebuild) instead of
+       CreateRoundRectRgn + DeleteObject churn per painted tile */
+    HRGN rgn[MAX_WINDOWS];
+    RECT rgnTr[MAX_WINDOWS];            /* the rects the regions were built for: a relayout that
+                                           lands the same rects keeps the regions */
+    int  rgnN;
+    /* Direct2D (optional, g_cfg.useD2D): opaque state owned by 4TabD2D.cpp */
+    D2dOverlayState d2d;
 } Overlay;
 
 typedef struct {
@@ -536,7 +866,7 @@ static HINSTANCE g_hInst;
 static HWND      g_hMsgWnd;
 static DWORD     g_dwPid;               /* our own process id, read once: CanBeTile runs for every window */
 static int       g_fmmUser;             /* Find My Mouse spotlight radius, 96-dpi px (FmmRadius; 0 = default) */
-static Settings  g_cfg = { 0, 1, 1, 0, 0, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, L"" };
+static Settings  g_cfg;                           /* defaults ride the struct (3.08c); the INI overrides */
 static WCHAR     g_szIniPath[MAX_PATH], g_szExeDir[MAX_PATH];
 static NOTIFYICONDATAW g_nid;
 static HICON     g_hIconNrm, g_hIconGray;   /* tray icon and its desaturated paused twin */
@@ -628,6 +958,13 @@ static WCHAR     g_szSearch[MAX_SEARCH];
 static POINT     g_ptMouse;
 static Theme     g_th;
 static int       g_themeEpoch;          /* bumped by BuildTheme: pens tied to the epoch */
+/* ---- ALT-down pre-paint stamp (Build 3.02) ----
+   After a full chrome paint (pre-paint or show) the fingerprint of every input the frame
+   depends on is stored here; a later layout whose fingerprint still matches skips its paint.
+   All fields are UI-thread only (both writers run on the message pump). */
+static ULONGLONG g_preHash;             /* PaintHash() of the frame currently held by the DIBs */
+static DWORD     g_preTick;             /* when that frame was painted (PREPAINT_TTL_MS window) */
+static BYTE      g_preValid;            /* a stamped frame is standing by at all */
 static int       g_sysLight, g_sysHc, g_sysCp;   /* the system theme BuildTheme saw: a change is detected at every show */
 static COLORREF  g_sysAcc1, g_sysAcc2;
 static HBRUSH    g_brKey;
@@ -635,6 +972,12 @@ static int       g_pressP = -1, g_pressX;
 static int       g_themeDirty = 1;      /* rebuild the theme at the next show */
 static int       g_bAltShown;           /* panel was opened by the Alt+Tab hotkey */
 static HWND      g_hFgAtShow;           /* foreground window when the tray opened the panel */
+static HKL       g_hklShow;             /* Build 3.06: the foreground thread's keyboard layout when the
+                                           panel opened. With the panel up, the foreground window is
+                                           ours, so KeyChar must not ask OUR thread for the layout:
+                                           Windows layouts are per-thread, and the search box would
+                                           silently map characters with a different alphabet than the
+                                           one the user was typing in. Captured at show, reset at hide. */
 
 /* ---- live session + fullscreen (Build 2.00) ----
    The visible session is reconciled in place from three sources: a ~256 ms poll on the message
@@ -647,11 +990,15 @@ static HWND      g_hFgAtShow;           /* foreground window when the tray opene
 static BYTE      g_monModeDiff[MAX_MONITORS];   /* monitor currently in a foreign (fullscreen) mode */
 static UINT      g_pollTicks;                   /* 60 Hz poll counter → ~256 ms session cadence */
 static volatile LONG g_reconQ;                   /* a WM_APP_RECONCILE is already queued */
+static volatile LONG g_prePaintQ;                /* a WM_APP_PREPAINT is already queued */
 static HWINEVENTHOOK g_hWinEvtD, g_hWinEvtN;     /* destroy / name-change watchers, registered while visible */
 static WinIdent  g_pressId;                     /* the pressed tile's window: actions bind to identity */
 static WinIdent  g_fsReq;                       /* UI → collector: capture this fullscreen foreground */
 static WinIdent  g_fsId;                        /* identity of the cached frame */
 static HBITMAP   g_fsHbm;                       /* the frame itself: a small 32-bpp DIB section */
+static void*     g_fsBits;                      /* its DIB bits (D2D path reads them under g_csWin) */
+static UINT      g_fsGen;                       /* bumped whenever the frame is recaptured or dropped:
+                                                   the D2D tile's bitmap cache keys on it */
 static int       g_fsW, g_fsH;
 #define FS_FRAME_MAX_W  480                     /* cached frame width cap: ≈ 500 KB of resident memory */
 
@@ -663,7 +1010,7 @@ static volatile LONG g_bShuttingDown;
 static volatile LONG g_colGen = 1;      /* bumped at every show: titles fetched under an older generation are refreshed */
 
 static TrPair    g_tr[MAX_TR];
-static int       g_cTr;
+static int       g_cTr, g_iTrHit;                 /* entries loaded; Tr()'s last hit */
 
 /* state shared with the keyboard hook (read from the LL callback, written from UI) */
 static volatile LONG g_hkActive, g_hkSearch, g_hkMenu, g_hkAlt, g_hkAteUp;
@@ -707,9 +1054,12 @@ static INT_PTR CALLBACK AboutProc(HWND, UINT, WPARAM, LPARAM);
 static INT_PTR CALLBACK PrefsProc(HWND, UINT, WPARAM, LPARAM);
 static void HideSwitcher(int doSwitch);
 static void RelayoutAll(void);
+static void BuildOverlaySlots(int withBackdrop);   /* create + map the overlay slots the filter wants */
+static void PrepareBackdrop(Overlay* o);           /* per-show backdrop tweaks (the helper calls it) */
 static void ShowSwitcher(int dir, int how);
 static void RenderFull(const Overlay* o);
 static void FsFrameCapture(void);                 /* collector's fullscreen frame step */
+static int  FsFrameBits(const WinInfo* w, const void** bits, int* fw, int* fh);
 static HBITMAP DibAcquire(int w, int h, void** bits);   /* shared 32-bpp DIB pool (Build 2.05) */
 static void DibRelease(HBITMAP hbm);
 static void DibDiscard(HBITMAP hbm);
@@ -718,12 +1068,31 @@ static void EnsureWinCap(int n);                  /* window cache grows to the r
 static void FreeWinCache(void);
 static void ClearThumbs(WinInfo* w);
 static int  TaskbarEdgeFor(int m);                /* which edge of a monitor hosts its taskbar */
+static int  ActiveMonitorIndex(void);             /* cursor/foreground monitor: pre-paint and show share it */
 static void MouseHookUpdate(void);                /* one WH_MOUSE_LL for FMM tracking + shake */
 static void ShakeMove(const MSLLHOOKSTRUCT* m);   /* shake detector: one observed move tick */
 static void ShakeArmTick(void);                   /* arm the shake detector on input silence */
 static void ShakeReset(void);
 static void ShakeTimerSync(void);                 /* run the idle poll only while the shake feature can fire */
 static int  TileVdTag(const WinInfo* w);          /* does this tile carry the "Desktop N" strip */
+static HICON TileIcon(const WinInfo* w);
+static LPCWSTR TileTitle(const WinInfo* w);
+static void PaintTile(const Overlay* o, int j, int clear);
+static void PaintChromeFull(Overlay* o);
+static void PaintChromeDirty(Overlay* o, const int* ps, int n, const RECT* uni, const WCHAR* searchLabel);
+static void RepaintTiles(const int* ps, int n);   /* repaint tile positions, one blit per overlay */
+static void OverlayMetrics(Overlay* o);           /* per-dpi paint metrics, cached on the overlay */
+static void LayoutCompute(Overlay* o);             /* pure half of a relayout (show + pre-paint share it) */
+static void TileRgnsFree(Overlay* o);
+static void FillD2dTheme(D2dTheme* th);            /* copy the Theme into the D2d paint descriptor */
+static LPCWSTR MakeSearchLabel(WCHAR* buf);        /* "Search: …" band text, NULL when empty */
+static int  WinIndexByHwnd(HWND h);                /* cache index of an HWND (caller holds g_csWin) */
+static ULONGLONG PaintHash(void);                  /* fingerprint of everything a chrome paint depends on */
+static void PaintStamp(void);                      /* remember the fingerprint after a full chrome paint */
+static int  PaintHit(void);                        /* the pre-painted frame already holds this exact state */
+static int  TabQueued(void);                       /* a WM_APP_HOTKEY (Tab) is already in this queue */
+static void PrePaintIdle(void);                    /* ALT-down: paint the chrome off-screen while Alt travels */
+static void RequestPrePaint(void);                 /* coalesced re-paint after the collector's burst */
 static void GamepadRegister(void);                /* RawInput sink on the message window */
 static void GamepadShutdown(void);
 static void GamepadInput(const RAWINPUT* ri);     /* WM_INPUT: HID report → panel actions */
@@ -817,17 +1186,22 @@ static void LangReload(void)
         WCHAR* eq = wcschr(p, L'=');
         if (!eq || eq == p) continue;
         *eq = 0;
-        lstrcpynW(g_tr[g_cTr].eng, p, 128);
-        lstrcpynW(g_tr[g_cTr].tr, eq + 1, 256);
+        /* the sizes ride the struct (3.08b): a hardcoded 128 here used to truncate the four
+           160-191-char tooltip keys at load, and Tr() then never matched them again */
+        lstrcpynW(g_tr[g_cTr].eng, p, (int)(sizeof g_tr[g_cTr].eng / sizeof(WCHAR)));
+        lstrcpynW(g_tr[g_cTr].tr, eq + 1, (int)(sizeof g_tr[g_cTr].tr / sizeof(WCHAR)));
         g_cTr++;
     }
 }
 
 static LPCWSTR Tr(LPCWSTR eng)
 {
+    /* one-entry fast path for the keys the paint loops repeat. The hit is validated by CONTENT,
+       never by pointer: LangDialog passes the same stack buffer for every control. */
     int i;
+    if (g_iTrHit < g_cTr && !lstrcmpW(g_tr[g_iTrHit].eng, eng)) return g_tr[g_iTrHit].tr;
     for (i = 0; i < g_cTr; i++)
-        if (!lstrcmpW(g_tr[i].eng, eng)) return g_tr[i].tr;
+        if (!lstrcmpW(g_tr[i].eng, eng)) { g_iTrHit = i; return g_tr[i].tr; }
     return eng;
 }
 
@@ -844,6 +1218,21 @@ static void LangDialog(HWND hDlg)
         LPCWSTR tr = Tr(t);
         if (tr != t) SetWindowTextW(hDlg, tr);
     }
+}
+
+/* puts the English keys back on a translated dialog, so Apply can switch from one language to
+   another without reopening it (call with the OLD catalogue still loaded) */
+static void LangRevert(HWND hDlg)
+{
+    WCHAR t[256];
+    HWND c = hDlg;
+    int i;
+    do {
+        if (GetWindowTextW(c, t, 256) > 0)
+            for (i = 0; i < g_cTr; i++)
+                if (!lstrcmpW(g_tr[i].tr, t)) { SetWindowTextW(c, g_tr[i].eng); break; }
+        c = c == hDlg ? GetWindow(hDlg, GW_CHILD) : GetWindow(c, GW_HWNDNEXT);
+    } while (c);
 }
 
 /* ---- settings ---- */
@@ -895,6 +1284,7 @@ static void LoadSettings(void)
     g_cfg.findShake         = IniInt(L"FindShake", 1, 1);          /* PowerToys' other activation: shake the mouse */
     g_cfg.vdMode            = IniInt(L"VirtualDesktops", 0, 1);    /* 0 = current desktop only, like Windows 11's Alt+Tab */
     g_cfg.panelAnchor       = IniInt(L"PanelAnchor", 0, 1);        /* 1 = pin the panel opposite the taskbar */
+    g_cfg.useD2D            = IniInt(L"UseDirect2D", 0, 1);         /* experimental D2D chrome */
     g_fmmUser               = IniInt(L"FmmRadius", 0, 600);        /* 0 = PowerToys' default spotlight size */
     GetPrivateProfileStringW(L"Settings", L"Language", L"auto", g_cfg.lang, 16, g_szIniPath);
 }
@@ -917,6 +1307,7 @@ static void SaveSettings(void)
     WINT(L"FindShake",         g_cfg.findShake);
     WINT(L"VirtualDesktops",   g_cfg.vdMode);
     WINT(L"PanelAnchor",       g_cfg.panelAnchor);
+    WINT(L"UseDirect2D",       g_cfg.useD2D);
 #undef WINT
     WritePrivateProfileStringW(L"Settings", L"Language", g_cfg.lang[0] ? g_cfg.lang : L"auto", g_szIniPath);
 }
@@ -1273,6 +1664,19 @@ static HMONITOR MonitorFromForeground(void)
     return m ? m : MonitorFromCursor();
 }
 
+/* the monitor the chord answers to: the cursor's (default) or the foreground window's.
+   Message-free — the ALT-down pre-paint and the show both call it, so the monitor the
+   pre-paint filtered for and the monitor the show filters for can never drift apart.
+   An answer that matches no enumerated monitor resolves to index 0 (the enumeration is
+   the truth; a foreign handle can never win an index). */
+static int ActiveMonitorIndex(void)
+{
+    HMONITOR act = g_cfg.activeIsCursor ? MonitorFromCursor() : MonitorFromForeground();
+    int m;
+    for (m = 0; m < g_cMon; m++) if (g_mons[m].hMon == act) return m;
+    return 0;
+}
+
 /* The monitor a window belongs to. MonitorFromWindow answers the frame's current position,
    which for a minimized window is the parked spot at (-32000,-32000) — the wrong monitor, so
    the per-monitor filter used to drop whole groups of real windows ("no windows on this
@@ -1362,21 +1766,21 @@ static HICON GetWinIcon(HWND h, int* pTimedOut)
     static HICON stock;
     const WPARAM* o = g_bBigIcons ? bigFirst : smallFirst;
     DWORD_PTR r = 0;
-    int i, anyOk = 0;
+    int i;
     if (pTimedOut) *pTimedOut = 0;
     if (!stock) stock = LoadIconW(NULL, IDI_APPLICATION);
     for (i = 0; i < 3; i++) {
-        if (SendMessageTimeoutW(h, WM_GETICON, o[i], 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, ICON_TIMEOUT_MS, &r) && r) {
-            anyOk = 1;
-            return (HICON)r;
-        }
+        if (SendMessageTimeoutW(h, WM_GETICON, o[i], 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, ICON_TIMEOUT_MS, &r) && r)
+            return (HICON)r;                     /* every success path returns here */
         if (i == 0) {
             HICON cls = ClassIconOf(h, g_bBigIcons);
             if (cls && cls != stock)
                 return cls;                           /* solid class fallback: not a blank timeout */
         }
     }
-    if (pTimedOut) *pTimedOut = anyOk ? 0 : 1;
+    /* reached only when all three WM_GETICON attempts failed: only a class/stock fallback
+       remains, so the caller learns it was a blank timeout (AltTabio #81) */
+    if (pTimedOut) *pTimedOut = 1;
     return ClassIconOf(h, g_bBigIcons);
 }
 
@@ -1398,13 +1802,13 @@ static BOOL GetWindowAumid(HWND h, WCHAR* aumid, int cch)
     HWND core;
     DWORD pid = 0;
     aumid[0] = 0;
-    if (pSHGetPropStore && SUCCEEDED(pSHGetPropStore(h, &IID_IPropertyStore, (void**)&ps))) {
+    if (pSHGetPropStore && SUCCEEDED(pSHGetPropStore(h, IID_IPropertyStore, (void**)&ps))) {
         PROPVARIANT v;
         PropVariantInit(&v);
-        if (SUCCEEDED(ps->lpVtbl->GetValue(ps, &kAumidKey, &v)) && v.vt == VT_LPWSTR && v.pwszVal)
+        if (SUCCEEDED(ps->GetValue(kAumidKey, &v)) && v.vt == VT_LPWSTR && v.pwszVal)
             lstrcpynW(aumid, v.pwszVal, cch);
         PropVariantClear(&v);                       /* frees the CoTaskMemAlloc'ed string */
-        ps->lpVtbl->Release(ps);
+        ps->Release();
         if (aumid[0]) return TRUE;
     }
     /* second route: the frame host's child CoreWindow belongs to the hosted app's own packaged
@@ -1456,19 +1860,19 @@ static HICON GetAumidIcon(HWND h, int cx)
     if (!GetWindowAumid(h, aumid, 130)) return NULL;
     lstrcpynW(item, L"shell:AppsFolder\\", 160);
     lstrcatW(item, aumid);
-    if (FAILED(SHCreateItemFromParsingName(item, NULL, &IID_IShellItem, (void**)&psi)))
+    if (FAILED(SHCreateItemFromParsingName(item, NULL, IID_IShellItem, (void**)&psi)))
         return NULL;
-    if (SUCCEEDED(psi->lpVtbl->QueryInterface(psi, &IID_IShellItemImageFactory, (void**)&f))) {
+    if (SUCCEEDED(psi->QueryInterface(IID_IShellItemImageFactory, (void**)&f))) {
         HBITMAP hbm = NULL;
         SIZE sz;
         sz.cx = cx; sz.cy = cx;
-        if (SUCCEEDED(f->lpVtbl->GetImage(f, sz, SIIGBF_ICONONLY, &hbm)) && hbm) {
+        if (SUCCEEDED(f->GetImage(sz, SIIGBF_ICONONLY, &hbm)) && hbm) {
             hIcon = IconFromAlphaBitmap(hbm);
             DeleteObject(hbm);
         }
-        f->lpVtbl->Release(f);
+        f->Release();
     }
-    psi->lpVtbl->Release(psi);
+    psi->Release();
     return hIcon;
 }
 
@@ -1518,7 +1922,7 @@ static int    s_cVdOrd;
 
 static void VdInit(void)
 {
-    if (FAILED(CoCreateInstance(&s_vdCls, NULL, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER, &s_vdIid, (void**)&g_pVdm)))
+    if (FAILED(CoCreateInstance(s_vdCls, NULL, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER, s_vdIid, (void**)&g_pVdm)))
         g_pVdm = NULL;                             /* pre-1607 Windows: every desktop is "current" */
 }
 
@@ -1713,6 +2117,15 @@ static int FastCollect(void)
 
 typedef struct { HWND h; int need; BYTE noCls; } Work;  /* noCls: prioritise WM_SETICON-only windows */
 
+/* the cache index of this HWND, or -1: CollectStep's work-build and merge loops shared the
+   same hand-written scan; callers hold g_csWin */
+static int WinIndexByHwnd(HWND h)
+{
+    int i;
+    if (g_win) for (i = 0; i < g_cWin; i++) if (g_win[i].hwnd == h) return i;
+    return -1;
+}
+
 /* collector-thread pass: complete the cached fields of the windows already in g_win — icons once,
    titles once per generation (every show starts a new one). Structural changes (add/drop) are
    left to the UI thread, which runs FastCollect on its own. Returns a bit mask: 1 = fields
@@ -1723,7 +2136,7 @@ static int CollectStep(void)
     Work work[MAX_WINDOWS];
     LARGE_INTEGER tC;
     LONG gen = g_colGen;
-    int nz, changed = 0, diff = 0, i, k, nWork = 0, nDone = 0;
+    int nz, changed = 0, diff = 0, i, nWork = 0, nDone = 0;
     DWORD t0 = GetTickCount();
     EnumCtx ctx;
     PerfBegin(&tC);
@@ -1734,23 +2147,20 @@ static int CollectStep(void)
     if (!g_win) { LeaveCriticalSection(&g_csWin); return 0; }  /* shutting down */
     if (g_cWin != nz) diff = 2;
     for (i = 0; i < nz; i++) {                           /* z-order = tile order: front windows first */
-        for (k = 0; k < g_cWin; k++)
-            if (g_win[k].hwnd == zlist[i]) {
-                int need = (g_win[k].gen != gen ? NEED_TITLE : 0) | (g_win[k].haveIcon ? 0 : NEED_ICON);
-                /* the desktop filter and the "Desktop N" labels want fresh classification once
-                   per generation, plus any window the shell never answered for */
-                if (g_pVdm && ((need & NEED_TITLE) || g_win[k].vdCur == VD_UNKNOWN)) need |= NEED_VD;
-                if (need) {
-                    work[nWork].h = zlist[i];
-                    work[nWork].need = need;
-                    /* AltTabio #81: windows without a class icon are queried first so a slow
-                       class-icon peer cannot exhaust the budget before their WM_SETICON lands. */
-                    work[nWork].noCls = (BYTE)((need & NEED_ICON) && !HasClassIcon(zlist[i]));
-                    nWork++;
-                }
-                break;
-            }
-        if (k == g_cWin) diff = 2;                       /* a window the cache has not seen */
+        int wi = WinIndexByHwnd(zlist[i]), need;
+        if (wi < 0) { diff = 2; continue; }              /* a window the cache has not seen */
+        need = (g_win[wi].gen != gen ? NEED_TITLE : 0) | (g_win[wi].haveIcon ? 0 : NEED_ICON);
+        /* the desktop filter and the "Desktop N" labels want fresh classification once
+           per generation, plus any window the shell never answered for */
+        if (g_pVdm && ((need & NEED_TITLE) || g_win[wi].vdCur == VD_UNKNOWN)) need |= NEED_VD;
+        if (need) {
+            work[nWork].h = zlist[i];
+            work[nWork].need = need;
+            /* AltTabio #81: windows without a class icon are queried first so a slow
+               class-icon peer cannot exhaust the budget before their WM_SETICON lands. */
+            work[nWork].noCls = (BYTE)((need & NEED_ICON) && !HasClassIcon(zlist[i]));
+            nWork++;
+        }
     }
     LeaveCriticalSection(&g_csWin);
     /* stable partition: noCls first, relative order otherwise preserved (z-order within each group) */
@@ -1779,12 +2189,13 @@ static int CollectStep(void)
     }
     for (i = 0; i < nDone; i++) {
         const FetchRes* r = &s_resScratch[i];
-        WinInfo* w = NULL;
-        for (k = 0; k < g_cWin; k++) if (g_win[k].hwnd == r->h) { w = &g_win[k]; break; }
-        if (!w) {                                        /* the window vanished: do not leak its icon */
+        int wi = WinIndexByHwnd(r->h);
+        WinInfo* w;
+        if (wi < 0) {                                    /* the window vanished: do not leak its icon */
             if (r->ownIcon && r->icon) DestroyIcon(r->icon);
             continue;
         }
+        w = &g_win[wi];
         if (r->need & NEED_TITLE) {
             w->gen = gen;                                /* settled, even when blocked (UIPI) */
             if (r->tOk && lstrcmpW(w->title, r->title)) {
@@ -1878,8 +2289,13 @@ static int MatchSearch(const WinInfo* w)
 static int FilterList(int* idx, WinIdent* ids)
 {
     int i, n = 0;
-    HMONITOR only = (g_cfg.onlyOnThisMonitor && !g_cfg.showOnAllMonitors && g_iActiveMon < g_cMon)
-                    ? g_mons[g_iActiveMon].hMon : NULL;
+    /* the per-monitor restriction never widens: a stale g_iActiveMon (the topology changed
+       under a cached index) clamps to monitor 0. The old fallback dropped the restriction
+       entirely, so one out-of-range show listed EVERY monitor's windows — the "all windows
+       on the first open" report. Restricting to monitor 0 is always the conservative side. */
+    int am = g_iActiveMon < g_cMon ? g_iActiveMon : 0;
+    HMONITOR only = (g_cfg.onlyOnThisMonitor && !g_cfg.showOnAllMonitors && g_cMon > 0)
+                    ? g_mons[am].hMon : NULL;
     EnterCriticalSection(&g_csWin);
     for (i = 0; i < g_cWin; i++)
         if ((!only || g_win[i].hMon == only) && MatchSearch(&g_win[i])
@@ -1898,6 +2314,13 @@ static int FilterList(int* idx, WinIdent* ids)
 static void RebuildTiles(void)
 {
     g_cTile = FilterList(g_tile, NULL);
+}
+
+/* did a rebuild leave the very same tiles in the very same places? callers snapshot g_tile
+   before the rebuild and pass the copy back (WM_APP_SEARCH and WM_APP_ASYNC share it) */
+static int TilesUnchanged(const int* prev, int prevCnt)
+{
+    return prevCnt == g_cTile && !memcmp(prev, g_tile, (size_t)g_cTile * sizeof(int));
 }
 
 /* ---- theme ---- */
@@ -2002,6 +2425,77 @@ static void BuildTheme(void)
 }
 
 /* ---- layout (pure) ---- */
+/* UI thread: tile positions whose thumbnail fell back during the last reveal — they repaint in
+   the same tick so the centred-icon / "Fullscreen app" fallback is on the first frame */
+static int s_thumbFlip[MAX_WINDOWS];
+static int s_thumbFlipN;
+
+/* the fingerprint folds everything a chrome paint reads, in a fixed order: theme epoch,
+   renderer, selection/hover/search state, the fullscreen frame identity, and per overlay the
+   geometry plus each tile's identity, position, fullscreen class, desktop state and icon
+   presence. Collector field changes always ride the dirty flags, which PaintHit checks too. */
+static ULONGLONG PaintHash(void)
+{
+    ULONGLONG h = 1469598103934665603ULL;         /* FNV-1a 64 */
+    int i, j;
+    #define PH(x) { h ^= (ULONGLONG)(DWORD)(ULONG_PTR)(x); h *= 1099511628211ULL; }
+    PH(g_themeEpoch) PH(g_cfg.useD2D) PH(g_iSelected) PH(g_iHot) PH(g_bHotX)
+    PH(g_cTile) PH(g_cOv)
+    /* the per-monitor filter and the cache behind g_tile are paint inputs too: the ALT-down
+       pre-paint and the show resolve the active monitor independently, and a topology change
+       or a fresh snapshot re-filters the set without moving any already-stamped tile. Every
+       one of them folded here is a stale first frame that cannot happen. */
+    PH(g_iActiveMon) PH(g_cMon) PH(g_cWin)
+    PH(g_fsId.hwnd) PH(g_fsId.pid) PH(g_fsW) PH(g_fsH)
+    for (const WCHAR* q = g_szSearch; *q; q++) PH(*q)          /* the band's own text */
+    for (i = 0; i < g_cOv; i++) {
+        const Overlay* o = &g_ov[i];
+        PH(o->hMon) PH(o->dpi) PH(o->L.pw) PH(o->L.ph) PH(o->cnt)
+        for (j = 0; j < o->cnt; j++) {
+            const WinInfo* w = &g_win[g_tile[o->list[j]]];
+            PH(o->list[j])
+            PH(o->tr[j].left) PH(o->tr[j].top) PH(o->tr[j].right) PH(o->tr[j].bottom)
+            PH(w->hwnd) PH(w->pid) PH(w->fsClass) PH(w->vdCur) PH(w->icon != NULL) PH(w->clsIcon != NULL)
+        }
+    }
+    #undef PH
+    return h;
+}
+
+static ULONGLONG s_phCache;               /* PaintHit's folded fingerprint, reused by the next PaintStamp */
+static int       s_phFresh;
+
+/* call under g_csWin right after a full chrome paint: the DIBs now hold exactly this state */
+static void PaintStamp(void)
+{
+    /* PaintHit caches the fingerprint it folded on a miss, and the PaintStamp that follows
+       that miss reuses it: one fold over the tiles per show instead of two (Build 3.09).
+       Only a MISS marks the cache — a hit leaves nothing behind, so a later stamp (the
+       pre-paint's) always folds its own fresh state. Both functions run under g_csWin on
+       the UI thread: the cache cannot interleave. */
+    if (s_phFresh) { g_preHash = s_phCache; s_phFresh = 0; }
+    else g_preHash = PaintHash();
+    g_preTick = GetTickCount();
+    g_preValid = 1;
+}
+
+/* call under g_csWin where PaintChromeFull would run: 1 = the DIBs already hold exactly the
+   frame this layout would paint again (the pre-paint's, while it is fresh and nothing —
+   geometry, tile set, titles, icons, theme, renderer — has drifted). The dirty scan is what
+   makes it safe: every collector change a paint would show sets a dirty flag. */
+static int PaintHit(void)
+{
+    int p;
+    s_phFresh = 0;
+    if (!g_preValid || g_themeDirty) return 0;
+    if (GetTickCount() - g_preTick > PREPAINT_TTL_MS) return 0;
+    for (p = 0; p < g_cTile; p++)
+        if (g_win[g_tile[p]].dirty) return 0;
+    s_phCache = PaintHash();
+    if (s_phCache != g_preHash) { s_phFresh = 1; return 0; }
+    return 1;
+}
+
 static void ComputeLayout(int workW, int workH, int dpi, int count, int strip, Layout* L)
 {
     int gap = Sc(GAP_D, dpi), mx = Sc(MARGIN_X_D, dpi), my = Sc(MARGIN_Y_D, dpi);
@@ -2010,6 +2504,7 @@ static void ComputeLayout(int workW, int workH, int dpi, int count, int strip, L
     int maxW = Sc(TILE_W_D, dpi), minPW = Sc(EMPTY_W_D, dpi);
     int c, bestC = 1, bestW = 0, rows, used;
     ZeroMemory(L, sizeof(*L));
+    L->gap = gap;                                 /* TilePos reads it from here — no rescale per call */
     if (count < 1) {
         L->pw = minPW; L->ph = 2 * my + strip + Sc(EMPTY_H_D, dpi);
         return;
@@ -2033,34 +2528,40 @@ static void ComputeLayout(int workW, int workH, int dpi, int count, int strip, L
     L->oy = my + strip;
 }
 
-static void TilePos(const Layout* L, int cnt, int j, int dpi, int* px, int* py)
+static void TilePos(const Layout* L, int cnt, int j, int* px, int* py)
 {
-    int gap = Sc(GAP_D, dpi), row = j / L->cols, col = j % L->cols, off = 0;
+    int row = j / L->cols, col = j % L->cols, off = 0;
     int last = cnt - (L->rows - 1) * L->cols;
-    if (row == L->rows - 1 && last < L->cols) off = (L->cols - last) * (L->cw + gap) / 2;
-    *px = L->ox + off + col * (L->cw + gap);
-    *py = L->oy + row * (L->ch + gap);
+    if (row == L->rows - 1 && last < L->cols) off = (L->cols - last) * (L->cw + L->gap) / 2;
+    *px = L->ox + off + col * (L->cw + L->gap);
+    *py = L->oy + row * (L->ch + L->gap);
 }
 
 /* ---- DWM thumbnails ----
    OmniTab / AltTabio measured pattern: register once, keep across shows, only update the
    destination when the tile moved, and hide (fVisible=FALSE) while the panel is down so DWM
-   does not composite dozens of live surfaces in the background. */
+   does not composite dozens of live surfaces in the background. The per-tile source-size
+   round trip (Build 3.02) is cached on the window and re-queried only when the thumbnail is
+   (re)registered or the window resized — rcWin is refreshed message-free at every snapshot,
+   and a minimized window's parked (-32000) rect never invalidates the cached restore size. */
 static void UpdateThumbs(Overlay* o)
 {
     BYTE on[MAX_WINDOWS];
     int s = (int)(o - g_ov), j, i;
     int hdr, ins;
     if (!o->hFront) return;                         /* cnt == 0 still runs the cleanup below */
-    hdr = Sc(HDR_H_D, o->dpi);
-    ins = Sc(THUMB_INSET_D, o->dpi);
+    OverlayMetrics(o);
+    hdr = o->mHdr;
+    ins = o->mIns;
     ZeroMemory(on, sizeof(on));
     for (j = 0; j < o->cnt; j++) {
         int wi = g_tile[o->list[j]];
+        int p = o->list[j];
+        BYTE was = o->noThumb[j];
         WinInfo* w = &g_win[wi];
         const RECT* t = &o->tr[j];
-        int tagH = TileVdTag(w) ? Sc(15, o->dpi) : 0;      /* the tag strip shrinks the thumbnail area
-                                                              exactly like PaintTile carved it */
+        int tagH = TileVdTag(w) ? o->mTag : 0;      /* the tag strip shrinks the thumbnail area
+                                                          exactly like PaintTile carved it */
         int bx = t->left + ins, by = t->top + hdr;
         int bw = t->right - t->left - 2 * ins, bh = t->bottom - by - ins - tagH;
         int dw = bw, dh = bh;
@@ -2071,6 +2572,7 @@ static void UpdateThumbs(Overlay* o)
         if (w->fsClass == 2) {            /* exclusive fullscreen: no redirection surface to sample,
                                               the thumbnail would be black — park it and let the
                                               frame cache or the labelled fallback carry the tile */
+            if (!was && s_thumbFlipN < MAX_WINDOWS) s_thumbFlip[s_thumbFlipN++] = p;
             o->noThumb[j] = 1;
             if (w->thumbs[s] && !IsRectEmpty(&w->thumbRc[s])) {
                 DWM_THUMBNAIL_PROPERTIES pk;
@@ -2086,11 +2588,24 @@ static void UpdateThumbs(Overlay* o)
             SetRectEmpty(&w->thumbRc[s]);   /* a new registration knows nothing yet */
             if (FAILED(DwmRegisterThumbnail(o->hFront, w->hwnd, &w->thumbs[s]))) {
                 w->thumbs[s] = NULL;
+                if (!was && s_thumbFlipN < MAX_WINDOWS) s_thumbFlip[s_thumbFlipN++] = p;
                 o->noThumb[j] = 1;          /* Windows falls back to the centred app icon */
                 continue;
             }
+            w->srcOk = 0;                   /* the source size belongs to the new registration */
         }
-        DwmQueryThumbnailSourceSize(w->thumbs[s], &src);
+        {                                   /* cached source size (Build 3.02): one DWM round trip
+                                               per tile per show used to sit here */
+            int rww = w->rcWin.right - w->rcWin.left, rwh = w->rcWin.bottom - w->rcWin.top;
+            if (!w->srcOk || (w->rcWin.left > -30000 && (w->srcRcW != rww || w->srcRcH != rwh))) {
+                DwmQueryThumbnailSourceSize(w->thumbs[s], &src);
+                w->srcW = (int)src.cx; w->srcH = (int)src.cy;
+                if (w->rcWin.left > -30000 && rww > 0) { w->srcRcW = rww; w->srcRcH = rwh; }
+                w->srcOk = 1;
+            } else {
+                src.cx = w->srcW; src.cy = w->srcH;
+            }
+        }
         if (src.cx > 0 && src.cy > 0 && bw > 0 && bh > 0) {
             if ((LONGLONG)src.cx * bh > (LONGLONG)src.cy * bw) dh = (int)((LONGLONG)bw * src.cy / src.cx);
             else dw = (int)((LONGLONG)bh * src.cx / src.cy);
@@ -2102,13 +2617,13 @@ static void UpdateThumbs(Overlay* o)
         pr.rcDestination.top = by + (bh - dh) / 2;
         pr.rcDestination.right = pr.rcDestination.left + dw;
         pr.rcDestination.bottom = pr.rcDestination.top + dh;
-        /* always touch VISIBLE on a show (thumbs were hidden on dismiss); RECT only if moved */
+        /* RECT+VISIBLE only when something moved or the thumb was parked: HideThumbs (hide)
+           and the fsClass-2 park above both empty thumbRc, so the first pass after every
+           show restores visibility — and a reconcile that moved nothing sends DWM no call
+           at all (the old tail re-touched VISIBLE per tile per pass) */
         if (!EqualRect(&w->thumbRc[s], &pr.rcDestination)) {
             DwmUpdateThumbnailProperties(w->thumbs[s], &pr);
             w->thumbRc[s] = pr.rcDestination;
-        } else {
-            pr.dwFlags = DWM_TNP_VISIBLE;
-            DwmUpdateThumbnailProperties(w->thumbs[s], &pr);
         }
     }
     for (i = 0; i < g_cWin; i++)
@@ -2119,7 +2634,10 @@ static void UpdateThumbs(Overlay* o)
         }
 }
 
-/* park live thumbnails while the panel is hidden: keeps registrations warm, stops DWM work */
+/* park live thumbnails while the panel is hidden: keeps registrations warm, stops DWM work.
+   The parked destination rect is emptied so UpdateThumbs knows the thumb is invisible —
+   the first pass after the next show restores it, and passes that moved nothing send DWM
+   no call at all. */
 static void HideThumbs(void)
 {
     int s, i;
@@ -2129,7 +2647,10 @@ static void HideThumbs(void)
     pr.fVisible = FALSE;
     for (s = 0; s < g_cOv && s < MAX_MONITORS; s++)
         for (i = 0; i < g_cWin; i++)
-            if (g_win[i].thumbs[s]) DwmUpdateThumbnailProperties(g_win[i].thumbs[s], &pr);
+            if (g_win[i].thumbs[s]) {
+                DwmUpdateThumbnailProperties(g_win[i].thumbs[s], &pr);
+                SetRectEmpty(&g_win[i].thumbRc[s]);
+            }
 }
 
 /* ---- tile tooltips ----
@@ -2238,12 +2759,17 @@ static LPCWSTR TileTipText(const WinInfo* w)
    Common-Controls v6 assembly the manifest depends on registers TOOLTIPS_CLASS at startup. */
 static void EnsureTooltip(Overlay* o)
 {
-    if (o->hTip) return;
+    if (!o || !o->hFront) return;
+    if (o->hTip && IsWindow(o->hTip)) return;
+    o->hTip = NULL;
+    o->tipTools = 0;
     o->hTip = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, TOOLTIPS_CLASSW, NULL,
         WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, 0, 0, 0, 0, o->hFront, NULL, g_hInst, NULL);
     if (o->hTip) {
-        SendMessageW(o->hTip, TTM_SETMAXTIPWIDTH, 0, 280);    /* our \r\n lines never wrap */
-        o->tipTools = 0;
+        SendMessageW(o->hTip, TTM_SETMAXTIPWIDTH, 0, 280);
+        SendMessageW(o->hTip, TTM_SETDELAYTIME, TTDT_INITIAL, 400);
+        SendMessageW(o->hTip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 8000);
+        SendMessageW(o->hTip, TTM_ACTIVATE, TRUE, 0);
     }
 }
 
@@ -2252,11 +2778,12 @@ static void UpdateTooltipTools(Overlay* o)
 {
     TOOLINFOW ti;
     int j;
+    if (!o->hTip) EnsureTooltip(o);                   /* mode switch / recreate can leave tip missing */
     if (!o->hTip) return;
     ZeroMemory(&ti, sizeof(ti));
     ti.cbSize = sizeof(ti);
     ti.hwnd = o->hFront;
-    ti.uFlags = TTF_SUBCLASS;
+    ti.uFlags = TTF_SUBCLASS | TTF_TRANSPARENT;   /* layered COLORKEY: tip tracks the tile */
     ti.lpszText = LPSTR_TEXTCALLBACK;
     for (j = 0; j < o->cnt; j++) {
         ti.uId = (UINT_PTR)j;
@@ -2281,8 +2808,14 @@ static HFONT MkFont(int dpi, int h, LPCWSTR face)
 static void FreeFontsPens(Overlay* o)
 {
     if (o->hdc) SelectObject(o->hdc, GetStockObject(SYSTEM_FONT));   /* a font still selected into the backbuffer DC cannot be deleted: it leaked */
-    if (o->fTitle) { DeleteObject(o->fTitle); DeleteObject(o->fSmall); DeleteObject(o->fSearch); DeleteObject(o->fGlyph); o->fTitle = NULL; }
-    if (o->penAccent) { DeleteObject(o->penAccent); DeleteObject(o->penDark); o->penAccent = NULL; }
+    /* per-object guards: the old all-or-nothing gate stranded fSmall/fSearch/fGlyph and the
+       pens on the first rebuild after a failed MkFont (Build 3.03 leak fix) */
+    if (o->fTitle)    { DeleteObject(o->fTitle);    o->fTitle = NULL; }
+    if (o->fSmall)    { DeleteObject(o->fSmall);    o->fSmall = NULL; }
+    if (o->fSearch)   { DeleteObject(o->fSearch);   o->fSearch = NULL; }
+    if (o->fGlyph)    { DeleteObject(o->fGlyph);    o->fGlyph = NULL; }
+    if (o->penAccent) { DeleteObject(o->penAccent); o->penAccent = NULL; }
+    if (o->penDark)   { DeleteObject(o->penDark);   o->penDark = NULL; }
 }
 
 static void EnsureFonts(Overlay* o)
@@ -2315,11 +2848,13 @@ static void EnsureBackbuffer(Overlay* o)
 
 static void FreeBackbuffer(Overlay* o, int force)
 {
-    /* force: always; else release when the surface is larger than ~1.5 MP (~6 MB at 32 bpp).
-       Keeping small panels warm helps the next Alt+Tab; large multi-monitor buffers do not. */
+    if (!o) return;
+    /* force: always drop DIB; else keep small panels warm (<1.5 MP / ~6 MB).
+       D2D RT is released only when the DIB goes — BindDC needs a live bitmap. */
     if (!o->hbm || (!force && (LONGLONG)o->bw * o->bh < 1500000)) return;
+    D2dReleaseOverlay(&o->d2d);
     if (o->hdc) SelectObject(o->hdc, o->hbmOld);
-    DibRelease(o->hbm);                               /* back to the shared pool (bounded there) */
+    DibRelease(o->hbm);
     o->hbm = NULL; o->bw = o->bh = 0;
 }
 
@@ -2333,6 +2868,138 @@ static void BltOverlay(const Overlay* o, const RECT* r)
     if (r) BitBlt(wdc, r->left, r->top, r->right - r->left, r->bottom - r->top, o->hdc, r->left, r->top, SRCCOPY);
     else BitBlt(wdc, 0, 0, o->bw, o->bh, o->hdc, 0, 0, SRCCOPY);
     ReleaseDC(o->hFront, wdc);
+}
+
+/* ---- panel chrome: GDI or Direct2D into the same COLORKEY DIB ----
+   Present is always BltOverlay (BitBlt into the layered front; the old PresentOverlay
+   wrapper added nothing). D2D factories stay warm while the option is on;
+   per-overlay RT/fonts/icons drop with FreeBackbuffer so idle RSS stays low. */
+
+/* the tile descriptors the D2D paint fills: UI thread only (every fill+render runs on the
+   message pump), so ONE static array replaces the ~190 KB stack arrays PaintChromeFull
+   and PaintChromeDirty allocated per call (Build 3.08b) */
+static D2dTileDesc s_d2dTiles[MAX_WINDOWS];
+
+/* the theme block the D2D renderer reads: one copy, four call sites used to hand-maintain it */
+static void FillD2dTheme(D2dTheme* th)
+{
+    th->panel = g_th.panel; th->tileSel = g_th.tileSel; th->tileUnsel = g_th.tileUnsel;
+    th->stroke = g_th.stroke; th->text = g_th.text; th->textDim = g_th.textDim;
+    th->ring = g_th.ring; th->thumbStroke = g_th.thumbStroke;
+}
+
+/* the search band's text, or NULL when the filter is empty. The Tr() label can be long
+   (up to 255 chars), so buf must be MAX_SEARCH + 288 wide (the same constant every caller
+   already used for its own local). */
+static LPCWSTR MakeSearchLabel(WCHAR* buf)
+{
+    if (!g_szSearch[0]) return NULL;
+    wsprintfW(buf, L"%s: %s", Tr(L"Search"), g_szSearch);
+    return buf;
+}
+
+static int D2dFillTiles(const Overlay* o, D2dTileDesc* tiles, int maxN)
+{
+    int j, n = 0;
+    for (j = 0; j < o->cnt && n < maxN; j++) {
+        int p = o->list[j];
+        const WinInfo* w;
+        D2dTileDesc* td;
+        if (p < 0 || p >= g_cTile) continue;
+        w = &g_win[g_tile[p]];
+        td = &tiles[n++];
+        /* no ZeroMemory per tile (Build 3.09: this memset streamed ~190 KB through the cache
+           on every full paint of a 256-window session): every field a paint reads is either
+           written right here or guarded by the same condition its writer uses. The two label
+           strings and the fullscreen borrow get explicit small resets so stale bytes from a
+           previous larger fill can never be read. */
+        td->tr = o->tr[j];
+        lstrcpynW(td->title, TileTitle(w), 256);
+        td->icon = TileIcon(w);
+        td->sel = (BYTE)(p == g_iSelected);
+        td->hot = (BYTE)(p == g_iHot);
+        td->hotX = (BYTE)g_bHotX;
+        td->noThumb = o->noThumb[j];
+        td->tileIdx = p;
+        td->vdOrdinal = TileVdTag(w) ? VdOrdinal(&w->vdId) : 0;
+        td->vdLabel[0] = 0;
+        td->fsBits = NULL; td->fsW = td->fsH = 0; td->fsGen = 0;
+        td->fsLabel[0] = 0;
+        if (td->vdOrdinal > 0)
+            wsprintfW(td->vdLabel, Tr(L"Desktop %d"), td->vdOrdinal);
+        if (td->noThumb && w->fsClass == 2) {
+            /* exclusive fullscreen: hand the D2D renderer the cached frame's bits (borrow under
+               the CS this paint holds) or the labelled fallback's string */
+            td->fsGen = g_fsGen;
+            if (FsFrameBits(w, &td->fsBits, &td->fsW, &td->fsH))
+                td->fsLabel[0] = 0;
+            else {
+                td->fsBits = NULL;
+                lstrcpynW(td->fsLabel, Tr(L"Fullscreen app"), 48);
+            }
+        }
+    }
+    return n;
+}
+
+/* paint full chrome into o->hdc. Falls back to GDI if D2D fails. */
+static void PaintChromeFull(Overlay* o)
+{
+    if (!o || !o->hdc || !o->hbm) return;
+    if (g_cfg.useD2D) {
+        D2dTheme th;
+        WCHAR band[MAX_SEARCH + 288], msg[MAX_SEARCH + 288];
+        int n;
+        LPCWSTR label, empty = NULL;
+        if (D2dWarm()) {
+            FillD2dTheme(&th);
+            n = D2dFillTiles(o, s_d2dTiles, MAX_WINDOWS);
+            /* two separate strings: the band's "Search: …" and the empty-session message are
+               both on screen at once when a filter matches nothing (Build 3.09 parity) */
+            label = MakeSearchLabel(band);
+            if (n == 0) {
+                lstrcpynW(msg, g_szSearch[0] ? Tr(L"No windows match") : Tr(L"No windows on this monitor"), MAX_SEARCH + 288);
+                empty = msg;
+            }
+            if (D2dRenderPanel(&o->d2d, o->hdc, o->bw, o->bh, o->dpi, &th, s_d2dTiles, n, label, empty))
+                return;
+            g_cfg.useD2D = 0;                         /* one-shot fallback this session */
+            EnsureFonts(o);
+        } else {
+            g_cfg.useD2D = 0;
+            EnsureFonts(o);
+        }
+    }
+    RenderFull(o);
+}
+
+/* dirty tiles only (hover / selection). D2D clips; GDI paints listed tiles. searchLabel (when
+   the caller already has the "Search: …" string, e.g. the typing path) lets the D2D dirty pass
+   redraw the band text as part of the same clipped frame instead of repainting all chrome. */
+static void PaintChromeDirty(Overlay* o, const int* ps, int n, const RECT* uni, const WCHAR* searchLabel)
+{
+    int i;
+    if (!o || !o->hdc || !o->hbm) return;
+    if (g_cfg.useD2D && D2dWarm() && uni) {
+        D2dTheme th;
+        int nt;
+        /* ALL visible tiles: the dirty rect is RING-inflated and would erase neighbours'
+           chrome if we only repainted the listed tiles (holes in headers/rings).
+           D2dRenderDirty still clips paint to the dirty region. */
+        nt = D2dFillTiles(o, s_d2dTiles, MAX_WINDOWS);
+        FillD2dTheme(&th);
+        if (D2dRenderDirty(&o->d2d, o->hdc, o->bw, o->bh, o->dpi, &th, s_d2dTiles, nt, uni, 1,
+                           searchLabel))
+            return;
+        g_cfg.useD2D = 0;                         /* one-shot fallback: repaint the tiles below */
+        EnsureFonts(o);
+    }
+    for (i = 0; i < n; i++) {
+        int p = ps[i], j;
+        if (p < 0 || p >= g_cTile) continue;
+        j = o->jOf[p];
+        if (j >= 0 && j < o->cnt) PaintTile(o, j, 1);
+    }
 }
 
 static int CreateOverlayWindows(Overlay* o)
@@ -2354,6 +3021,7 @@ static int CreateOverlayWindows(Overlay* o)
         return 0;
     }
     EnsureTooltip(o);
+    /* COLORKEY for both paths: D2D paints KEY_COLOR into the DIB for transparent gaps. */
     SetLayeredWindowAttributes(o->hFront, KEY_COLOR, 0, LWA_COLORKEY);
     DwmSetWindowAttribute(o->hBack, K_DWM_TRANSITIONS, &off, sizeof(off));
     DwmSetWindowAttribute(o->hFront, K_DWM_TRANSITIONS, &off, sizeof(off));
@@ -2382,19 +3050,52 @@ static int CreateOverlayWindows(Overlay* o)
     return 1;
 }
 
+/* full teardown of every overlay slot: windows, DIBs, GDI fonts, D2D RT/brushes/fonts.
+   Call before recreating after a background or renderer change. */
 static void DestroyOverlayWindows(void)
 {
     int i;
     DestroyThumbs();
+    g_preValid = 0;                                   /* the surfaces the stamp describes are going away */
     for (i = 0; i < MAX_MONITORS; i++) {
         Overlay* o = &g_ov[i];
-        if (o->hTip) { DestroyWindow(o->hTip); o->hTip = NULL; }
-        if (o->hFront) DestroyWindow(o->hFront);
-        if (o->hBack) DestroyWindow(o->hBack);
-        o->hFront = o->hBack = NULL;
-        FreeBackbuffer(o, 1);
+        if (o->hTip) { DestroyWindow(o->hTip); o->hTip = NULL; o->tipTools = 0; }
+        if (o->hFront) { DestroyWindow(o->hFront); o->hFront = NULL; }
+        if (o->hBack) { DestroyWindow(o->hBack); o->hBack = NULL; }
+        FreeBackbuffer(o, 1);                         /* DIB + D2dReleaseOverlay */
+        D2dReleaseOverlay(&o->d2d);                   /* idempotent if FreeBackbuffer already did */
+        ZeroMemory(&o->d2d, sizeof(o->d2d));
         if (o->hdc) { DeleteDC(o->hdc); o->hdc = NULL; }
+        TileRgnsFree(o);                              /* the cached per-tile clip regions */
         FreeFontsPens(o);
+        o->tracking = 0;
+        o->bw = o->bh = 0;
+        o->cnt = 0;
+    }
+    g_cOv = 0;
+    DibPoolAge(1);                                    /* drop warm free DIBs — mode switches leak otherwise */
+}
+
+/* rebuild the overlay slot set the current monitor filter wants: the show path, the
+   ALT-down pre-paint and the preferences live-apply shared the same hand-written loop
+   (three copies that had already started to drift). withBackdrop=1 also runs the per-show
+   backdrop tweaks (acrylic pulse, accent, dark mode) — the pre-paint leaves the hidden
+   backdrop alone so the show's pulse still lands immediately before its composition. */
+static void BuildOverlaySlots(int withBackdrop)
+{
+    int m;
+    g_iActiveMon = ActiveMonitorIndex();
+    g_bBigIcons = g_mons[g_iActiveMon].dpi >= 120;    /* the collector's icon fetches follow */
+    g_cOv = 0;
+    for (m = 0; m < g_cMon; m++) {
+        Overlay* o;
+        if (!g_cfg.showOnAllMonitors && m != g_iActiveMon) continue;
+        o = &g_ov[g_cOv];
+        if (!o->hFront && !CreateOverlayWindows(o)) continue;
+        o->hMon = g_mons[m].hMon; o->rcWork = g_mons[m].rcWork; o->dpi = g_mons[m].dpi;
+        if (!g_cfg.useD2D) EnsureFonts(o);            /* GDI fonts only on the GDI path */
+        if (withBackdrop) PrepareBackdrop(o);
+        g_cOv++;
     }
 }
 
@@ -2493,12 +3194,25 @@ static void FsFrameFree(void)
     EnterCriticalSection(&g_csWin);
     g_fsId.hwnd = NULL; g_fsId.pid = 0;
     if (g_fsHbm) { DibDiscard(g_fsHbm); g_fsHbm = NULL; }   /* screen content: never parked in the pool */
+    g_fsBits = NULL;
     g_fsW = g_fsH = 0;
+    g_fsGen++;                                        /* any D2D bitmap cached from it goes stale */
     LeaveCriticalSection(&g_csWin);
 }
 
-/* draw the cached frame into a tile's thumbnail area. The DIB is stolen out of the cache for
-   the duration of the blit (the collector may replace it concurrently) and freed afterwards —
+/* the cached frame's bits for the D2D tile paint. Caller holds g_csWin (every D2dFillTiles
+   caller does): the collector cannot swap the frame while the paint's CreateBitmap copies
+   it, so the borrow ends inside the paint. */
+static int FsFrameBits(const WinInfo* w, const void** bits, int* fw, int* fh)
+{
+    if (!g_fsHbm || !g_fsBits || !g_fsW || !g_fsH ||
+        g_fsId.hwnd != w->hwnd || g_fsId.pid != w->pid) return 0;
+    *bits = g_fsBits; *fw = g_fsW; *fh = g_fsH;
+    return 1;
+}
+
+/* draw the cached frame into a tile's thumbnail area. The DIB moves out of the cache for the
+   duration of the blit (the collector may replace it concurrently) and returns afterwards —
    no lock is held across the copy. */
 static BOOL FsFrameDraw(HDC hdc, const RECT* br, const WinInfo* w)
 {
@@ -2521,7 +3235,19 @@ static BOOL FsFrameDraw(HDC hdc, const RECT* br, const WinInfo* w)
             SelectObject(mdc, old);
             DeleteDC(mdc);
         }
-        DibDiscard(hb);                               /* the frame was stolen out of the cache: it ends here */
+        /* the frame returns to the cache (Build 3.02): repaints of the same tile — hover, a
+           neighbouring tile's dirty blit — keep showing it instead of flickering to the
+           labelled fallback until the next capture. The slot may have been refilled meanwhile;
+           then this copy is simply dropped. */
+        EnterCriticalSection(&g_csWin);
+        if (!g_fsHbm) {
+            g_fsHbm = hb; g_fsW = fw; g_fsH = fh;     /* the bits pointer g_fsBits already describes
+                                                         this same DIB — nothing to update */
+            g_fsId.hwnd = w->hwnd; g_fsId.pid = w->pid;
+            hb = NULL;
+        }
+        LeaveCriticalSection(&g_csWin);
+        if (hb) DibDiscard(hb);
         return mdc != NULL;
     }
 }
@@ -2574,8 +3300,15 @@ static void FsFrameCapture(void)
         EnterCriticalSection(&g_csWin);
         if (g_fsHbm) DibDiscard(g_fsHbm);
         g_fsHbm = hb; g_fsW = fw; g_fsH = fh;
+        g_fsBits = bits;
+        g_fsGen++;                                    /* the D2D tiles' cached bitmap goes stale */
         g_fsId = req;
+        for (i = 0; i < g_cWin; i++)                  /* the tile shows the frame on the next dirty
+                                                         repaint — not on the first hover */
+            if (g_win[i].hwnd == req.hwnd && g_win[i].pid == req.pid) { g_win[i].dirty = 1; break; }
         LeaveCriticalSection(&g_csWin);
+        PostMessageW(g_hMsgWnd, WM_APP_ASYNC, 1, 0);  /* visible: RepaintDirtyTiles; hidden: the
+                                                         coalesced pre-paint refreshes the stamp */
     } else if (hb) {
         DibDiscard(hb);
     }
@@ -2594,6 +3327,15 @@ static void FsFrameRequestTick(void)
     if (!fg || !GetWindowRect(fg, &rc) || (m = MonCovering(&rc)) < 0 || !g_monModeDiff[m]) return;
     GetWindowThreadProcessId(fg, &pid);
     EnterCriticalSection(&g_csWin);
+    if (g_fsHbm && g_fsId.hwnd == fg && g_fsId.pid == pid) {   /* ONE cached frame per covering
+                                                         identity per session (the documented
+                                                         "one small in-memory frame"): re-grabbing
+                                                         the screen ~4×/s while visible served no
+                                                         purpose — the frame goes back to the cache
+                                                         after every blit now */
+        LeaveCriticalSection(&g_csWin);
+        return;
+    }
     g_fsReq.hwnd = fg; g_fsReq.pid = pid;
     LeaveCriticalSection(&g_csWin);
     SetEvent(g_hColWake);
@@ -2717,14 +3459,64 @@ static UINT PlaceFlags(HWND h, int x, int y, int w, int ht, UINT fl)
     return fl;
 }
 
-static void LayoutOverlay(Overlay* o)
+/* per-dpi paint metrics for one overlay. A DPI change is the only trigger — the fifteen Sc()
+   calls below used to run inside every painted tile (Build 3.02) */
+static void OverlayMetrics(Overlay* o)
+{
+    int dpi;
+    if (o->mDpi == o->dpi) return;
+    dpi = o->dpi;
+    o->mDpi = dpi;
+    o->mHdr     = Sc(HDR_H_D, dpi);
+    o->mR       = Sc(CORNER_D, dpi);
+    o->mIc      = Sc(ICON_D, dpi);
+    o->mIns     = Sc(THUMB_INSET_D, dpi);
+    o->mGap     = Sc(RING_GAP_D, dpi);
+    o->mDk      = Sc(RING_DARK_D, dpi);
+    o->mRw      = Sc(RING_W_D, dpi);
+    o->mTag     = Sc(15, dpi);
+    o->mFb      = Sc(THUMB_FALLBACK_D, dpi);
+    o->mIconX   = Sc(ICON_X_D, dpi);
+    o->mTextX   = Sc(TEXT_X_D, dpi);
+    o->mNumW    = Sc(16, dpi);
+    o->mNumGap  = Sc(4, dpi);
+    o->mRingInf = Sc(RING_GAP_D + RING_DARK_D + RING_W_D, dpi) + 3;
+}
+
+/* release the cached clip regions (rebuild and teardown share it) */
+static void TileRgnsFree(Overlay* o)
+{
+    int j;
+    for (j = 0; j < o->rgnN; j++)
+        if (o->rgn[j]) { DeleteObject(o->rgn[j]); o->rgn[j] = NULL; }
+    o->rgnN = 0;
+}
+
+/* one rounded-rect region per tile, rebuilt whenever the layout rebuilds — a paint then costs
+   one SelectClipRgn instead of CreateRoundRectRgn + DeleteObject per tile. A relayout that
+   lands the very same tile rects (repeat show, a reconcile without movement) keeps the old
+   regions: the comparison is a memcmp against the rects the regions were built for. */
+static void TileRgnsRebuild(Overlay* o)
+{
+    int j;
+    if (o->rgnN == o->cnt && !memcmp(o->rgnTr, o->tr, (size_t)o->cnt * sizeof(RECT))) return;
+    TileRgnsFree(o);
+    for (j = 0; j < o->cnt; j++) {
+        const RECT* t = &o->tr[j];
+        o->rgn[j] = CreateRoundRectRgn(t->left, t->top, t->right + 1, t->bottom + 1,
+                                       2 * o->mR, 2 * o->mR);
+        o->rgnN = j + 1;
+    }
+    memcpy(o->rgnTr, o->tr, (size_t)o->cnt * sizeof(RECT));
+}
+
+/* the pure half of a relayout, shared by LayoutOverlay (show) and PrePaintIdle (ALT-down):
+   tile list, per-dpi metrics, panel layout, per-tile rects and clip regions */
+static void LayoutCompute(Overlay* o)
 {
     int p, j, strip = g_szSearch[0] ? Sc(STRIP_D, o->dpi) : 0;
     int workW = o->rcWork.right - o->rcWork.left, workH = o->rcWork.bottom - o->rcWork.top;
-    int px, py;
-    UINT show = g_bVisible ? SWP_SHOWWINDOW : 0;
-    LARGE_INTEGER tL;
-    PerfBegin(&tL);                                   /* µs chronometer: one overlay's full relayout pass */
+    OverlayMetrics(o);
     o->cnt = 0;
     for (p = 0; p < g_cTile; p++) {
         o->jOf[p] = -1;
@@ -2735,13 +3527,23 @@ static void LayoutOverlay(Overlay* o)
     ComputeLayout(workW, workH, o->dpi, o->cnt, strip, &o->L);
     for (j = 0; j < o->cnt; j++) {
         int x, y;
-        TilePos(&o->L, o->cnt, j, o->dpi, &x, &y);
+        TilePos(&o->L, o->cnt, j, &x, &y);
         o->tr[j].left = x; o->tr[j].top = y;
         o->tr[j].right = x + o->L.cw; o->tr[j].bottom = y + o->L.ch;
     }
     ZeroMemory(o->noThumb, sizeof(o->noThumb));
-    px = o->rcWork.left + (workW - o->L.pw) / 2;
-    py = o->rcWork.top + (workH - o->L.ph) / 2;
+    TileRgnsRebuild(o);
+}
+
+static void LayoutOverlay(Overlay* o)
+{
+    int p, px, py, resized = 1;
+    UINT show = g_bVisible ? SWP_SHOWWINDOW : 0;
+    LARGE_INTEGER tL;
+    PerfBegin(&tL);                                   /* µs chronometer: one overlay's full relayout pass */
+    LayoutCompute(o);
+    px = o->rcWork.left + (o->rcWork.right - o->rcWork.left - o->L.pw) / 2;
+    py = o->rcWork.top + (o->rcWork.bottom - o->rcWork.top - o->L.ph) / 2;
     if (g_cfg.panelAnchor) {                          /* pin away from the taskbar (Build 2.05) */
         int mi, e, mx = Sc(MARGIN_X_D, o->dpi), my = Sc(MARGIN_Y_D, o->dpi);
         for (mi = 0; mi < g_cMon; mi++) if (g_mons[mi].hMon == o->hMon) break;
@@ -2755,13 +3557,20 @@ static void LayoutOverlay(Overlay* o)
         if (px + o->L.pw > o->rcWork.right)  px = o->rcWork.right - o->L.pw;
         if (py + o->L.ph > o->rcWork.bottom) py = o->rcWork.bottom - o->L.ph;
     }
-    EnsureBackbuffer(o);
+    EnsureBackbuffer(o);                             /* both paths paint into the panel DIB */
     {
-        LARGE_INTEGER tP;                             /* RenderFull alone: shows how much of the relayout is GDI painting */
+        LARGE_INTEGER tP;                             /* RenderFull alone: shows how much of the relayout is painting */
         PerfBegin(&tP);
         EnterCriticalSection(&g_csWin);
-        RenderFull(o);
-        for (p = 0; p < g_cTile; p++) g_win[g_tile[p]].dirty = 0;   /* this full paint consumed every pending flag */
+        if (PaintHit()) {                             /* the pre-painted frame already holds this exact state:
+                                                         the show's dominant cost (the chrome paint) drops out */
+            for (p = 0; p < g_cTile; p++) g_win[g_tile[p]].dirty = 0;
+        } else {
+            g_preValid = 0;                           /* the other overlays must paint too: this one */
+            PaintChromeFull(o);                       /* consumes the dirty flags they would check  */
+            for (p = 0; p < g_cTile; p++) g_win[g_tile[p]].dirty = 0;
+            if (o == &g_ov[g_cOv - 1]) PaintStamp();  /* stamp only once every panel holds the state */
+        }
         LeaveCriticalSection(&g_csWin);
         PerfEnd(&g_perfPaint, &tP);
     }
@@ -2769,12 +3578,22 @@ static void LayoutOverlay(Overlay* o)
     /* paint-then-show: both surfaces already hold their frame while still hidden, so the first
        frame DWM composes is complete — no backdrop-only flash between SetWindowPos and WM_PAINT */
     {
-        HDC bdc = GetDC(o->hBack);                    /* replicate BackdropProc's erase on the hidden surface */
-        if (bdc) {
-            RECT rc = { 0, 0, o->L.pw, o->L.ph };
-            if (o->backKind >= 2) FillRect(bdc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));   /* black = glass */
-            else if (g_th.bPanel) FillRect(bdc, &rc, g_th.bPanel);
-            ReleaseDC(o->hBack, bdc);
+        RECT cr;                                      /* the erase is only owed when the layered
+                                                         surface will be reallocated: an unchanged
+                                                         geometry keeps its content (the same rule
+                                                         the second present below already trusts)
+                                                         and a theme change bumps g_themeEpoch */
+        int same = o->eraseEpoch == g_themeEpoch && GetWindowRect(o->hBack, &cr) &&
+                   cr.right - cr.left == o->L.pw && cr.bottom - cr.top == o->L.ph;
+        if (!same) {
+            HDC bdc = GetDC(o->hBack);                /* replicate BackdropProc's erase on the hidden surface */
+            if (bdc) {
+                RECT rc = { 0, 0, o->L.pw, o->L.ph };
+                if (o->backKind >= 2) FillRect(bdc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));   /* black = glass */
+                else if (g_th.bPanel) FillRect(bdc, &rc, g_th.bPanel);
+                ReleaseDC(o->hBack, bdc);
+            }
+            o->eraseEpoch = g_themeEpoch;
         }
     }
     /* Acrylic needs the NC-active pulse immediately before the show composition (OmniTab).
@@ -2786,6 +3605,7 @@ static void LayoutOverlay(Overlay* o)
         UINT fl = SWP_NOACTIVATE | SWP_NOCOPYBITS | show;
         UINT fb = PlaceFlags(o->hBack, px, py, o->L.pw, o->L.ph, fl);
         UINT ff = PlaceFlags(o->hFront, px, py, o->L.pw, o->L.ph, fl);
+        resized = !(fb & SWP_NOSIZE) || !(ff & SWP_NOSIZE);
         HDWP dw = BeginDeferWindowPos(2);
         if (dw) dw = DeferWindowPos(dw, o->hBack, HWND_TOPMOST, px, py, o->L.pw, o->L.ph, fb);
         if (dw) dw = DeferWindowPos(dw, o->hFront, HWND_TOPMOST, px, py, o->L.pw, o->L.ph, ff);
@@ -2794,9 +3614,12 @@ static void LayoutOverlay(Overlay* o)
             SetWindowPos(o->hFront, HWND_TOPMOST, px, py, o->L.pw, o->L.ph, ff);
         }
     }
-    /* second present only when the layered size actually changed (front is color-keyed layered) */
-    if (show)
+    /* second present only when the layered size actually changed (front is color-keyed layered):
+       a size change makes DWM reallocate the surface and lose the first present's content — an
+       unchanged geometry keeps it, and the full-panel blit after every repeat show is gone */
+    if (show && resized)
         BltOverlay(o, NULL);
+    /* tooltips deferred to UpdateAllTooltips after the show — not on the first-frame path */
     PerfEnd(&g_perfLayout, &tL);
 }
 
@@ -2812,7 +3635,15 @@ static void UpdateAllTooltips(void)
 static void RevealAllThumbs(void)
 {
     int i;
+    s_thumbFlipN = 0;
     for (i = 0; i < g_cOv; i++) UpdateThumbs(&g_ov[i]);
+    if (s_thumbFlipN) {                               /* a tile lost its thumbnail during this pass:
+                                                          its fallback paints in the same reveal tick */
+        EnterCriticalSection(&g_csWin);
+        RepaintTiles(s_thumbFlip, s_thumbFlipN);
+        LeaveCriticalSection(&g_csWin);
+        s_thumbFlipN = 0;
+    }
 }
 
 static void RelayoutAll(void)
@@ -2852,17 +3683,17 @@ static void PaintTile(const Overlay* o, int j, int clear)
 {
     HDC hdc = o->hdc;
     RECT t = o->tr[j], clr, xr, tr, br;
-    int p = o->list[j], dpi = o->dpi, sel = (p == g_iSelected), hot = (p == g_iHot);
-    int hdr = Sc(HDR_H_D, dpi), R = Sc(CORNER_D, dpi), ic = Sc(ICON_D, dpi);
-    int ins = Sc(THUMB_INSET_D, dpi);
-    int gap = Sc(RING_GAP_D, dpi), dk = Sc(RING_DARK_D, dpi), rw = Sc(RING_W_D, dpi);
+    int p = o->list[j], sel = (p == g_iSelected), hot = (p == g_iHot);
+    int hdr = o->mHdr, R = o->mR, ic = o->mIc;
+    int ins = o->mIns;
+    int gap = o->mGap, dk = o->mDk, rw = o->mRw;
     int tagH;
     const WinInfo* w = &g_win[g_tile[p]];
-    HRGN rg;
+    HRGN rg = NULL;
 
-    tagH = TileVdTag(w) ? Sc(15, dpi) : 0;            /* "Desktop N" strip below the thumbnail */
+    tagH = TileVdTag(w) ? o->mTag : 0;                /* "Desktop N" strip below the thumbnail */
 
-    clr = t; InflateRect(&clr, RING_INFLATE(dpi), RING_INFLATE(dpi));   /* must cover what the partial-repaint blit clears */
+    clr = t; InflateRect(&clr, o->mRingInf, o->mRingInf);   /* must cover what the partial-repaint blit clears */
     if (clear) FillRect(hdc, &clr, g_brKey);          /* RenderFull has just keyed the whole panel */
 
     if (sel) {
@@ -2880,8 +3711,14 @@ static void PaintTile(const Overlay* o, int j, int clear)
         SelectObject(hdc, op); SelectObject(hdc, ob);
     }
 
-    rg = CreateRoundRectRgn(t.left, t.top, t.right + 1, t.bottom + 1, 2 * R, 2 * R);
-    SelectClipRgn(hdc, rg);
+    /* the tile's rounded clip region is cached per layout (TileRgnsRebuild): one SelectClipRgn,
+       no CreateRoundRectRgn/DeleteObject churn per painted tile. The inline fallback keeps the
+       paint correct even where no layout has built the region yet. */
+    if (j < o->rgnN && o->rgn[j]) SelectClipRgn(hdc, o->rgn[j]);
+    else {
+        rg = CreateRoundRectRgn(t.left, t.top, t.right + 1, t.bottom + 1, 2 * R, 2 * R);
+        SelectClipRgn(hdc, rg);
+    }
     FillRect(hdc, &t, sel ? g_th.bSel : g_th.bUnsel);
 
     /* Windows 11 frames the thumbnail area with a hairline, and when DWM cannot deliver a
@@ -2889,7 +3726,7 @@ static void PaintTile(const Overlay* o, int j, int clear)
        virtual-desktop tag (if any) carves its strip out of the thumbnail area. */
     br.left = t.left + ins; br.top = t.top + hdr; br.right = t.right - ins; br.bottom = t.bottom - ins - tagH;
     if (o->noThumb[j]) {
-        int fb = Sc(THUMB_FALLBACK_D, dpi);
+        int fb = o->mFb;
         if (w->fsClass == 2) {
             /* exclusive fullscreen: no thumbnail. A cached frame when the opt-in captured one,
                else the black tile labelled as a fullscreen app — title, icon, number, close and
@@ -2917,20 +3754,20 @@ static void PaintTile(const Overlay* o, int j, int clear)
     xr.left = t.right - hdr; xr.top = t.top; xr.right = t.right; xr.bottom = t.top + hdr;
     if (hot && g_bHotX) FillRect(hdc, &xr, g_th.bClose);
     SelectClipRgn(hdc, NULL);
-    DeleteObject(rg);
+    if (rg) DeleteObject(rg);
 
-    DrawIconEx(hdc, t.left + Sc(ICON_X_D, dpi), t.top + (hdr - ic) / 2, TileIcon(w), ic, ic, 0, NULL, DI_NORMAL);
+    DrawIconEx(hdc, t.left + o->mIconX, t.top + (hdr - ic) / 2, TileIcon(w), ic, ic, 0, NULL, DI_NORMAL);
 
-    tr.left = t.left + Sc(TEXT_X_D, dpi); tr.top = t.top; tr.right = t.right - hdr; tr.bottom = t.top + hdr;
+    tr.left = t.left + o->mTextX; tr.top = t.top; tr.right = t.right - hdr; tr.bottom = t.top + hdr;
     if (p < 10) {
         WCHAR num[2];
         RECT nr = tr;
         num[0] = (WCHAR)(p < 9 ? L'1' + p : L'0'); num[1] = 0;      /* the tenth tile answers to 0 */
-        nr.left = tr.right - Sc(16, dpi);
+        nr.left = tr.right - o->mNumW;
         SelectObject(hdc, o->fSmall);
         SetTextColor(hdc, g_th.textDim);
         DrawTextW(hdc, num, 1, &nr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        tr.right = nr.left - Sc(4, dpi);
+        tr.right = nr.left - o->mNumGap;
     }
     SelectObject(hdc, o->fTitle);
     SetTextColor(hdc, g_th.text);
@@ -2966,7 +3803,7 @@ static void RenderSearchBand(const Overlay* o, RECT* band)
     sr.right = o->bw - Sc(MARGIN_X_D, o->dpi);
     sr.bottom = Sc(STRIP_D, o->dpi);
     FillRect(hdc, &sr, g_brKey);
-    wsprintfW(bar, L"%s: %s", Tr(L"Search"), g_szSearch);
+    MakeSearchLabel(bar);
     SelectObject(hdc, o->fSearch);
     SetTextColor(hdc, g_th.text);
     DrawTextW(hdc, bar, -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -3009,6 +3846,7 @@ static void RepaintTiles(const int* ps, int n)
         Overlay* o = &g_ov[k];
         RECT u = { 0, 0, 0, 0 }, rs[4];
         int any = 0, nr = 0;
+        OverlayMetrics(o);
         for (i = 0; i < n; i++) {
             int p = ps[i], j;
             RECT r;
@@ -3016,10 +3854,9 @@ static void RepaintTiles(const int* ps, int n)
             j = o->jOf[p];
             if (j < 0 || j >= o->cnt) continue;
             r = o->tr[j];
-            InflateRect(&r, RING_INFLATE(o->dpi), RING_INFLATE(o->dpi));
-            if (o->hbm && g_bVisible) {                /* paint now: cycling stays instant */
+            InflateRect(&r, o->mRingInf, o->mRingInf);
+            if (g_bVisible && o->hbm) {
                 o->dirty[j] = 0;
-                PaintTile(o, j, 1);
                 if (nr < 4) rs[nr] = r;
                 nr++;
                 if (!any) { u = r; any = 1; } else UnionRect(&u, &u, &r);
@@ -3029,15 +3866,20 @@ static void RepaintTiles(const int* ps, int n)
             }
         }
         if (!any) continue;
-        if (nr <= 4) {                                /* two far-apart tiles (first/last, row wrap) used to blit the */
-            HDC wdc = GetDC(o->hFront);               /* whole union — nearly the entire panel — for two small tiles */
+        PaintChromeDirty(o, ps, n, &u, NULL);         /* D2D clips to u; GDI paints the listed tiles */
+        if (g_cfg.useD2D) {
+            BltOverlay(o, &u);
+        } else if (nr <= 4) {
+            /* blit exactly the painted rects: after a D2D failure this still matches what
+               PaintChromeDirty just painted (the union u would carry more stale pixels) */
+            HDC wdc = GetDC(o->hFront);
             if (wdc) {
                 for (i = 0; i < nr; i++)
                     BitBlt(wdc, rs[i].left, rs[i].top, rs[i].right - rs[i].left, rs[i].bottom - rs[i].top,
                            o->hdc, rs[i].left, rs[i].top, SRCCOPY);
                 ReleaseDC(o->hFront, wdc);
             }
-        } else BltOverlay(o, &u);                     /* many tiles (collector batch): one union blit */
+        } else BltOverlay(o, &u);
     }
 }
 
@@ -3111,7 +3953,8 @@ static int MoveSelection(int dir)
 
 static int HitTest(const Overlay* o, int x, int y, int* onX)
 {
-    int j, hdr = Sc(HDR_H_D, o->dpi);
+    int j, hdr = o->mHdr;                             /* the cached per-dpi metric: this runs on every
+                                                         WM_MOUSEMOVE (OverlayMetrics filled it at layout) */
     *onX = 0;
     for (j = 0; j < o->cnt; j++) {
         const RECT* r = &o->tr[j];
@@ -3251,27 +4094,41 @@ static int RestoreMinimized(HWND hwnd, DWORD dl)
 static void SwitchToWindow(HWND hwnd)
 {
     /* Fast Alt+Tab path (AltTabio #77): unlock FG once; never inject synthetic Alt while the
-       hook holds physical Alt; prefer SwitchToThisWindow; acquire FG permission via our own
-       tool window first when the panel is up so SetForegroundWindow on the target does not
-       flash its taskbar button; AttachThreadInput only to a responsive *foreground* thread. */
+       hook holds physical Alt; prefer SwitchToThisWindow; acquire FG via our message window
+       first so SetForegroundWindow on the target does not flash its taskbar button;
+       AttachThreadInput only to a responsive *foreground* thread. */
     DWORD dl = GetTickCount() + HOOK_BUDGET_MS;
     if (IsWindow(hwnd)) {
         int max = IsIconic(hwnd) ? RestoreMinimized(hwnd, dl) : 0;
         int altHeld = (GetAsyncKeyState(VK_MENU) & 0x8000) || g_hkAlt;
         LockSetForegroundWindow(LSFW_UNLOCK);
-        /* 0) when the overlay is up, pull FG onto our process first (NOACTIVATE surfaces cannot
-           keep it, but the attempt still grants the process the right to set it next). */
-        if (g_bVisible && g_hMsgWnd && GetForegroundWindow() != hwnd) {
-            SetForegroundWindow(g_hMsgWnd);
+        /* 0) Pull FG onto our message window whenever this process currently owns FG (or the
+           panel is still logically up). HideSwitcher hides surfaces before switching but keeps
+           g_hkVis set so we still take this path — otherwise SetForegroundWindow(target) fails
+           and Windows flashes the taskbar button. */
+        {
+            HWND fg = GetForegroundWindow();
+            DWORD fgPid = 0;
+            if (fg) GetWindowThreadProcessId(fg, &fgPid);
+            if (g_hMsgWnd && hwnd != g_hMsgWnd &&
+                (fgPid == GetCurrentProcessId() || g_bVisible || g_hkVis))
+                SetForegroundWindow(g_hMsgWnd);
         }
         /* 1) historical fast path */
         if (pSwitchToThisWindow) {
             pSwitchToThisWindow(hwnd, TRUE);
             if (!IsInFront(hwnd)) WaitFront(hwnd, 40, dl);
         }
-        /* 2) SetForegroundWindow; synthetic Alt only when nothing holds the real one */
+        /* 2) SetForegroundWindow; synthetic Alt only when nothing holds the real one.
+           Build 3.06: Shift or Ctrl physically held must also veto the tap — the system
+           combines a fresh Alt-down with a still-held Shift/Ctrl into the language-change
+           combo (LAlt+Shift / Ctrl+Shift), which switched the user's keyboard layout under
+           their fingers; a reverse Alt+Shift+Tab commit keeps Shift down past the switch,
+           so this was not hypothetical. Skipping the tap costs nothing: step 0 already
+           pulled FG onto our message window and step 3 remains as the fallback. */
         if (!IsInFront(hwnd)) {
-            if (!altHeld) SendKeyTap(VK_MENU);
+            if (!altHeld && GetAsyncKeyState(VK_SHIFT) >= 0 && GetAsyncKeyState(VK_CONTROL) >= 0)
+                SendKeyTap(VK_MENU);
             BringWindowToTop(hwnd);
             SetForegroundWindow(hwnd);
             WaitFront(hwnd, 50, dl);
@@ -3292,6 +4149,15 @@ static void SwitchToWindow(HWND hwnd)
             }
         }
         if (max && IsWindow(hwnd) && !IsIconic(hwnd) && !IsZoomed(hwnd)) ShowWindowAsync(hwnd, SW_SHOWMAXIMIZED);
+        /* kill any taskbar attention flash the OS started when FG briefly failed */
+        if (IsWindow(hwnd)) {
+            FLASHWINFO fi;
+            ZeroMemory(&fi, sizeof(fi));
+            fi.cbSize = sizeof(fi);
+            fi.hwnd = hwnd;
+            fi.dwFlags = FLASHW_STOP;
+            FlashWindowEx(&fi);
+        }
     }
     RepairAltState();
 }
@@ -3386,7 +4252,15 @@ static void TileMenu(HWND owner, int p)
     InterlockedExchange(&g_hkMenu, 1);
     g_sessionBase = g_session;
     g_session = SESSION_MENU;                         /* Alt-up means nothing while the menu is open */
-    cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, owner, NULL);
+    /* owner is WS_EX_NOACTIVATE TOPMOST: without a brief foreground pulse TrackPopupMenu
+       often returns 0 (no menu). Harmless on the GDI path; required when D2D slows paints. */
+    {
+        HWND prev = GetForegroundWindow();
+        SetForegroundWindow(owner);
+        cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                             pt.x, pt.y, 0, owner, NULL);
+        if (prev && IsWindow(prev)) SetForegroundWindow(prev);
+    }
     g_session = g_sessionBase;
     InterlockedExchange(&g_hkMenu, 0);
     DestroyMenu(m);
@@ -3419,12 +4293,8 @@ static void ShowSwitcher(int dir, int how)
         g_cMon = 0; EnumDisplayMonitors(NULL, NULL, EnumMonCb, 0);
         g_monDirty = 0;
     }
-    if (!g_cMon) { g_hkActive = 0; g_session = SESSION_IDLE; return; }
-    {
-        HMONITOR act = g_cfg.activeIsCursor ? MonitorFromCursor() : MonitorFromForeground();
-        g_iActiveMon = 0;
-        for (m = 0; m < g_cMon; m++) if (g_mons[m].hMon == act) { g_iActiveMon = m; break; }
-    }
+    if (!g_cMon) { g_hkActive = 0; SessionEnd(); return; }            /* no monitors: balance the chord ledger too */
+    g_iActiveMon = ActiveMonitorIndex();
     g_bBigIcons = g_mons[g_iActiveMon].dpi >= 120;
     InterlockedIncrement(&g_colGen);                  /* new generation BEFORE the snapshot: the titles it reads count as fresh */
     {
@@ -3434,7 +4304,7 @@ static void ShowSwitcher(int dir, int how)
         RebuildTiles();
         FsModeRefresh();                              /* fullscreen classification for this session */
         FsClassRefresh();
-        if (!g_cWin) { g_hkActive = 0; g_session = SESSION_IDLE; return; }
+        if (!g_cWin) { g_hkActive = 0; SessionEnd(); return; }        /* nothing to switch: balance the ledger */
         n = g_cTile;
         g_iSelected = n > 1 ? (dir == 1 ? n - 1 : 1) : (n ? 0 : -1);
         /* quick tap: switch without ever showing the panel. Alt-chord only — the sticky owners stay
@@ -3442,27 +4312,26 @@ static void ShowSwitcher(int dir, int how)
            if the system key state has not caught up yet. */
         if (how == 0 && n && (!(GetAsyncKeyState(VK_MENU) & 0x8000) || !g_hkAlt)) {
             SwitchToWindow(g_win[g_tile[g_iSelected]].hwnd);
-            g_hkActive = 0;
-            g_session = SESSION_IDLE;
+            g_hkActive = 0;                           /* the quick-tap commit clears the hook's view too */
+            SessionEnd();                             /* the quick-tap commit balances the ledger like every other */
             return;
         }
-        if (!g_th.bPanel || g_themeDirty || SystemThemeChanged()) { BuildTheme(); g_themeDirty = 0; }
+        if (!g_th.bPanel || g_themeDirty || SystemThemeChanged()) {
+            BuildTheme();
+            g_themeDirty = 0;
+        }
         g_hkVis = 1;                                  /* hook, poll and collector see a consistent state */
         g_bVisible = 1;
         g_bAltShown = (how == 0);
         g_hFgAtShow = how ? GetForegroundWindow() : NULL;
-        g_cOv = 0;
-        for (m = 0; m < g_cMon; m++) {
-            Overlay* o;
-            if (!g_cfg.showOnAllMonitors && m != g_iActiveMon) continue;
-            o = &g_ov[g_cOv];
-            if (!o->hFront && !CreateOverlayWindows(o)) continue;
-            o->hMon = g_mons[m].hMon; o->rcWork = g_mons[m].rcWork; o->dpi = g_mons[m].dpi;
-            EnsureFonts(o);
-            PrepareBackdrop(o);
-            g_cOv++;
-        }
-        if (!g_cOv) { g_hkVis = 0; g_bVisible = 0; g_hkActive = 0; g_bAltShown = 0; g_session = SESSION_IDLE; return; }
+        /* Build 3.06: capture the typing layout from whatever window is foreground NOW —
+           before this call changes anything. For the Alt chord that is still the app the
+           user came from (g_hFgAtShow is deliberately NULL there, so it cannot be used);
+           for the tray flow it is our own window, whose layout is as good as any. A NULL
+           fg yields thread id 0 and GetKeyboardLayout answers our own layout. */
+        g_hklShow = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), NULL));
+        BuildOverlaySlots(1);
+        if (!g_cOv) { g_hkVis = 0; g_bVisible = 0; g_hkActive = 0; g_bAltShown = 0; SessionEnd(); return; }   /* no slot: balance the ledger */
         /* all chrome first (every monitor). Live DWM previews land on the next pump tick
            (WM_APP_THUMBS) so the user sees icons/titles one frame earlier on large sets. */
         for (m = 0; m < g_cOv; m++) LayoutOverlay(&g_ov[m]);
@@ -3501,22 +4370,34 @@ static void HideSwitcher(int doSwitch)
     if (g_hWinEvtD) { UnhookWinEvent(g_hWinEvtD); g_hWinEvtD = NULL; }
     if (g_hWinEvtN) { UnhookWinEvent(g_hWinEvtN); g_hWinEvtN = NULL; }
     FsFrameFree();                                    /* the frame cache is a session thing */
+    {
+        HWND to = NULL;
+        if (doSwitch && g_iSelected >= 0 && g_iSelected < g_cTile)
+            to = g_win[g_tile[g_iSelected]].hwnd;
+        /* dismiss chrome first; keep g_hkVis so SwitchToWindow still sees we own FG rights */
+        for (i = 0; i < g_cOv; i++) {
+            if (g_ov[i].hTip) SendMessageW(g_ov[i].hTip, TTM_POP, 0, 0);
+            ShowWindow(g_ov[i].hFront, SW_HIDE);
+            ShowWindow(g_ov[i].hBack, SW_HIDE);
+        }
+        if (to) SwitchToWindow(to);
+        HideThumbs();                                 /* after the switch: DWM work must not delay FG */
+    }
     g_bVisible = 0;
     g_bAltShown = 0;
     g_hkVis = 0;
+    g_hklShow = 0;                                    /* Build 3.06: the captured typing layout goes with the session */
     g_hkActive = 0; g_hkSearch = 0;
-    for (i = 0; i < g_cOv; i++) {                     /* dismiss first: panel gone before any switch work */
-        if (g_ov[i].hTip) SendMessageW(g_ov[i].hTip, TTM_POP, 0, 0);
-        ShowWindow(g_ov[i].hFront, SW_HIDE);
-        ShowWindow(g_ov[i].hBack, SW_HIDE);
-    }
-    if (doSwitch && g_iSelected >= 0 && g_iSelected < g_cTile)
-        SwitchToWindow(g_win[g_tile[g_iSelected]].hwnd);
-    HideThumbs();                                     /* park DWM thumbs; registrations stay warm. AFTER the
-                                                         switch: these per-thumbnail DWM calls (a few ms on
-                                                         busy sets) must not delay the target coming forward */
-    for (i = 0; i < g_cOv; i++) FreeBackbuffer(&g_ov[i], 0);
-    DibPoolAge(0);                                    /* panel closed: drop free DIBs past the keep budget / idle age */
+    g_preValid = 0;                                   /* session-end partial paints left the frame */
+    /* Always free panel DIBs on hide when D2D; GDI keeps small ones warm. The D2D factories
+       now STAY warm after a hide (Build 3.08c): the old 5 s one-shot release made every
+       chord past the idle window pay D2D1CreateFactory + DWriteCreateFactory + the full
+       RT/font/brush/icon rebuild on the next show, and the create/release cycle per use was
+       what private bytes slowly climbed (14→16 MB over an hour). Idle RSS barely changes —
+       the per-overlay RTs, fonts, brushes and icon bitmaps still drop at hide — and the
+       repeat show paints immediately instead of rebuilding the world. */
+    for (i = 0; i < g_cOv; i++) FreeBackbuffer(&g_ov[i], g_cfg.useD2D ? 1 : 0);
+    DibPoolAge(g_cfg.useD2D ? 1 : 0);
     g_szSearch[0] = 0; g_iHot = -1; g_bHotX = 0; g_pressP = -1;
     SessionEnd();
 }
@@ -3555,10 +4436,33 @@ static LRESULT CALLBACK OverlayProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         HDC hdc = BeginPaint(hWnd, &ps);
         if (o && g_bVisible && o->hbm) {
             EnterCriticalSection(&g_csWin);
-            RenderDirty(o);
+            if (o->hbm) {
+                if (g_cfg.useD2D) {
+                    /* a whole-surface invalidation keeps the complete repaint; a partial one
+                       (a stray invalidate between pre-paint and show, a DWM nudge) repaints
+                       only the clipped band — the same dirty-region discipline the GDI path's
+                       RenderDirty has always had. A full clear here used to rewrite the whole
+                       DIB from the live state on EVERY invalidation. */
+                    if (ps.rcPaint.left <= 0 && ps.rcPaint.top <= 0 &&
+                        ps.rcPaint.right >= o->bw && ps.rcPaint.bottom >= o->bh) {
+                        PaintChromeFull(o);
+                    } else {
+                        WCHAR bar[MAX_SEARCH + 288];
+                        int wasD2d = g_cfg.useD2D;
+                        LPCWSTR label = MakeSearchLabel(bar);
+                        PaintChromeDirty(o, NULL, 0, &ps.rcPaint, label);
+                        if (wasD2d && !g_cfg.useD2D)
+                            RenderFull(o);            /* one-shot D2D→GDI fallback: the clipped
+                                                         pass painted nothing, so the whole panel
+                                                         must be rebuilt on the GDI path now */
+                    }
+                }
+                else RenderDirty(o);
+            }
             LeaveCriticalSection(&g_csWin);
-            BitBlt(hdc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left,
-                ps.rcPaint.bottom - ps.rcPaint.top, o->hdc, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+            if (o->hdc)
+                BitBlt(hdc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left,
+                    ps.rcPaint.bottom - ps.rcPaint.top, o->hdc, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
         }
         EndPaint(hWnd, &ps);
         return 0;
@@ -3670,13 +4574,14 @@ static LRESULT CALLBACK OverlayProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
    around the cursor, which zooms in, follows the mouse, and ends at the first key press or mouse
    click, exactly like PowerToys; on entry the spotlight zooms from PowerToys' 200 % initial
    radius down to 100 % over its 500 ms animation, and the wheel resizes the circle live.
-   Efficiency: ONE layered window covering the whole virtual screen, so no part of any monitor
-   can ever escape the dim (a window that slid with the cursor used to leave bright zones near
-   the screen edges — that was the "illumination" bug). The texture is premultiplied per-pixel
-   alpha, black everywhere except the circle, so only its alpha byte ever changes; following
-   the cursor rewrites the alpha of the band between the previous and the next circle (constant
-   restore + radial carve, integer math, no division inside the disk) and pushes one
-   UpdateLayeredWindowIndirect with a dirty rect — the compositor only touches what moved.
+   Efficiency: one layered window + DIB per physical monitor (Build 2.17), so every part of
+   every monitor is dimmed, presents stay local to the monitor that changed, and a circle
+   that crosses a bezel simply appears in both surfaces. The texture is premultiplied
+   per-pixel alpha, black everywhere except the circle, so only its alpha byte ever changes;
+   following the cursor rewrites the alpha of the band between the previous and the next
+   circle (constant restore + radial carve, integer math, no division inside the disk) and
+   pushes one UpdateLayeredWindowIndirect with a dirty rect — the compositor only touches
+   what moved.
    An 8 ms timer guarantees smooth tracking even when the moves are coalesced. The window is
    input-transparent (WS_EX_TRANSPARENT) and owns NO input: a WH_MOUSE_LL observer, installed
    only while the spotlight is up or the shake detector is armed and removed afterwards so the
@@ -3715,15 +4620,51 @@ typedef struct {
     HDC      dc;
     int      cx, cy;
     RECT     rc;                         /* physical screen rect this surface covers */
+    FmmD2dMon d2d;                       /* DirectComposition target + visual (D2D path) */
+    BYTE     d2dOn;                      /* this monitor renders through DComp, not ULW */
 } FmmMon;
 
 static FmmMon  g_fmm[MAX_MONITORS];
 static int     g_cFmm;
+static BYTE    s_fmmD2dOff;              /* the DComp path failed once: GDI carries this session */
+static BYTE    s_fmmD2dFail;             /* consecutive DComp frames that failed to land (device loss) */
+static BYTE    s_fmmRetry;               /* last pass dropped a frame: retry even at rest (Build 3.07) */
 static int     g_rFmmBase;               /* spotlight radius at 100 % (dpi-scaled) */
 static int     g_rFmm;                   /* radius currently carved */
 static POINT   g_ptFmm;                  /* screen point the circle is carved for */
 static DWORD   g_fmmAnimEnd;             /* GetTickCount() when the zoom lands; 0 = done */
 static BYTE    g_fmmHiRes;               /* timeBeginPeriod(1) is ours while the entry zoom runs */
+
+/* Find My Mouse rides DirectComposition when the D2D option is on (Build 3.03): no CPU dim
+   texture, no per-pixel carve, no layered-window copy, and nothing resident while idle.
+   One-shot fallback: any failure switches the whole session back to the layered windows.
+   FmmD2dBroken counts the DComp frames that failed to land (FmmD2dRender returns 0); a
+   stale-surface hiccup heals itself on the next frame, but a lost D3D device fails every
+   frame — three in a row means the chain is dead, and the recovery must free the monitors'
+   targets BEFORE the device (FmmFree's exact order), so it happens here and not inside
+   4TabD2D.cpp (Build 3.05). Returns 1 when it rebuilt the session — the caller must then
+   abandon whatever loop it was in: g_fmm and g_cFmm belong to the new session now. */
+static void FmmFree(void);                           /* defined below: the recovery frees the monitors
+                                                         before the device chain, in that exact order */
+static void FmmShow(void);
+
+static int FmmD2dBroken(void)
+{
+    if (++s_fmmD2dFail < 3) return 0;
+    s_fmmD2dFail = 0;
+    s_fmmD2dOff = 1;
+    g_bFmmOn = 0;
+    FmmFree();                                        /* targets first, then the device chain */
+    FmmShow();                                        /* the running spotlight rebuilds on GDI at once:
+                                                         same activation, no user action needed */
+    return 1;
+}
+
+static int FmmUseD2D(void)
+{
+    if (!g_cfg.useD2D || s_fmmD2dOff) return 0;
+    return FmmD2dWarm();
+}
 
 typedef struct { RECT r[MAX_MONITORS]; int n; } FmmEnum;
 
@@ -3737,14 +4678,48 @@ static BOOL CALLBACK FmmMonEnumCb(HMONITOR hMon, HDC hdc, LPRECT prc, LPARAM lp)
 
 /* alpha of the feather pixels of one row between xa and xb (clamped to the texture): ramps from
    0 at radius r to the dim level at r + r/3 with one multiply per pixel (K = DIM / den in Q16).
-   Black is premultiplied by any alpha, so only the alpha byte matters. */
+   Black is premultiplied by any alpha, so only the alpha byte matters.
+   The feather ring is the one genuinely arithmetic hot loop in the program (up to ~125 passes a
+   second while the spotlight follows the cursor), so on x86/x64 the SSE2 body fills four pixels
+   per pass — the squares ride |dx| (safe unsigned widening through _mm_mul_epu32) and the single
+   32x32 multiply runs on its even-lane form twice per group. SSE2 is the architectural baseline
+   of both x86 and x64, so no CPUID dispatch is needed and no CPU is excluded; ARM64 keeps the
+   plain C body below, which the compiler vectorizes to NEON on its own — one source, no forks,
+   no assembler. The results are bit-identical to the scalar body. */
 static void FmmFeather(DWORD* row, int W, int xa, int xb, int cx, int dy2, int R2, unsigned K)
 {
+    int t2 = dy2 - R2;
     if (xa < 0) xa = 0;
     if (xb >= W) xb = W - 1;
+#if defined(_M_IX86) || defined(_M_X64)
+    if (W <= 32768) {                              /* |dx| must fit the 16-bit-safe square */
+        const __m128i vK    = _mm_set1_epi32((int)K);
+        const __m128i vT2   = _mm_set1_epi32(t2);
+        while (xb - xa + 1 >= 4) {
+            int dx0 = xa - cx;
+            __m128i d   = _mm_setr_epi32(dx0, dx0 + 1, dx0 + 2, dx0 + 3);
+            __m128i sra = _mm_srai_epi32(d, 31);
+            __m128i da  = _mm_sub_epi32(_mm_xor_si128(d, sra), sra);   /* |dx|: the square is
+                                                                          unsigned-safe */
+            __m128i sqE = _mm_mul_epu32(da, da);           /* [dx0^2, (dx0+2)^2] as 64-bit */
+            __m128i daS = _mm_srli_si128(da, 4);
+            __m128i sqO = _mm_mul_epu32(daS, daS);         /* [(dx0+1)^2, (dx0+3)^2] */
+            __m128i tE  = _mm_add_epi32(sqE, vT2);         /* low dwords = dx^2 + dy2 - R2 */
+            __m128i tO  = _mm_add_epi32(sqO, vT2);
+            __m128i aE  = _mm_srli_epi64(_mm_mul_epu32(tE, vK), 16);   /* *K >> 16, 64-bit exact;
+                                                                          alpha in dwords 0 and 2 */
+            __m128i aO  = _mm_srli_epi64(_mm_mul_epu32(tO, vK), 16);
+            aE = _mm_shuffle_epi32(aE, _MM_SHUFFLE(2, 0, 2, 0));      /* [a0, a2, a0, a2] */
+            aO = _mm_shuffle_epi32(aO, _MM_SHUFFLE(2, 0, 2, 0));      /* [a1, a3, a1, a3] */
+            __m128i a   = _mm_slli_epi32(_mm_unpacklo_epi32(aE, aO), 24);   /* [a0, a1, a2, a3] */
+            _mm_storeu_si128((__m128i*)(row + xa), a);
+            xa += 4;
+        }
+    }
+#endif
     for (; xa <= xb; xa++) {
         int dx = xa - cx;
-        row[xa] = (((unsigned)(dx * dx + dy2 - R2) * K) >> 16) << 24;
+        row[xa] = (((unsigned)(dx * dx + t2) * K) >> 16) << 24;
     }
 }
 
@@ -3828,9 +4803,10 @@ static void FmmPresentMon(FmmMon* m, const RECT* dirty)
 static void FmmUpdate(POINT pt, int r)
 {
     RECT aScr, bScr, uScr;
-    int i, eOld, eNew;
+    int i, eOld, eNew, d2dDrawn = 0, failed = 0;
     if (!g_cFmm) return;
-    if (pt.x == g_ptFmm.x && pt.y == g_ptFmm.y && r == g_rFmm) return;
+    if (!s_fmmRetry && pt.x == g_ptFmm.x && pt.y == g_ptFmm.y && r == g_rFmm) return;
+    s_fmmRetry = 0;
 
     /* screen-space boxes (feather included) of the old and new circles */
     eOld = g_rFmm + (g_rFmm / 3 ? g_rFmm / 3 : 1);
@@ -3843,28 +4819,60 @@ static void FmmUpdate(POINT pt, int r)
 
     for (i = 0; i < g_cFmm; i++) {
         FmmMon* m = &g_fmm[i];
-        RECT inter, local, clip;
+        RECT inter, clip;
         int cx, cy;
-        if (!m->bits) continue;
+        if (!m->d2dOn && !m->bits) continue;
         if (!IntersectRect(&inter, &uScr, &m->rc)) continue;   /* this monitor is untouched */
-        /* local dirty = inter offset into the monitor texture */
-        local.left   = inter.left   - m->rc.left;
-        local.top    = inter.top    - m->rc.top;
-        local.right  = inter.right  - m->rc.left;
-        local.bottom = inter.bottom - m->rc.top;
-        clip = local;
+        /* local dirty = the old∪new circle box offset into this monitor's texture, clamped —
+           the ONE clip both render paths draw (the D2D and GDI branches used to hand-copy it) */
+        clip.left   = inter.left   - m->rc.left;
+        clip.top    = inter.top    - m->rc.top;
+        clip.right  = inter.right  - m->rc.left;
+        clip.bottom = inter.bottom - m->rc.top;
         if (clip.left < 0) clip.left = 0;
         if (clip.top < 0) clip.top = 0;
         if (clip.right > m->cx) clip.right = m->cx;
         if (clip.bottom > m->cy) clip.bottom = m->cy;
         if (clip.left >= clip.right || clip.top >= clip.bottom) continue;
-        FmmFillDim(m, &clip);
         cx = pt.x - m->rc.left;
         cy = pt.y - m->rc.top;
+        if (m->d2dOn) {                               /* DComp: the gradient does the whole carve */
+            if (FmmD2dRender(&m->d2d, cx, cy, r, &clip, FMM_DIM)) {
+                s_fmmD2dFail = 0;                         /* this frame landed: the chain is alive */
+                d2dDrawn = 1;
+            } else if (FmmD2dBroken())
+                return;                                   /* rebuilt underneath this pass: g_fmm and
+                                                              g_cFmm belong to the new session now,
+                                                              finishing the old loop would run it over
+                                                              the fresh monitors and re-poison the
+                                                              state it just wrote (Build 3.07) */
+            else
+                failed = 1;                               /* a dropped frame: this monitor shows
+                                                              nothing until its surface is rebuilt */
+            continue;
+        }
+        FmmFillDim(m, &clip);
         FmmCarve((DWORD*)m->bits, m->cx, m->cy, cx, cy, r);
         FmmPresentMon(m, &clip);
     }
-    g_ptFmm = pt; g_rFmm = r;
+    if (d2dDrawn)
+        FmmD2dCommit();                               /* one composition frame for the whole pass —
+                                                         skipped on ticks no monitor drew (Build 3.06:
+                                                         a Commit with nothing pending still costs a
+                                                         composition round-trip at follow rate) */
+    /* Build 3.07: the tracked circle only advances when the whole pass landed. A failed frame
+       leaves the screen showing the PREVIOUS carve while the old code stamped (pt, r) into
+       g_ptFmm/g_rFmm anyway — the next pass then computed its restore-union from a state the
+       screen never had, the real old circle fell outside it and its hole never went back to
+       dim: a trail no later frame ever cleaned. Keeping the old state costs one extra fill on
+       the recovery tick (the recreated surface is painted whole) and restores exactly.
+       s_fmmRetry re-runs a failed pass even when the cursor stands still — otherwise a dropped
+       frame would leave its monitor undimmed until the next move. */
+    if (failed)
+        s_fmmRetry = 1;
+    else {
+        g_ptFmm = pt; g_rFmm = r;
+    }
 }
 
 /* one zoom / tracking tick — driven by the TM_FMMTRACK timer and by the mouse hook's move ticks */
@@ -4079,7 +5087,8 @@ static void ShakeTimerSync(void)
 }
 
 /* window and texture go together: the system keeps its own copy of a layered window's bitmap,
-   so freeing only the texture would not give the memory back */
+   so freeing only the texture would not give the memory back (the D2D path has no texture:
+   its surface is dropped the moment the spotlight hides, so idle bytes are zero) */
 /* the wheel size survives restarts. It is written when the spotlight texture is given back (idle
    timer, desktop change, exit, logoff) and never inside FmmHide: a synchronous INI write there —
    tens of milliseconds behind a busy antivirus — would stall the UI thread right after the dismiss */
@@ -4098,6 +5107,8 @@ static void FmmFree(void)
     FmmFlushRadius();
     for (i = 0; i < g_cFmm; i++) {
         FmmMon* m = &g_fmm[i];
+        /* a DirectComposition target pins its window: release it before DestroyWindow */
+        if (m->d2dOn) { FmmD2dFree(&m->d2d); m->d2dOn = 0; }
         if (m->hWnd) { DestroyWindow(m->hWnd); m->hWnd = NULL; }
         if (m->dc) {
             if (m->bmpOld) SelectObject(m->dc, m->bmpOld);
@@ -4108,15 +5119,17 @@ static void FmmFree(void)
         SetRectEmpty(&m->rc);
     }
     g_cFmm = 0;
+    /* the D3D/D2D/DComp devices go with the surfaces (they are small, but the idle program
+       keeps nothing): FmmD2dWarm re-binds on the next show, inside the entry zoom's budget */
+    FmmD2dShutdown();
 }
 
-/* allocate a fully-dim DIB + DC for one monitor; 0 = failed (caller frees everything) */
+/* allocate a fully-dim DIB + DC for one monitor; 0 = failed (caller frees everything).
+   m->rc is already recorded by FmmEnsure for both paths (Build 3.06). */
 static int FmmAllocMon(FmmMon* m, const RECT* rc)
 {
-    DWORD* px;
-    int W = rc->right - rc->left, H = rc->bottom - rc->top, y;
-    size_t i;
-    m->rc = *rc;
+    int W = rc->right - rc->left, H = rc->bottom - rc->top;
+    RECT all;
     m->bmp = DibAcquire(W, H, &m->bits);
     m->dc = m->bmp ? CreateCompatibleDC(NULL) : NULL;
     if (!m->dc) {
@@ -4126,36 +5139,70 @@ static int FmmAllocMon(FmmMon* m, const RECT* rc)
     }
     m->bmpOld = (HBITMAP)SelectObject(m->dc, m->bmp);
     m->cx = W; m->cy = H;
-    px = (DWORD*)m->bits;
-    for (i = 0; i < (size_t)W; i++) px[i] = (DWORD)FMM_DIM << 24;
-    for (y = 1; y < H; y++) memcpy(px + (size_t)y * W, px, (size_t)W * sizeof(DWORD));
+    all.left = 0; all.top = 0; all.right = W; all.bottom = H;
+    FmmFillDim(m, &all);                          /* the same row-memcpy fill the restore path uses */
     return 1;
 }
 
-/* ensure one layered window + texture per physical monitor matching current topology */
+/* ensure one spotlight window per physical monitor matching current topology: a
+   DirectComposition visual when the D2D path is on, a layered window + DIB otherwise */
 static int FmmEnsure(void)
 {
     FmmEnum en;
-    int i, same;
+    int i, same, useD2;
     en.n = 0;
     EnumDisplayMonitors(NULL, NULL, FmmMonEnumCb, (LPARAM)&en);
     if (en.n <= 0) return 0;
 
     same = (en.n == g_cFmm);
     for (i = 0; same && i < en.n; i++)
-        same = EqualRect(&en.r[i], &g_fmm[i].rc) && g_fmm[i].bmp && g_fmm[i].hWnd;
+        same = EqualRect(&en.r[i], &g_fmm[i].rc) && g_fmm[i].hWnd &&
+               (g_fmm[i].d2dOn ? g_fmm[i].d2d.target != NULL : g_fmm[i].bmp != NULL);
     if (same) return 1;
 
     FmmFree();                                        /* topology or missing surface: rebuild */
 
+    useD2 = FmmUseD2D();
     for (i = 0; i < en.n; i++) {
         FmmMon* m = &g_fmm[i];
         RECT rc = en.r[i];
-        m->hWnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT |
-                                  WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            APP_FMM, L"", WS_POPUP, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
-            NULL, NULL, g_hInst, NULL);
-        if (!m->hWnd || !FmmAllocMon(m, &rc)) { FmmFree(); return 0; }
+        DWORD ex = WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        m->d2dOn = (BYTE)useD2;
+        /* Build 3.06: the screen rect MUST be recorded for BOTH paths, not only the layered
+           one (FmmAllocMon). The 3.03-3.05 D2D branch only set m->cx/m->cy, so m->rc stayed
+           empty after FmmFree's SetRectEmpty and the whole D2D spotlight broke in exactly
+           the two ways that were reported: FmmShow moved the window to (0,0) of the virtual
+           screen (SetWindowPos uses m->rc.left/top — the "misplaced layer") and FmmUpdate
+           intersected against an empty rect, so no monitor ever re-rendered ("the circle
+           does not move"). The GDI path never saw this: FmmAllocMon set m->rc itself. */
+        m->rc = rc;
+        /* the DComp target refuses WS_EX_LAYERED — that style belongs to the GDI path only.
+           The D2D host also drops the redirection bitmap: the window is never GDI-painted,
+           yet DWM would otherwise keep a monitor-sized surface for it alive while the
+           (hidden) window exists — 8 MB at 1440p, 33 MB per 4K monitor — on top of the
+           composed spotlight itself. WS_EX_NOREDIRECTIONBITMAP is the standard host style
+           for a composition target and cannot break anything here: this path already
+           requires Windows 8 (ID2D1Factory1 + dcomp.dll), so Vista/7 never reach it. */
+        m->hWnd = CreateWindowExW(useD2 ? (ex | WS_EX_NOREDIRECTIONBITMAP)
+                                        : (ex | WS_EX_LAYERED), APP_FMM, L"", WS_POPUP,
+            rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, NULL, NULL, g_hInst, NULL);
+        /* Build 3.06: a failure here previously called FmmFree while g_cFmm still held the
+           PREVIOUS build's count — the windows and DComp targets created in this very pass
+           leaked (handles + the DComp target pinning each HWND). Count this pass up to the
+           failed entry so FmmFree reaches them: entry i's hWnd is freed when non-NULL, and
+           a NULL hWnd is simply skipped. */
+        if (!m->hWnd) { g_cFmm = i + 1; FmmFree(); return 0; }
+        if (useD2) {
+            if (!FmmD2dEnsure(&m->d2d, m->hWnd, rc.right - rc.left, rc.bottom - rc.top)) {
+                g_cFmm = i + 1; FmmFree();
+                s_fmmD2dOff = 1;                      /* one-shot fallback this session */
+                return FmmEnsure();                   /* retry once, now on the layered path */
+            }
+            m->cx = rc.right - rc.left; m->cy = rc.bottom - rc.top;
+        } else if (!FmmAllocMon(m, &rc)) {
+            g_cFmm = i + 1; FmmFree();
+            return 0;
+        }
     }
     g_cFmm = en.n;
     return 1;
@@ -4166,7 +5213,7 @@ static LONGLONG FmmTotalBytes(void)
     int i;
     LONGLONG t = 0;
     for (i = 0; i < g_cFmm; i++)
-        t += (LONGLONG)g_fmm[i].cx * g_fmm[i].cy * 4;
+        if (!g_fmm[i].d2dOn) t += (LONGLONG)g_fmm[i].cx * g_fmm[i].cy * 4;
     return t;
 }
 
@@ -4185,15 +5232,32 @@ static void FmmShow(void)
     g_ptFmm = pt;
     g_rFmm = 2 * R;                                   /* entry zoom: 200 % → 100 % */
     s_fmmMoveTick = 0;
+    s_fmmRetry = 0;
 
     /* carve + present every monitor first, then show them together — avoids one monitor
        lighting up a frame before its neighbour when the circle straddles a bezel */
     for (i = 0; i < g_cFmm; i++) {
         FmmMon* m = &g_fmm[i];
         int cx = pt.x - m->rc.left, cy = pt.y - m->rc.top;
-        FmmCarve((DWORD*)m->bits, m->cx, m->cy, cx, cy, g_rFmm);
-        FmmPresentMon(m, NULL);
+        if (m->d2dOn) {
+            RECT all;
+            all.left = 0; all.top = 0; all.right = m->cx; all.bottom = m->cy;
+            if (!FmmD2dRender(&m->d2d, cx, cy, g_rFmm, &all, FMM_DIM)) {
+                /* the very first frame is the whole show on this path: a failure here is not
+                   a hiccup the follow ticks can paper over — fall back before anything is
+                   visible, exactly like FmmEnsure's own one-shot retry */
+                s_fmmD2dOff = 1;
+                s_fmmD2dFail = 0;
+                FmmFree();                                /* targets first, then the device chain */
+                return FmmShow();                         /* retry once, now on the layered path */
+            }
+            s_fmmD2dFail = 0;
+        } else {
+            FmmCarve((DWORD*)m->bits, m->cx, m->cy, cx, cy, g_rFmm);
+            FmmPresentMon(m, NULL);
+        }
     }
+    FmmD2dCommit();                                   /* one composition frame for every monitor */
     for (i = 0; i < g_cFmm; i++) {
         FmmMon* m = &g_fmm[i];
         SetWindowPos(m->hWnd, HWND_TOPMOST, m->rc.left, m->rc.top, m->cx, m->cy,
@@ -4222,14 +5286,18 @@ static void FmmHide(void)
     MouseHookUpdate();
     KillTimer(g_hMsgWnd, TM_FMMTRACK);
 
-    /* restore full dim in each texture so a warm re-show is a pure present */
+    /* restore full dim in each GDI texture so a warm re-show is a pure present; the D2D
+       surfaces go back entirely — the next show recreates them, nothing stays resident */
     for (i = 0; i < g_cFmm; i++) {
         FmmMon* m = &g_fmm[i];
         RECT b;
-        if (!m->bits) continue;
+        if (m->d2dOn || !m->bits) continue;
         FmmBox(&b, g_ptFmm.x - m->rc.left, g_ptFmm.y - m->rc.top, g_rFmm, m->cx, m->cy);
         if (!IsRectEmpty(&b)) FmmFillDim(m, &b);
     }
+    for (i = 0; i < g_cFmm; i++)
+        if (g_fmm[i].d2dOn) FmmD2dDropSurface(&g_fmm[i].d2d);
+    FmmD2dCommit();
     /* free aggressively when the resident set exceeds the budget (multi-monitor / 4K) */
     KillTimer(g_hMsgWnd, TM_FMMFREE);
     if (FmmTotalBytes() > FMM_TEXTURE_KEEP)
@@ -4368,11 +5436,29 @@ static void FmmRawMouseMsg(const RAWINPUT* ri)
 }
 
 /* ---- keyboard hook (UI thread: same pump as g_hMsgWnd; keep the callback cheap) ---- */
+/* VK → the character the search box should receive, under the layout the user was typing in
+   (captured at panel-open; Build 3.06). Falls back to the foreground thread's layout when
+   nothing was captured — GetKeyboardLayout is per-thread, so our own thread may run a
+   different alphabet than the window the user came from. */
 static UINT KeyChar(UINT vk)
 {
-    HKL hkl = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), NULL));
-    UINT c = MapVirtualKeyExW(vk, MAPVK_VK_TO_CHAR, hkl);
+    HKL hkl;
+    UINT c;
+    if (g_hklShow) hkl = g_hklShow;                   /* captured at show (3.06): the foreground is
+                                                         ours now, and the layout that matters is
+                                                         the one the user was typing in — no need
+                                                         to resolve the foreground thread per key */
+    else hkl = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), NULL));
+    c = MapVirtualKeyExW(vk, MAPVK_VK_TO_CHAR, hkl);
     return (c & 0x80000000u) ? 0 : c;
+}
+
+/* AltGr = Left-Ctrl + Right-Alt. Windows cannot tell it from a real Ctrl either, but an
+   AltGr character is TEXT, never a shortcut: the search accepts it while real Ctrl chords
+   (Ctrl+C, Ctrl+V) stay excluded, and AltGr+digit types instead of jumping (Build 3.08c). */
+static int AltGrDown(void)
+{
+    return (GetAsyncKeyState(VK_RMENU) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000);
 }
 
 /* Every key system-wide passes through here, so the common case must cost next to nothing: a
@@ -4419,6 +5505,15 @@ static LRESULT CALLBACK LLKeyboardProc(int code, WPARAM wp, LPARAM lp)
                 g_session = SESSION_REPLAY;           /* teardown balances the ledger */
                 g_hkAteUp = 1;      /* commit: swallow the up (no bare Alt tap in the app behind);
                                        RepairAltState synthesizes it after the switch */
+                /* Build 3.06: repair the system Alt state HERE, inside the hook, instead of
+                   waiting for the pump's SessionEnd. While the system still believes Alt is
+                   down, the user's very next Shift or Ctrl tap is seen as LAlt+Shift /
+                   Ctrl+Shift — the LANGUAGE-CHANGE combo — or as an Alt+menu prefix in the
+                   app behind; users reported exactly that after an Alt+Tab commit. The
+                   injected up carries HK_MAGIC, so our own hook passes it untouched, and
+                   RepairAltState's async gate guarantees the up is only ever injected while
+                   the system genuinely still believes Alt is down. */
+                RepairAltState();
                 PostMessageW(g_hMsgWnd, WM_APP_HIDE, 1, 0);
                 return 1;
             }
@@ -4431,13 +5526,16 @@ static LRESULT CALLBACK LLKeyboardProc(int code, WPARAM wp, LPARAM lp)
     /* Alt+Tab: the LLKHF_ALTDOWN flag, the hook's own belief and the async Alt state all
        decide. The async check is what revives the second Tab after a mouse-click commit:
        the user is still holding Alt, and after injected key events the flag can lag one
-       event behind the physical state. Windows' own switcher keys off the same state.
+       event behind the physical state — it is only ever gated on g_hkAteUp (a commit whose
+       Alt-up we swallowed is still being balanced), so a plain Tab in any app pays no
+       GetAsyncKeyState at all (Build 3.08c).
        The foreign-switcher guard: when Windows' own view is already foreground (Task View
        open, or our hook arrived late and it showed first) the Tab passes through untouched —
        never stack our panel on top of theirs. Ctrl held turns the chord sticky: Ctrl+Alt+Tab
        opens the panel that survives the Alt release, like Windows' own (an AltGr — Ctrl+RAlt
        — decides the same way Windows does: it cannot tell them apart either). */
-    if (vk == VK_TAB && ((k->flags & LLKHF_ALTDOWN) || ctx || (GetAsyncKeyState(VK_MENU) & 0x8000)) &&
+    if (vk == VK_TAB && (ctx || (k->flags & LLKHF_ALTDOWN) ||
+        (g_hkAteUp && (GetAsyncKeyState(VK_MENU) & 0x8000))) &&
         !IsSystemSwitcherFg()) {
         int shift = GetAsyncKeyState(VK_SHIFT) < 0;   /* direction only when Tab is Tab */
         int sticky = GetAsyncKeyState(VK_CONTROL) < 0;
@@ -4447,9 +5545,12 @@ static LRESULT CALLBACK LLKeyboardProc(int code, WPARAM wp, LPARAM lp)
         PostMessageW(g_hMsgWnd, WM_APP_HOTKEY, shift, sticky ? 2 : 0);
         return 1;
     }
-    /* Win+Tab → 4Tab (optional). Same panel as Alt+Tab; swallow so Task View never opens. */
-    if (vk == VK_TAB && g_cfg.replaceWinTab && !ctx && !IsSystemSwitcherFg() &&
+    /* Win+Tab → 4Tab (optional). Same panel as Alt+Tab; swallow so Task View never opens.
+       The cheap GetAsyncKeyState pair comes first: a plain Tab in an app pays two syscalls,
+       not a foreground query (Build 3.08c). */
+    if (vk == VK_TAB && g_cfg.replaceWinTab && !ctx &&
         (GetAsyncKeyState(VK_LWIN) < 0 || GetAsyncKeyState(VK_RWIN) < 0) &&
+        !IsSystemSwitcherFg() &&
         GetAsyncKeyState(VK_CONTROL) >= 0 && GetAsyncKeyState(VK_MENU) >= 0) {
         int shift = GetAsyncKeyState(VK_SHIFT) < 0;
         InterlockedExchange(&g_hkActive, 1);
@@ -4486,7 +5587,7 @@ static LRESULT CALLBACK LLKeyboardProc(int code, WPARAM wp, LPARAM lp)
     if (vk == VK_F5) { PostMessageW(g_hMsgWnd, WM_APP_ACTION, ACT_MIN, 0); return 1; }
     if (vk == VK_F6) { PostMessageW(g_hMsgWnd, WM_APP_ACTION, ACT_MAX, 0); return 1; }
     if (vk == VK_F9) { PostMessageW(g_hMsgWnd, WM_APP_ACTION, ACT_ENDTASK, 0); return 1; }
-    if (!g_hkSearch && ((vk >= '0' && vk <= '9') || (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9))) {
+    if (!g_hkSearch && !AltGrDown() && ((vk >= '0' && vk <= '9') || (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9))) {
         UINT d = vk <= '9' ? vk - '0' : vk - VK_NUMPAD0;
         g_hkActive = 0;
         g_session = SESSION_REPLAY;                   /* jump = commit: teardown balances the ledger */
@@ -4500,7 +5601,7 @@ static LRESULT CALLBACK LLKeyboardProc(int code, WPARAM wp, LPARAM lp)
        so neither the system menu nor the foreground app ever sees it — Alt+Space included.
        Digits before the search has started jump to a window instead (branch above). */
     if ((vk == VK_SPACE || (vk >= 0x30 && vk <= 0x5A) || (vk >= 0x60 && vk <= 0x6F) || (vk >= 0xBA && vk <= 0xE2)) &&
-        GetAsyncKeyState(VK_CONTROL) >= 0) {
+        (GetAsyncKeyState(VK_CONTROL) >= 0 || AltGrDown())) {
         UINT c = KeyChar(vk);
         if (c >= 0x20) {
             g_hkSearch = 1;
@@ -4533,6 +5634,9 @@ static void AltWatchdog(void)
             g_hkActive = 0;
             g_session = SESSION_REPLAY;
             g_hkAteUp = 1;                            /* the physical up was never seen: balance it */
+            RepairAltState();                         /* Build 3.06: same language-combo window as the
+                                                         hook commit — close it at once; the async gate
+                                                         keeps this a no-op when the system saw the up */
             PostMessageW(g_hMsgWnd, WM_APP_HIDE, 1, 0);
         }
         return;
@@ -4585,7 +5689,6 @@ static void TaskInfo(HWND owner, LPCWSTR text)
 {
     TASKDIALOGCONFIG tc;
     TASKDIALOG_BUTTON btn = { IDOK, Tr(L"OK") };      /* localized; TaskDialogIndirect reads it synchronously */
-    int sel = 0;
     if (s_hInfo && IsWindow(s_hInfo)) { RaiseDialog(s_hInfo); return; }   /* already showing one */
     ZeroMemory(&tc, sizeof(tc));
     tc.cbSize = sizeof(tc);
@@ -4603,7 +5706,7 @@ static void TaskInfo(HWND owner, LPCWSTR text)
     tc.nDefaultButton = IDOK;
     tc.pfCallback = InfoCb;
     LockSetForegroundWindow(LSFW_UNLOCK);
-    TaskDialogIndirect(&tc, &sel, NULL, NULL);
+    TaskDialogIndirect(&tc, NULL, NULL, NULL);
 }
 
 /* the About dialog's double-click view: last/min/avg/max µs per instrumented phase. wsprintfW
@@ -4726,7 +5829,8 @@ static INT_PTR CALLBACK AboutProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     static HFONT hf;
     (void)lp;
     if (msg == WM_INITDIALOG) {
-        LOGFONTW lf;
+        LOGFONTW lf = { 0 };                          /* GetObjectW fills it; zeroed keeps a failed query
+                                                         from building a garbage title font */
         BOOL dark;
         s_hTrayDlg = h;
         LangDialog(h);
@@ -4836,6 +5940,7 @@ static void PrefsInstallTips(HWND hDlg)
         { IDC_PREF_SHAKE,      L"Find My Mouse also fires when you shake the mouse, like PowerToys' other activation. The detector is only armed after a few seconds without input, so the idle program never pays a mouse hook." },
         { IDC_PREF_VD,         L"Alt+Tab lists windows from every virtual desktop, each labelled like Task View. When off, only the windows of the current desktop are listed — the Windows 11 default." },
         { IDC_PREF_ANCHOR,     L"Pin the switcher panel to the edge that faces away from the taskbar, instead of centring it in the work area. Works with the taskbar on any edge of any monitor." },
+        { IDC_PREF_D2D,        L"Paint the switcher chrome with Direct2D and DirectWrite (experimental). Sharper text and icons than GDI; live thumbnails still use DWM. Uses a little more memory while the panel is open; released when it hides." },
     };
     HWND tip;
     TOOLINFOW ti;
@@ -4868,11 +5973,39 @@ static Settings s_prefsSnap;                      /* config as it was when the d
 static int s_prefsSt0;                            /* autostart state at dialog open */
 static int s_prefsBg;                             /* background kind actually on screen right now */
 
+/* the open panel picks the g_cfg that was just written up at once: theme, slot set, tile
+   set, layout (Build 3.08c — the old code only applied live for desktops/anchor, so Apply
+   changed nothing on screen until the next Alt+Tab). Shared by Apply and Cancel's rollback. */
+static void PrefsApplyLive(void)
+{
+    if (!g_bVisible) return;
+    BuildTheme();                             /* the paints below read g_th pens and the epoch */
+    g_themeDirty = 0;
+    BuildOverlaySlots(1);                     /* recreates slots after a background/renderer teardown */
+    if (!g_cOv) { HideSwitcher(0); return; }  /* the new filter leaves no slot: dismiss cleanly */
+    RebuildTiles();                           /* the desktop filter may have changed the tile set */
+    if (g_iSelected >= g_cTile) g_iSelected = g_cTile ? g_cTile - 1 : -1;
+    RelayoutAll();                            /* the panel moves / relists / repaints live */
+}
+
+/* GDI <-> D2D switch: every surface and device of the old renderer goes, panel and spotlight */
+static void RendererReset(void)
+{
+    if (g_bVisible) HideSwitcher(0);
+    FmmHide();
+    FmmFree();
+    DestroyOverlayWindows();                  /* thumbs, HWND, DIB, fonts, D2D per-overlay */
+    D2dShutdown();                            /* factories + icon cache */
+    DibPoolAge(1);                            /* every free pooled DIB gone */
+    g_cMon = 0;
+    g_cOv = 0;
+    g_monDirty = 1;
+}
+
 static void PrefsApply(HWND h)
 {
     HWND cb = GetDlgItem(h, IDC_PREF_LANG);
     int sel = (int)SendMessageW(cb, CB_GETCURSEL, 0, 0), st, oldBg = g_cfg.background;
-    int oldVd = g_cfg.vdMode, oldAnchor = g_cfg.panelAnchor;
     g_cfg.showOnAllMonitors = IsDlgButtonChecked(h, IDC_PREF_SHOWALL) == BST_CHECKED;
     g_cfg.activeIsCursor    = IsDlgButtonChecked(h, IDC_PREF_CURSOR) == BST_CHECKED;
     g_cfg.onlyOnThisMonitor = IsDlgButtonChecked(h, IDC_PREF_ONLYTHIS) == BST_CHECKED;
@@ -4888,6 +6021,16 @@ static void PrefsApply(HWND h)
     g_cfg.findShake = IsDlgButtonChecked(h, IDC_PREF_SHAKE) == BST_CHECKED;
     g_cfg.vdMode = IsDlgButtonChecked(h, IDC_PREF_VD) == BST_CHECKED;
     g_cfg.panelAnchor = IsDlgButtonChecked(h, IDC_PREF_ANCHOR) == BST_CHECKED;
+    {
+        int oldD2d = g_cfg.useD2D;
+        g_cfg.useD2D = IsDlgButtonChecked(h, IDC_PREF_D2D) == BST_CHECKED;
+        if (oldD2d != g_cfg.useD2D) {
+            /* do NOT pre-create overlays here: WM_APP_WARM below rebuilds them when idle */
+            RendererReset();
+            if (g_cfg.useD2D && !D2dWarm())
+                g_cfg.useD2D = 0;
+        }
+    }
     if (!g_cfg.findMouse) { FmmHide(); FmmFree(); }   /* a just-disabled spotlight leaves the screen and memory */
     if (!g_cfg.fullFrames) FsFrameFree();             /* a just-disabled cache drops its resident frame at once */
     st = IsDlgButtonChecked(h, IDC_PREF_STARTUP) == BST_CHECKED;
@@ -4900,14 +6043,11 @@ static void PrefsApply(HWND h)
         int i = (int)SendMessageW(cb, CB_GETITEMDATA, sel, 0);
         lstrcpynW(g_cfg.lang, s_codes[i < s_nCodes ? i : 0], 16);
     }
+    LangRevert(h);
     LangReload();                             /* in-memory only: the panel speaks the new language at once */
     g_themeDirty = 1;                         /* colours / theme apply on next show */
     if (g_cfg.background != oldBg) DestroyOverlayWindows(); /* recreate layered vs acrylic vs solid */
-    if (g_bVisible && (oldVd != g_cfg.vdMode || oldAnchor != g_cfg.panelAnchor)) {
-        RebuildTiles();                       /* the desktop filter may have changed the tile set */
-        if (g_iSelected >= g_cTile) g_iSelected = g_cTile ? g_cTile - 1 : -1;
-        RelayoutAll();                        /* the panel moves / relists live */
-    }
+    PrefsApplyLive();                         /* the open panel follows the new settings at once */
     ShakeTimerSync();
     FmmRawSync();
     PostMessageW(g_hMsgWnd, WM_APP_WARM, 0, 0);
@@ -4948,6 +6088,7 @@ static INT_PTR CALLBACK PrefsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         }
         CheckDlgButton(h, IDC_PREF_VD, g_cfg.vdMode ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(h, IDC_PREF_ANCHOR, g_cfg.panelAnchor ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(h, IDC_PREF_D2D, g_cfg.useD2D ? BST_CHECKED : BST_UNCHECKED);
         {
             BOOL dark;
             if (!g_th.bPanel || g_themeDirty) { BuildTheme(); g_themeDirty = 0; }
@@ -4966,20 +6107,63 @@ static INT_PTR CALLBACK PrefsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (LOWORD(wp) == IDOK) { PrefsApply(h); SaveSettings(); EndDialog(h, 1); return TRUE; }
         if (LOWORD(wp) == IDCANCEL) {
             if (IsAutostart() != s_prefsSt0) ApplyAutostart(s_prefsSt0);   /* undo an applied checkbox */
-            g_cfg = s_prefsSnap;
+            {
+                int oldD2d = g_cfg.useD2D, paused = g_cfg.paused;
+                g_cfg = s_prefsSnap;
+                g_cfg.paused = paused;            /* a tray toggle, not a dialog setting */
+                if (oldD2d != g_cfg.useD2D) RendererReset();
+            }
+            SaveSettings();                       /* Apply already wrote its state to the INI: persist
+                                                     the rollback too, or the next start resurrects
+                                                     the values the user just backed out of */
             ShakeTimerSync();
             FmmRawSync();
             if (!g_cfg.fullFrames) FsFrameFree();   /* an applied enable rolls back: nothing stays resident */
+            if (!g_cfg.findMouse) { FmmHide(); FmmFree(); }   /* same, for an applied spotlight */
             LangReload();
             g_themeDirty = 1;
             if (g_cfg.background != s_prefsBg) DestroyOverlayWindows();
+            PrefsApplyLive();                     /* the open panel rolls back live, like it applied live */
             PostMessageW(g_hMsgWnd, WM_APP_WARM, 0, 0);
             EndDialog(h, 0); return TRUE;
         }
         if (LOWORD(wp) == IDC_PREF_APPLY) {
+            HWND btn = GetDlgItem(h, IDC_PREF_APPLY);
+            HWND ok = GetDlgItem(h, IDOK);
+            if (btn) {
+                ReleaseCapture();
+                SendMessageW(btn, BM_SETSTATE, FALSE, 0);
+            }
             PrefsApply(h);
+            SaveSettings();
             s_prefsBg = g_cfg.background;
-            LangDialog(h);                    /* an applied language change relabels this dialog too */
+            PrefsFillLang(h);
+            LangDialog(h);
+            PrefsInstallTips(h);
+            PrefsShowLastCheck(h);
+            /* DWM can leave the dialog blank after TOPMOST overlay teardown until a move.
+               Hide/show + full redraw forces a fresh composite. */
+            SetWindowPos(h, NULL, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            RedrawWindow(h, NULL, NULL,
+                RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+            InvalidateRect(h, NULL, TRUE);
+            UpdateWindow(h);
+            if (btn) {
+                LONG_PTR st = GetWindowLongPtrW(btn, GWL_STYLE);
+                SetWindowLongPtrW(btn, GWL_STYLE, (st & ~(LONG_PTR)BS_DEFPUSHBUTTON) | BS_PUSHBUTTON);
+                SendMessageW(btn, BM_SETSTATE, FALSE, 0);
+                InvalidateRect(btn, NULL, TRUE);
+                UpdateWindow(btn);
+                /* deferred clear — the BN_CLICKED visual can re-apply after we return */
+                PostMessageW(btn, BM_SETSTATE, FALSE, 0);
+            }
+            SendMessageW(h, DM_SETDEFID, IDOK, 0);
+            if (ok) {
+                LONG_PTR st = GetWindowLongPtrW(ok, GWL_STYLE);
+                SetWindowLongPtrW(ok, GWL_STYLE, st | BS_DEFPUSHBUTTON);
+                PostMessageW(h, WM_NEXTDLGCTL, (WPARAM)ok, TRUE);
+            }
             return TRUE;
         }
         if (LOWORD(wp) == IDC_PREF_CHECKNOW) UpdStart(1);
@@ -4996,29 +6180,69 @@ static INT_PTR CALLBACK PrefsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 static void WarmUp(void)
 {
     int m, n;
+    /* Theme, overlay HWNDs, fonts, a mid-size panel DIB and (if enabled) D2D factories —
+       paid while idle so the first Alt+Tab only paints and shows. */
     if (g_bVisible) return;
+    g_preValid = 0;                                   /* topology/monitor refresh invalidates the stamp */
     if (!g_th.bPanel || g_themeDirty) { BuildTheme(); g_themeDirty = 0; }
     g_cMon = 0; EnumDisplayMonitors(NULL, NULL, EnumMonCb, 0);
     if (!g_cMon) return;
+
+    /* D2D factories + DLL touch while idle (first show otherwise pays D2D1CreateFactory). */
+    if (g_cfg.useD2D && !D2dWarm())
+        g_cfg.useD2D = 0;
+
     n = g_cfg.showOnAllMonitors ? g_cMon : 1;
     for (m = 0; m < n; m++) {
         Overlay* o = &g_ov[m];
         HDC dc;
         SIZE sz;
+        int ww, wh;
         if (!o->hFront && !CreateOverlayWindows(o)) break;
+        o->hMon = g_mons[m].hMon;
+        o->rcWork = g_mons[m].rcWork;
         o->dpi = g_mons[m].dpi;
-        EnsureFonts(o);
-        if ((dc = GetDC(NULL)) != NULL) {
-            HGDIOBJ old = SelectObject(dc, o->fTitle);
-            GetTextExtentPoint32W(dc, L"Ag1", 3, &sz);
-            SelectObject(dc, o->fSmall);  GetTextExtentPoint32W(dc, L"Ag1", 3, &sz);
-            SelectObject(dc, o->fSearch); GetTextExtentPoint32W(dc, L"Ag1", 3, &sz);
-            SelectObject(dc, o->fGlyph);  GetTextExtentPoint32W(dc, CloseGlyph(), 1, &sz);
-            SelectObject(dc, old);
-            ReleaseDC(NULL, dc);
+
+        /* GDI: realize fonts into the font cache once. */
+        if (!g_cfg.useD2D) {
+            EnsureFonts(o);
+            if ((dc = GetDC(NULL)) != NULL) {
+                HGDIOBJ old = SelectObject(dc, o->fTitle);
+                GetTextExtentPoint32W(dc, L"Ag1", 3, &sz);
+                SelectObject(dc, o->fSmall);  GetTextExtentPoint32W(dc, L"Ag1", 3, &sz);
+                SelectObject(dc, o->fSearch); GetTextExtentPoint32W(dc, L"Ag1", 3, &sz);
+                SelectObject(dc, o->fGlyph);  GetTextExtentPoint32W(dc, CloseGlyph(), 1, &sz);
+                SelectObject(dc, old);
+                ReleaseDC(NULL, dc);
+            }
         }
-        /* prime DWM composition for this process: a brief show of a TOPMOST layered surface
-           so the first FMM / dialog does not hit a cold compositor path */
+
+        /* Pre-allocate a panel-sized DIB from the work area so the first LayoutOverlay
+           often hits the pool (or only resizes) instead of a cold CreateDIBSection. */
+        ww = o->rcWork.right - o->rcWork.left;
+        wh = o->rcWork.bottom - o->rcWork.top;
+        if (ww > 0 && wh > 0) {
+            o->L.pw = ww * PANEL_MAX_W_PCT / 100;
+            o->L.ph = wh * PANEL_MAX_H_PCT / 100;
+            if (o->L.pw < 320) o->L.pw = 320;
+            if (o->L.ph < 200) o->L.ph = 200;
+            EnsureBackbuffer(o);
+            /* Touch the DIB: GDI path fills KEY; D2D binds the DC RT once. */
+            if (o->hdc && o->hbm) {
+                if (g_cfg.useD2D) {
+                    D2dTheme th;
+                    D2dTileDesc none;
+                    FillD2dTheme(&th);
+                    ZeroMemory(&none, sizeof(none));
+                    D2dRenderPanel(&o->d2d, o->hdc, o->bw, o->bh, o->dpi, &th, &none, 0, NULL, NULL);
+                } else if (g_brKey) {
+                    RECT all = { 0, 0, o->bw, o->bh };
+                    FillRect(o->hdc, &all, g_brKey);
+                }
+            }
+        }
+
+        /* Prime DWM composition for this process: brief show of TOPMOST layered surfaces. */
         if (o->hBack) {
             SetWindowPos(o->hBack, HWND_TOPMOST, -32000, -32000, 1, 1, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             ShowWindow(o->hBack, SW_HIDE);
@@ -5030,14 +6254,86 @@ static void WarmUp(void)
     }
     /* pre-build per-monitor Find My Mouse surfaces while idle so the first double-Ctrl is
        instant — only when the total stays under FMM_TEXTURE_KEEP (multi-4K skips the warm-up
-       and allocates on demand under the 500 ms entry zoom). */
-    if (g_cfg.findMouse && !g_cFmm && !g_bFmmOn) {
+       and allocates on demand under the 500 ms entry zoom). The D2D path prebuilds nothing:
+       its targets bind lazily at the first show and it has no resident texture to warm
+       (binding D3D/DComp at start-up for a spotlight that may never fire buys nothing). */
+    if (g_cfg.findMouse && !g_cFmm && !g_bFmmOn && !g_cfg.useD2D) {
         if (FmmEnsure() && FmmTotalBytes() <= FMM_TEXTURE_KEEP)
             SetTimer(g_hMsgWnd, TM_FMMFREE, FMM_IDLE_MS, NULL);
         else if (FmmTotalBytes() > FMM_TEXTURE_KEEP)
             FmmFree();                                /* topology too large: do not keep it warm */
     }
 }
+
+/* ---- ALT-down pre-paint (Build 3.02) ----
+   The hook's first-Alt-down warm-up (already throttled to ≤1 Hz — AltGr typing must not keep
+   the collector busy) wakes the collector and folds the message-free structural snapshot. This
+   adds the other half of the show's cost: the chrome itself is painted into the hidden
+   backbuffers while Alt is still travelling to Tab — the very same PaintChromeFull the show
+   runs, GDI or D2D, which also warms the D2D factories/RT/fonts/brushes and the icon bitmaps.
+   Everything here is strictly message-free (window cache + registry theme reads only); no
+   window is moved, shown or presented, so a press that never reaches Tab costs one off-screen
+   paint per Alt press. TM_PREPAINT later returns the surfaces to the post-hide state.
+   The painted frame is stamped (PaintStamp): the show that follows within the TTL skips its
+   own paint when nothing it depends on has moved — its first visible frame is one present
+   away. A fast chord (Tab already queued) skips the pre-paint: the show paints the final
+   state anyway. */
+static int TabQueued(void)
+{
+    MSG m;
+    return PeekMessageW(&m, g_hMsgWnd, WM_APP_HOTKEY, WM_APP_HOTKEY, PM_NOREMOVE | PM_NOYIELD) != 0;
+}
+
+/* the collector's burst changed fields while hidden (icons/titles of windows that appeared
+   since the last show): one coalesced off-screen repaint keeps the stamped frame current */
+static void RequestPrePaint(void)
+{
+    if (!g_bVisible && !InterlockedExchange(&g_prePaintQ, 1))
+        PostMessageW(g_hMsgWnd, WM_APP_PREPAINT, 0, 0);
+}
+
+static void PrePaintIdle(void)
+{
+    int i;
+    if (g_bVisible || g_cfg.paused || g_bShuttingDown) return;
+    if (TabQueued()) return;
+    if (!g_th.bPanel || g_themeDirty) { BuildTheme(); g_themeDirty = 0; }
+    if (g_monDirty || !g_cMon) {
+        g_cMon = 0; EnumDisplayMonitors(NULL, NULL, EnumMonCb, 0);
+        g_monDirty = 0;
+    }
+    if (!g_cMon) return;
+    g_iActiveMon = ActiveMonitorIndex();              /* the same helper the show calls: the
+                                                         pre-paint's monitor decision and the
+                                                         show's can never drift */
+    g_bBigIcons = g_mons[g_iActiveMon].dpi >= 120;    /* the collector's icon fetches follow */
+    RebuildTiles();                                   /* message-free: the fresh set becomes the tiles */
+    /* the show's opening state, dir = next (the likeliest Tab): Shift flips it, the fingerprint
+       then simply misses and the show repaints */
+    g_iSelected = g_cTile > 1 ? 1 : (g_cTile ? 0 : -1);
+    g_iHot = -1; g_bHotX = 0;
+    if (!g_cWin) return;
+    BuildOverlaySlots(0);                             /* the slot loop the show uses: one mapping, no drift */
+    if (!g_cOv) return;
+    for (i = 0; i < g_cOv; i++) {
+        Overlay* o = &g_ov[i];
+        LayoutCompute(o);
+        EnsureBackbuffer(o);
+        EnterCriticalSection(&g_csWin);
+        PaintChromeFull(o);                           /* D2D RT/fonts/brushes/icons warm inside */
+        {
+            int p;
+            for (p = 0; p < g_cTile; p++) g_win[g_tile[p]].dirty = 0;
+        }
+        LeaveCriticalSection(&g_csWin);
+    }
+    EnterCriticalSection(&g_csWin);
+    PaintStamp();
+    LeaveCriticalSection(&g_csWin);
+    SetTimer(g_hMsgWnd, TM_PREPAINT, PREPAINT_IDLE_MS, NULL);   /* Tab may never come:
+                                                         the surfaces idle out one-shot */
+}
+
 
 /* ---- gamepad (RawInput, Build 2.05) ----
    A controller opens and drives the panel — Windows handhelds (ROG Xbox Ally, Legion Go, MSI
@@ -5072,14 +6368,13 @@ static UINT  s_gpButtons;                     /* last report: only rising edges 
 static int   s_gpDir;                         /* held direction (0 none, else MoveSelection dir) */
 static DWORD s_gpTick;                        /* last report seen: the repeat timer stops without fresh input */
 
-/* one navigation step; the repeat rides TM_GAMEPAD while the direction stays held */
+/* one navigation step; the repeat rides TM_GAMEPAD while the direction stays held.
+   Both callers (GamepadInput and the TM_GAMEPAD repeat) run only while the panel is
+   visible and the spotlight is off — GamepadInput handles the hidden/FMM cases itself —
+   so the guard lives there and this stays one MoveSelection call. */
 static void GamepadNav(int dir)
 {
-    if (g_bFmmOn) return;
-    if (!g_bVisible) {                        /* a D-pad press opens the sticky panel too */
-        ShowSwitcher(0, 2);
-        return;
-    }
+    if (g_bFmmOn) return;                     /* the spotlight ate this report's press: no nav */
     if (g_iSelected < 0 && g_cTile > 0) g_iSelected = 0;
     SetSel(MoveSelection(dir));
 }
@@ -5134,7 +6429,20 @@ static void GamepadRegister(void)
 
 static void GamepadShutdown(void)
 {
+    RAWINPUTDEVICE rid[2];
     int i;
+    /* Build 3.06: the joystick/gamepad sinks were registered with RIDEV_INPUTSINK and never
+       removed — process exit would have cleaned them up, but a teardown that runs while the
+       process stays alive (the relay relaunch path) must not keep WM_INPUT flowing into a
+       window that is about to die. Best effort: RIDEV_REMOVE on an unregistered usage fails
+       harmlessly. */
+    rid[0].usUsagePage = HID_USAGE_PAGE_GENERIC;
+    rid[0].usUsage = 4;                           /* joystick */
+    rid[0].dwFlags = RIDEV_REMOVE;
+    rid[0].hwndTarget = NULL;
+    rid[1] = rid[0];
+    rid[1].usUsage = 5;                           /* gamepad */
+    RegisterRawInputDevices(rid, 2, sizeof(RAWINPUTDEVICE));
     for (i = 0; i < s_cGp; i++)
         if (s_gp[i].pp) { HeapFree(GetProcessHeap(), 0, s_gp[i].pp); s_gp[i].pp = NULL; }
     s_cGp = 0;
@@ -5185,8 +6493,14 @@ static void GamepadInput(const RAWINPUT* ri)
     if (rise & GP_BTN_Y) { if (g_iSelected >= 0) ActionOnTile(g_iSelected, ACT_MIN); return; }
     if (rise & (GP_BTN_LB | GP_BTN_RB)) {
         int step = (rise & GP_BTN_RB) ? GP_JUMP : -GP_JUMP;
-        if (g_cTile > 0 && g_iSelected >= 0)
-            SetSel((g_iSelected + step + g_cTile) % g_cTile);
+        int ns;                                       /* a jump wider than the tile list must wrap, not
+                                                         clear the selection: C's % keeps the sign of
+                                                         the dividend, so -3 % 5 is -3, not 2 */
+        if (g_cTile > 0 && g_iSelected >= 0) {
+            ns = (g_iSelected + step) % g_cTile;
+            if (ns < 0) ns += g_cTile;
+            SetSel(ns);
+        }
         return;
     }
     /* direction from the hat, else the left stick beyond its deadzone */
@@ -5307,7 +6621,12 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     case WM_APP_THUMBS:
-        if (g_bVisible) RevealAllThumbs();            /* deferred from ShowSwitcher: first frame already up */
+        if (g_bVisible) RevealAllThumbs();            /* deferred from ShowSwitcher: first frame already up;
+                                                         fallback tiles repaint inside the reveal */
+        return 0;
+    case WM_APP_PREPAINT:
+        InterlockedExchange(&g_prePaintQ, 0);         /* a burst of collector updates repaints once */
+        PrePaintIdle();
         return 0;
     case WM_APP_FMM:
         if (wp == 1) FmmShow();
@@ -5322,7 +6641,7 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         if (!g_bVisible) return 0;
         {
             int n = lstrlenW(g_szSearch), stripWas = n != 0;
-            int prev[MAX_WINDOWS], prevCnt, ps[3], np = 0, i, k;
+            int prev[MAX_WINDOWS], prevCnt, ps[3], np = 0, i, j, k;
             int same, oldSel = g_iSelected, oldHot = g_iHot;
             if (wp == VK_BACK) {
                 if (n) g_szSearch[n - 1] = 0;
@@ -5334,11 +6653,10 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
             prevCnt = g_cTile;
             for (i = 0; i < g_cTile; i++) prev[i] = g_tile[i];
             RebuildTiles();
-            /* same strip state and the very same tiles in the very same places? then typing
-               costs one band + the moved selection per overlay instead of a full relayout with
-               its ComputeLayout, SetWindowPos pair, full repaint and DWM thumbnail pass */
-            same = stripWas && g_hkSearch && prevCnt == g_cTile &&
-                   !memcmp(prev, g_tile, (size_t)g_cTile * sizeof(int));
+            /* same strip state and TilesUnchanged? then typing costs one band + the moved
+               selection per overlay instead of a full relayout with its ComputeLayout,
+               SetWindowPos pair, full repaint and DWM thumbnail pass */
+            same = stripWas && g_hkSearch && TilesUnchanged(prev, prevCnt);
             g_iSelected = g_cTile ? 0 : -1;
             g_iHot = -1; g_bHotX = 0;
             if (!same) { RelayoutAll(); return 0; }
@@ -5349,6 +6667,33 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
             if (oldHot >= 0) ps[np++] = oldHot;
             np = DedupPos(ps, np);
             EnterCriticalSection(&g_csWin);
+            if (g_cfg.useD2D) {
+                int ok = 1;
+                WCHAR bar[MAX_SEARCH + 288];
+                LPCWSTR label = MakeSearchLabel(bar);
+                /* same trick the GDI branch uses below, per keystroke: repaint the search band
+                   plus the tiles the selection moved between, clipped by D2D — not the whole
+                   chrome plus a full-panel present (Build 3.02) */
+                for (k = 0; k < g_cOv && ok; k++) {
+                    Overlay* o = &g_ov[k];
+                    RECT u, r;
+                    OverlayMetrics(o);
+                    u.left = Sc(MARGIN_X_D, o->dpi); u.top = Sc(8, o->dpi);
+                    u.right = o->bw - Sc(MARGIN_X_D, o->dpi); u.bottom = Sc(STRIP_D, o->dpi);
+                    for (i = 0; i < np; i++) {
+                        j = o->jOf[ps[i]];
+                        if (j < 0 || j >= o->cnt) continue;
+                        r = o->tr[j];
+                        InflateRect(&r, o->mRingInf, o->mRingInf);
+                        UnionRect(&u, &u, &r);
+                    }
+                    PaintChromeDirty(o, ps, np, &u, label);
+                    if (!g_cfg.useD2D) { ok = 0; break; }   /* one-shot D2D failure: GDI branch below */
+                    BltOverlay(o, &u);
+                }
+                if (ok) { LeaveCriticalSection(&g_csWin); return 0; }
+            }
+            /* GDI path (and the D2D one-shot fallback) */
             if (np) RepaintTiles(ps, np);
             for (k = 0; k < g_cOv; k++) {
                 RECT band;
@@ -5368,14 +6713,19 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         if (wp & 2) {                                 /* the window set may have changed: snapshot it on this thread */
             chg = FastCollect();
             SetEvent(g_hColWake);                     /* and let the collector complete the new entries */
+            if (!g_bVisible) PrePaintIdle();          /* ALT-down: the chrome is painted off-screen while
+                                                         Alt travels to Tab; the show only presents it */
         }
-        if (!g_bVisible) return 0;
+        if (!g_bVisible) {
+            if (wp & 1) RequestPrePaint();            /* the collector fetched icons/titles since the
+                                                         pre-paint: refresh the stamped frame once */
+            return 0;
+        }
         if (g_szSearch[0] || chg) {                   /* a retitle under a search, or a real new/quit window: re-filter */
             int prev[MAX_WINDOWS], prevCnt = g_cTile, i, same;
             for (i = 0; i < g_cTile; i++) prev[i] = g_tile[i];
             RebuildTiles();
-            same = g_szSearch[0] && !chg && prevCnt == g_cTile &&
-                   !memcmp(prev, g_tile, (size_t)g_cTile * sizeof(int));
+            same = g_szSearch[0] && !chg && TilesUnchanged(prev, prevCnt);
             if (g_iSelected >= g_cTile) g_iSelected = g_cTile ? g_cTile - 1 : -1;
             if (!same) { RelayoutAll(); return 0; }
         }
@@ -5410,7 +6760,7 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
                 for (mo = 0; mo < g_cMon; mo++) if (g_mons[mo].hMon == g_ov[ov].hMon) { f = mo; break; }
                 if (f < 0) { gone = 1; break; }       /* this monitor disappeared mid-session */
                 g_ov[ov].rcWork = g_mons[f].rcWork;
-                if (g_ov[ov].dpi != g_mons[f].dpi) { g_ov[ov].dpi = g_mons[f].dpi; EnsureFonts(&g_ov[ov]); }
+                if (g_ov[ov].dpi != g_mons[f].dpi) { g_ov[ov].dpi = g_mons[f].dpi; if (!g_cfg.useD2D) EnsureFonts(&g_ov[ov]); else D2dReleaseOverlay(&g_ov[ov].d2d); }
             }
             if (gone || !g_bVisible) { HideSwitcher(0); PostMessageW(hWnd, WM_APP_WARM, 0, 0); return 0; }
             FsFrameFree();                            /* the cached frame shows the old world */
@@ -5432,6 +6782,17 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
                 GamepadNav(s_gpDir);                  /* stick / D-pad auto-repeat; a device that stopped
                                                          sending reports releases the direction */
             else { s_gpDir = 0; KillTimer(hWnd, TM_GAMEPAD); }
+        } else if (wp == TM_PREPAINT) {
+            KillTimer(hWnd, TM_PREPAINT);
+            if (!g_bVisible && !g_bShuttingDown) {
+                /* Tab never came: the pre-paint's surfaces return to the post-hide state —
+                   D2D drops everything (idle RSS stays close to GDI), GDI keeps small warm
+                   panels exactly like a hide does */
+                int i;
+                for (i = 0; i < MAX_MONITORS; i++) FreeBackbuffer(&g_ov[i], g_cfg.useD2D ? 1 : 0);
+                g_preValid = 0;                           /* the factories stay warm (3.08c): only the
+                                                             per-overlay surfaces idle out here */
+            }
         } else if (wp == TM_WATCHDOG) {
             DibPoolAge(0);                            /* stale free surfaces go back to the system */
             AltWatchdog();
@@ -5469,8 +6830,10 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         GamepadShutdown();
         FmmHide();
         FmmFree();
+        FmmD2dShutdown();                 /* the D3D/D2D/DComp objects the D2D spotlight borrowed */
         HideSwitcher(0);
         DestroyOverlayWindows();          /* also unregisters the thumbnails */
+        D2dShutdown();                    /* after the per-overlay targets */
         FsFrameFree();
         DibPoolAge(1);                    /* every pooled surface is free by now: the pool empties */
         FreeWinCache();                   /* the grown window cache and scratch buffers */
@@ -5536,6 +6899,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmd, int show)
     }
 
     BuildIniPath(); LoadSettings(); LangReload();
+    QueryPerformanceFrequency(&g_perfQpf);            /* µs chronometer: one read, and BEFORE the raw-input
+                                                         sinks below — FmmRawMouseMsg thresholds on QPF, so
+                                                         a WM_INPUT delivered between RegisterRawInputDevices
+                                                         and this call used to see 0 and ran every tick */
     /* reconcile Run + StartupApproved with the INI preference (Task Manager may have disabled us) */
     if (g_cfg.startWithWindows != IsAutostart())
         ApplyAutostart(g_cfg.startWithWindows);
@@ -5573,9 +6940,9 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmd, int show)
     GamepadRegister();                    /* RawInput sink: A opens the panel, D-pad/stick navigate */
     FmmRawSync();                         /* keyboard sink for Find My Mouse under an elevated foreground */
     ShakeTimerSync();                                /* polls input idleness to arm the shake detector, only when enabled */
-    QueryPerformanceFrequency(&g_perfQpf);           /* µs chronometer: one read, no lazy races */
     SetEvent(g_hColWake);                             /* prime the window cache for the first show */
-    PostMessageW(g_hMsgWnd, WM_APP_WARM, 0, 0);       /* theme, overlays, fonts, DWM prime — once, while idle */
+    WarmUp();                                         /* sync: first Alt+Tab must not pay cold create */
+    PostMessageW(g_hMsgWnd, WM_APP_WARM, 0, 0);       /* again after the queue settles / display ready */
     UpdSetNotifyWindow(g_hMsgWnd);
     if (updated) {
         WCHAR b[320];                     /* the Tr() template can be long: wsprintfW does not clamp */

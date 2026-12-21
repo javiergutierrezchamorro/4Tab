@@ -1,10 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 4Tab Build 2.02 — codegen policy mirrors 4More's vcxproj
-     /std:c17 rides on <LanguageStandard_C>stdc17</LanguageStandard_C>: the v145 toolset of
-     Visual Studio 2026 (MSVC 14.5x) dropped /std:c23 — its CL task rejects the stdc23 enum
-     with MSB6011 and cl.exe answers D9002 to the switch (C23 survives there only behind
-     /std:clatest). C17 is accepted from VS 2019 16.8 through VS 2026 and the code uses no
-     C23-only construct (audited): one property, every toolset, warning-free.
+<!-- 4Tab Build 3.08 — codegen policy
+     The sources are C-style Win32 code built as C++23: CompileAsCpp + LanguageStandard=stdcpp23
+     on every configuration/platform, so the COM call sites use the native C++ syntax while the
+     rest of the code keeps its plain-Win32 shape. One setting compiles warning-free on both
+     toolsets (v145 of VS 2026 and the v143 drop-in of VS 2022).
      PSAPI_VERSION=1: GetProcessMemoryInfo imports from psapi.dll (every Windows since XP)
      instead of the K32* kernel32 export (Windows 7+), so the load-time import set stays
      Vista-clean and the same binaries also start on Windows 8 / 7 / Vista SP2. -->
@@ -137,8 +136,8 @@
       <ConformanceMode>true</ConformanceMode>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <IntrinsicFunctions>true</IntrinsicFunctions>
-      <LanguageStandard_C>stdc17</LanguageStandard_C>
-      <CompileAs>CompileAsC</CompileAs>
+      <LanguageStandard>stdcpp23</LanguageStandard>
+      <CompileAs>CompileAsCpp</CompileAs>
       <RemoveUnreferencedCodeData>true</RemoveUnreferencedCodeData>
       <RuntimeTypeInfo>false</RuntimeTypeInfo>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
@@ -147,7 +146,7 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <LargeAddressAware>true</LargeAddressAware>
-      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;d2d1.lib;dwrite.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <DelayLoadDLLs>winhttp.dll</DelayLoadDLLs>
     </Link>
   </ItemDefinitionGroup>
@@ -161,8 +160,8 @@
       <ConformanceMode>true</ConformanceMode>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <IntrinsicFunctions>true</IntrinsicFunctions>
-      <LanguageStandard_C>stdc17</LanguageStandard_C>
-      <CompileAs>CompileAsC</CompileAs>
+      <LanguageStandard>stdcpp23</LanguageStandard>
+      <CompileAs>CompileAsCpp</CompileAs>
       <RemoveUnreferencedCodeData>true</RemoveUnreferencedCodeData>
       <RuntimeTypeInfo>false</RuntimeTypeInfo>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
@@ -171,7 +170,7 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <LargeAddressAware>true</LargeAddressAware>
-      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;d2d1.lib;dwrite.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <DelayLoadDLLs>winhttp.dll</DelayLoadDLLs>
     </Link>
   </ItemDefinitionGroup>
@@ -186,7 +185,7 @@
        /fp:fast          — no FP in the hot paths; keeps the few sites cheap
        Static CRT        — zero redistributable; slightly larger EXE, faster startup
        Delay-load        — winhttp only paid when the updater first runs
-       /FILEALIGN:512    — smallest EXE on disk, UPX-friendly section alignment
+       /FILEALIGN:512    — smallest EXE on disk (512-byte section alignment)
        NOT used on Win32: /arch:AVX (would exclude pre-Sandy Bridge CPUs)
   -->
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
@@ -210,8 +209,8 @@
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <MinimalRebuild>false</MinimalRebuild>
       <DebugInformationFormat>None</DebugInformationFormat>
-      <LanguageStandard_C>stdc17</LanguageStandard_C>
-      <CompileAs>CompileAsC</CompileAs>
+      <LanguageStandard>stdcpp23</LanguageStandard>
+      <CompileAs>CompileAsCpp</CompileAs>
       <RemoveUnreferencedCodeData>true</RemoveUnreferencedCodeData>
       <EnableEnhancedInstructionSet>StreamingSIMDExtensions2</EnableEnhancedInstructionSet>
       <ExceptionHandling>Sync</ExceptionHandling>
@@ -224,7 +223,7 @@
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>false</GenerateDebugInformation>
       <LargeAddressAware>true</LargeAddressAware>
-      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;d2d1.lib;dwrite.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <DelayLoadDLLs>winhttp.dll</DelayLoadDLLs>
       <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
       <SetChecksum>true</SetChecksum>
@@ -232,10 +231,12 @@
     </Link>
   </ItemDefinitionGroup>
   <!-- ==================== Release | x64 ==================== -->
-  <!-- Same codegen policy as Win32 Release. No /arch:AVX on purpose: nothing in this code is
-       vectorizable (the pixel work lives in DWM and GDI), and an AVX binary refuses to start on
-       pre-2011 CPUs and on VMs without AVX passthrough. The SSE2 baseline keeps the EXE
-       bootable on every x64 machine.
+  <!-- Same codegen policy as Win32 Release. No /arch:AVX on purpose: the one hand-written SIMD
+       site (the Find My Mouse feather ramp) is plain SSE2, which is the architectural baseline of
+       both x86 and x64 — every x64 CPU that boots Windows runs it. An AVX image would refuse to
+       start on pre-2011 CPUs and on VMs without AVX passthrough, and the SSE2 vector loop already
+       saturates that path's memory bandwidth. AVX2/FMA would need a CPUID runtime dispatch for the
+       same reason — not worth it for a loop that runs at most ~125 Hz over a feather ring.
        NOT used: AVX/AVX2 for the same compatibility reason. -->
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <ClCompile>
@@ -258,8 +259,8 @@
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <MinimalRebuild>false</MinimalRebuild>
       <DebugInformationFormat>None</DebugInformationFormat>
-      <LanguageStandard_C>stdc17</LanguageStandard_C>
-      <CompileAs>CompileAsC</CompileAs>
+      <LanguageStandard>stdcpp23</LanguageStandard>
+      <CompileAs>CompileAsCpp</CompileAs>
       <RemoveUnreferencedCodeData>true</RemoveUnreferencedCodeData>
       <ExceptionHandling>Sync</ExceptionHandling>
       <RuntimeTypeInfo>false</RuntimeTypeInfo>
@@ -271,7 +272,7 @@
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>false</GenerateDebugInformation>
       <LargeAddressAware>true</LargeAddressAware>
-      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;d2d1.lib;dwrite.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <DelayLoadDLLs>winhttp.dll</DelayLoadDLLs>
       <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
       <SetChecksum>true</SetChecksum>
@@ -289,8 +290,8 @@
       <ConformanceMode>true</ConformanceMode>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <IntrinsicFunctions>true</IntrinsicFunctions>
-      <LanguageStandard_C>stdc17</LanguageStandard_C>
-      <CompileAs>CompileAsC</CompileAs>
+      <LanguageStandard>stdcpp23</LanguageStandard>
+      <CompileAs>CompileAsCpp</CompileAs>
       <RemoveUnreferencedCodeData>true</RemoveUnreferencedCodeData>
       <RuntimeTypeInfo>false</RuntimeTypeInfo>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
@@ -299,14 +300,16 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <LargeAddressAware>true</LargeAddressAware>
-      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;d2d1.lib;dwrite.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <DelayLoadDLLs>winhttp.dll</DelayLoadDLLs>
     </Link>
   </ItemDefinitionGroup>
   <!-- ==================== Release | ARM64 ==================== -->
   <!-- Same codegen policy as x64 Release (MaxSpeed, LTCG, /Ob3, /Gw, /Zc:inline, static CRT).
        No EnableEnhancedInstructionSet anywhere: like x64 (SSE2 floor) and x86, ARM64 keeps its
-       architectural baseline (NEON is part of it). There is no AVX on ARM. -->
+       architectural baseline (NEON is part of it). There is no AVX on ARM; the compiler emits
+       NEON on its own wherever the C loop allows it (the Find My Mouse feather ramp keeps its
+       plain-C form here for exactly that reason). -->
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'">
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
@@ -327,8 +330,8 @@
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <MinimalRebuild>false</MinimalRebuild>
       <DebugInformationFormat>None</DebugInformationFormat>
-      <LanguageStandard_C>stdc17</LanguageStandard_C>
-      <CompileAs>CompileAsC</CompileAs>
+      <LanguageStandard>stdcpp23</LanguageStandard>
+      <CompileAs>CompileAsCpp</CompileAs>
       <RemoveUnreferencedCodeData>true</RemoveUnreferencedCodeData>
       <ExceptionHandling>Sync</ExceptionHandling>
       <RuntimeTypeInfo>false</RuntimeTypeInfo>
@@ -340,7 +343,7 @@
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>false</GenerateDebugInformation>
       <LargeAddressAware>true</LargeAddressAware>
-      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;d2d1.lib;dwrite.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <DelayLoadDLLs>winhttp.dll</DelayLoadDLLs>
       <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
       <SetChecksum>true</SetChecksum>
@@ -348,12 +351,14 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClCompile Include="4Tab.c" />
-    <ClCompile Include="4TabUpdate.c" />
+    <ClCompile Include="4Tab.cpp" />
+    <ClCompile Include="4TabUpdate.cpp" />
+    <ClCompile Include="4TabD2D.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="4Tab.h" />
     <ClInclude Include="4TabUpdate.h" />
+    <ClInclude Include="4TabD2D.h" />
     <ClInclude Include="resource.h" />
   </ItemGroup>
   <ItemGroup>

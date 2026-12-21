@@ -1,0 +1,111 @@
+/* 4TabD2D.h — Direct2D chrome into the panel DIB (COLORKEY present) + the Find My Mouse
+   spotlight drawn on DirectComposition when the D2D option is on */
+#ifndef _4TAB_D2D_H_
+#define _4TAB_D2D_H_
+
+#include <windows.h>
+
+/* ---- Windows 11 Alt-Tab geometry, in device-independent pixels (96 dpi = 1.0) ----
+   THE one definition, included by both paint paths (4Tab.cpp's GDI and 4TabD2D.cpp's
+   Direct2D) so the two renderers can never drift apart. Measured on a 150 % Windows 11
+   capture: tile 477x307 px, header 49 px, gap 32 px, header icon ~30 px and title text
+   ~24 px — 20 dp and -15 at 96 dpi. */
+#define TILE_W_D        318
+#define TILE_H_D        205
+#define HDR_H_D         33
+#define GAP_D           21
+#define MARGIN_X_D      46
+#define MARGIN_Y_D      11
+#define CORNER_D        8
+#define ICON_D          20
+#define ICON_X_D        12
+#define TEXT_X_D        40
+#define THUMB_INSET_D   3
+#define THUMB_FALLBACK_D 48        /* centred icon when DWM gives no thumbnail */
+#define RING_GAP_D      4
+#define RING_DARK_D     2
+#define RING_W_D        3
+#define STRIP_D         40
+#define EMPTY_W_D       360
+#define EMPTY_H_D       80
+#define PANEL_MAX_W_PCT 84
+#define PANEL_MAX_H_PCT 74
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct D2dTheme {
+    COLORREF panel, tileSel, tileUnsel, stroke, text, textDim, ring, thumbStroke;
+} D2dTheme;
+
+typedef struct D2dTileDesc {
+    RECT  tr;
+    WCHAR title[256];
+    HICON icon;
+    BYTE  sel, hot, hotX, noThumb;
+    int   tileIdx;
+    int   vdOrdinal;
+    WCHAR vdLabel[48];        /* pre-formatted translated tag — the GDI paint's own label */
+    /* exclusive-fullscreen fallback (noThumb tiles): the cached frame's bits (read-only
+       borrow, copied by the renderer into a bitmap immediately, always under g_csWin) or,
+       when no frame exists, the labelled black tile. fsLabel is only filled for these tiles
+       (48 = the same buffer the GDI paint uses — some translations run past 30 chars). */
+    const void* fsBits;
+    int   fsW, fsH;
+    UINT  fsGen;
+    WCHAR fsLabel[48];
+} D2dTileDesc;
+
+typedef struct D2dOverlayState {
+    void* rt;
+    void* tfTitle;
+    void* tfSmall;
+    void* tfSearch;
+    void* tfGlyph;
+    void* brushes;            /* FrameBrushes* cached on the RT */
+    void* fsBmp;              /* ID2D1Bitmap of the fullscreen frame (keyed by fsGen) */
+    UINT  fsGen; int fsW, fsH;
+    int   fontDpi;
+    int   brushEpoch;         /* COLORREF hash / generation */
+    HDC   boundDc;
+    int   boundW, boundH;
+} D2dOverlayState;
+
+/* ---- Find My Mouse on the Direct2D path (Build 3.03) ----
+   One DirectComposition visual per monitor surface: the dim + radial hole are drawn by D2D
+   into the composition surface, so no CPU DIB exists, no per-pixel carve runs and nothing
+   resident stays behind after the spotlight hides. dcomp.dll and d3d11.dll are bound at run
+   time — the load-time import set stays Vista-clean. The host window must NOT carry
+   WS_EX_LAYERED (CreateTargetForHwnd refuses it). */
+typedef struct FmmD2dMon {
+    void* target;             /* IDCompositionTarget*  */
+    void* visual;             /* IDCompositionVisual*  */
+    void* surface;            /* IDCompositionSurface* (created at first draw, freed at hide) */
+    int   w, h;               /* surface size, for the update-rect clamp */
+} FmmD2dMon;
+
+int  FmmD2dWarm(void);                      /* D2D 1.x device + dcomp bound; 0 = unavailable */
+void FmmD2dShutdown(void);                  /* releases the shared D3D/D2D/DComp objects */
+int  FmmD2dEnsure(FmmD2dMon* s, HWND hWnd, int w, int h);   /* target + visual for one monitor */
+void FmmD2dFree(FmmD2dMon* s);                              /* everything, including the target */
+void FmmD2dDropSurface(FmmD2dMon* s);                       /* surface only (memory back at hide) */
+int  FmmD2dRender(FmmD2dMon* s, int cx, int cy, int r, const RECT* dirty, unsigned dim);
+void FmmD2dCommit(void);                    /* one DComp commit per update pass (after all monitors) */
+
+int  D2dWarm(void);
+void D2dShutdown(void);
+void D2dReleaseOverlay(D2dOverlayState* s);
+
+int  D2dRenderPanel(D2dOverlayState* s, HDC hdc, int bw, int bh, int dpi,
+                    const D2dTheme* th, const D2dTileDesc* tiles, int nTiles,
+                    const WCHAR* searchLabel, const WCHAR* emptyMsg);
+
+int  D2dRenderDirty(D2dOverlayState* s, HDC hdc, int bw, int bh, int dpi,
+                    const D2dTheme* th, const D2dTileDesc* tiles, int nTiles,
+                    const RECT* dirty, int nDirty, const WCHAR* searchLabel);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

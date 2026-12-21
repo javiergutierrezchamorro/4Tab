@@ -1,7 +1,7 @@
 # 4Tab — The Compact, Lightning-Fast Task Switcher for Windows 11 (and 10)
 
 **4Tab** is a feather-light **Alt-Tab task switcher** for Windows 11 and
-Windows 10, written in pure C. It replicates the exact Windows 11 Alt-Tab layout — same
+Windows 10, written in lean native C++23 (C-style Win32 code, no frameworks). It replicates the exact Windows 11 Alt-Tab layout — same
 tiles, same header, same spacing, same dark and light themes — and then adds everything the
 built-in window switcher is missing. It does the reverse job too: on **Windows 8, 7 and
 Vista** the same binary swaps the fossilized system switcher for this modern one, in looks
@@ -76,8 +76,9 @@ Most window switchers force a choice: good-looking *or* fast. 4Tab refuses the t
 - **Cycling that keeps up with you.** Every Alt+Tab repaints exactly two tiles into a
   double-buffered surface and blits them straight to the screen — no repaint round trips, no
   flicker, no perceptible delay even with dozens of windows open.
-- **Compact where it counts.** A single small executable in pure C — each binary under 150 KB.
-  The whole program is two short C files you can read in an afternoon — and they replace a
+- **Experimental Direct2D chrome.** Optional in Preferences → *Use Direct2D (Experimental)*. When enabled, the switcher panel is painted with Direct2D and DirectWrite for sharper text and icons than classic GDI — image and text quality Windows' own Alt+Tab does not match. The Find My Mouse spotlight rides the same path: its dim and radial hole are composed by Direct2D/DirectComposition on the GPU, with no CPU texture and no per-pixel carve, and nothing resident once the spotlight hides. Live window previews still come from DWM; higher memory only while the panel is open, released when it hides.
+- **Compact where it counts.** A single small executable in native C++23 — each binary under 150 KB.
+  The whole program is three short source files you can read in an afternoon — and they replace a
   system component that ships with a desktop operating system.
 - **Windows 11 look, everywhere.** Live DWM thumbnails with the Windows 11 hairline frame,
   real Microsoft Store app icons, accent-coloured selection ring, close button on hover,
@@ -275,9 +276,10 @@ hides keystrokes from a normal process's hook while an elevated window is in the
 ## Build
 
 Open `4Tab.sln` in Visual Studio 2026 (toolset v145) or Visual Studio 2022 (toolset v143) and
-build Release | Win32, x64 and ARM64. The source is modern **C17** (`/std:c17`): every function
-is declared before use — a whole class of silent bugs classic of old C cannot hide — and one
-setting compiles warning-free on both toolsets. Optimizations (`/O2`, `/GL`, `/LTCG`) are
+build Release | Win32, x64 and ARM64. The source is C-style Win32 code built as modern
+**C++23** (`CompileAsCpp` + `stdcpp23`): every function is declared before use — a whole class
+of silent bugs classic of old C cannot hide — and one setting compiles warning-free on both
+toolsets. Optimizations (`/O2`, `/GL`, `/LTCG`) are
 enabled per
 platform; on x64 and ARM64 the hot tables are cache-line aligned, and on x86 the same code
 path stays on the SSE2 baseline. A 32-bit build, a 64-bit build and a native ARM64 build come
@@ -287,7 +289,7 @@ out of the same source files — no per-arch source forks, no assembler.
 msbuild 4Tab.vcxproj /p:Configuration=Release /p:Platform=x64
 ```
 
-`_DoIt.bat` packages the three executables (optionally UPX-compressed) together with the INI
+`_DoIt.bat` packages the three executables together with the INI
 catalogues into `4Tab.zip` — the file the **Download** link above points at, so commit it after
 every release build. The GitHub workflow builds the same three ZIPs and publishes them
 on every push to `main` as the **continuous** release — which is exactly what the built-in

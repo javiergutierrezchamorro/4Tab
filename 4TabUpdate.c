@@ -773,8 +773,11 @@ static DWORD WINAPI UpdThreadProc(LPVOID pv)
         free(pZip);
     }
 
-    if (s_upd.hNotify)
-        PostMessageW(s_upd.hNotify, WM_APP_UPDATEDONE, (WPARAM)(bManual ? 2 : 1), (LPARAM)(answered ? 1 : 0));
+    /* Hand the verdict to the UI thread. If the notify window is gone (or PostMessage fails),
+       clear bRunning here — otherwise a dead handoff leaves UpdateCheck permanently stuck. */
+    if (!s_upd.hNotify ||
+        !PostMessageW(s_upd.hNotify, WM_APP_UPDATEDONE, (WPARAM)(bManual ? 2 : 1), (LPARAM)(answered ? 1 : 0)))
+        s_upd.bRunning = 0;
     return 0;
 }
 

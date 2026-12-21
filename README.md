@@ -267,6 +267,7 @@ hides keystrokes from a normal process's hook while an elevated window is in the
 
 - **Without elevation**: 4Tab still lists elevated windows, showing the exe name as a fallback
   title; switching to them works.
+- **Find My Mouse keeps working** with an elevated window (Task Manager) in front: it listens through Raw Input as a fallback, so the double Ctrl, the follow and the dismiss all work.
 - **Running 4Tab elevated** ("Run as administrator" on `4Tab.exe`): full titles and icons
   appear, and Alt+Tab is also intercepted while an elevated window is in the foreground. An
   elevated 4Tab stays elevated for its whole lifetime.

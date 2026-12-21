@@ -1,4 +1,4 @@
-/* 4Tab.h — Build 2.05 */
+/* 4Tab.h — Build 2.19 */
 #ifndef _4TAB_H_
 #define _4TAB_H_
 
@@ -23,7 +23,7 @@
 #include "resource.h"
 
 #define APP_NAME        L"4Tab"
-#define APP_VERSION     L"2.10"
+#define APP_VERSION     L"2.19"
 #define APP_AUTHOR      L"Javier Gutierrez Chamorro"
 #define APP_YEAR        L"2026"
 #define APP_CLASS       L"4TabMsgWnd"
@@ -72,6 +72,7 @@
 #define WM_APP_ACTION   (WM_APP + 6)   /* wParam: ACT_* on the selected tile */
 #define WM_APP_JUMP     (WM_APP + 7)   /* wParam: 0-based tile to switch to */
 #define WM_APP_FMM      (WM_APP + 8)   /* Find My Mouse: wParam 1 = show, 0 = hide */
+#define WM_APP_THUMBS   (WM_APP + 12)  /* deferred DWM thumbnail registration after first chrome frame */
 #define WM_APP_ASYNC    (WM_APP + 9)   /* collector thread published new data; wParam: 1 = fields changed, 2 = the window set changed */
                                   /* (WM_APP + 10) = WM_APP_UPDATEDONE, see 4TabUpdate.h */
 #define WM_APP_RECONCILE (WM_APP + 11) /* a watched session window died or retitled: reconcile the visible session */
@@ -117,6 +118,7 @@ typedef struct {
     BYTE   ownIcon;                   /* icon is ours (Store apps): destroy on replacement */
     BYTE   seeded;                    /* exe name + class icon are filled once per entry */
     BYTE   haveIcon;
+    BYTE   iconTries;                 /* consecutive blank GETICON timeouts (AltTabio #81): retry before cooldown */
     BYTE   dirty;                     /* collector changed a field: repaint the tile */
     WCHAR  title[MAX_TITLE];
     WCHAR  exe[64];

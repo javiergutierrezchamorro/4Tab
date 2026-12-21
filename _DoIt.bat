@@ -1,5 +1,5 @@
 @ECHO OFF
-REM 4Tab Build 3.13 - local packager (mirrors .github/workflows/build.yml)
+REM 4Tab Build 3.22 - local packager (mirrors .github/workflows/build.yml)
 REM No miniz. No packer. 7z ZIP at max Deflate (KZIP fallback).
 SET U=D:\FICHEROS\UTIL
 DEL /Q 4Tab32.exe 4Tab64.exe 4TabA64.exe 2>NUL

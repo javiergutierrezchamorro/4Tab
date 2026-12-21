@@ -44,6 +44,7 @@ typedef struct D2dTileDesc {
     WCHAR title[256];
     HICON icon;
     BYTE  sel, hot, hotX, noThumb;
+    BYTE  titleLen, vdLabelLen, fsLabelLen;
     int   tileIdx;
     int   vdOrdinal;
     WCHAR vdLabel[48];        /* pre-formatted translated tag — the GDI paint's own label */
@@ -68,6 +69,7 @@ typedef struct D2dOverlayState {
     UINT  fsGen; int fsW, fsH;
     int   fontDpi;
     int   brushEpoch;         /* COLORREF hash / generation */
+    int   rtType;             /* D2D1_RENDER_TARGET_TYPE used by this DC target */
     HDC   boundDc;
     int   boundW, boundH;
 } D2dOverlayState;
@@ -91,16 +93,21 @@ int  FmmD2dEnsure(FmmD2dMon* s, HWND hWnd, int w, int h);   /* target + visual f
 void FmmD2dFree(FmmD2dMon* s);                              /* everything, including the target */
 void FmmD2dDropSurface(FmmD2dMon* s);                       /* surface only (memory back at hide) */
 int  FmmD2dRender(FmmD2dMon* s, int cx, int cy, int r, const RECT* dirty, unsigned dim);
-void FmmD2dCommit(void);                    /* one DComp commit per update pass (after all monitors) */
+int  FmmD2dCommit(void);                    /* success is required before a frame is considered presented */
 
 int  D2dWarm(void);
 void D2dShutdown(void);
 void D2dReleaseOverlay(D2dOverlayState* s);
+void D2dInvalidateFrameBitmap(D2dOverlayState* s); /* release the per-overlay copy when the cache drops */
+void D2dInvalidateIcon(HICON icon);               /* release cached bitmaps before an HICON is retired */
 
 int  D2dRenderPanel(D2dOverlayState* s, HDC hdc, int bw, int bh, int dpi,
                     const D2dTheme* th, const D2dTileDesc* tiles, int nTiles,
                     const WCHAR* searchLabel, const WCHAR* emptyMsg);
 
+/* For a dirty render, tiles is prefiltered to descriptors whose D2D paint bounds intersect
+   dirty. The dirty area is cleared and only those candidate tiles are redrawn; the caller
+   presents the dirty rectangle from the backing DIB. */
 int  D2dRenderDirty(D2dOverlayState* s, HDC hdc, int bw, int bh, int dpi,
                     const D2dTheme* th, const D2dTileDesc* tiles, int nTiles,
                     const RECT* dirty, int nDirty, const WCHAR* searchLabel);

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 4Tab Build 3.08 — codegen policy
+<!-- 4Tab Build 3.22 — shared and D2D cache performance pass; codegen policy
      The sources are C-style Win32 code built as C++23: CompileAsCpp + LanguageStandard=stdcpp23
      on every configuration/platform, so the COM call sites use the native C++ syntax while the
      rest of the code keeps its plain-Win32 shape. One setting compiles warning-free on both

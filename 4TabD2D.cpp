@@ -23,20 +23,233 @@
 
 static ID2D1Factory*   g_d2d;
 static IDWriteFactory* g_dwrite;
+static int             g_d2dForceSoftware;   /* hardware/default resource or EndDraw failed: safe mode for this session */
+static BYTE            g_d2dRejectedModes;    /* failed DC target modes are not reprobed on every monitor */
+
+/* One UI-thread staging DIB is reused for every D2D icon cache miss. Previously every miss
+   created/deleted a memory DC and DIB before copying its pixels into an RT bitmap. Icon sizes
+   are stable for a panel session, so keeping one tiny (usually 20–48 px) staging surface removes
+   handle churn and allocator work from the cold-icon path without adding a per-monitor surface. */
+static HDC     g_iconStageDc;
+static HBITMAP g_iconStageDib;
+static HGDIOBJ g_iconStageOld;
+static BYTE*   g_iconStageBits;
+static int     g_iconStagePx;
 
 /* ---- icon LRU (bitmaps tied to their owning RT) ---- */
-enum { ICON_CACHE_N = 96 };
-struct IconEnt { HICON h; int px; ID2D1Bitmap* bmp; void* rt; };
+enum { ICON_CACHE_N = 96, ICON_MAP_N = 256 };
+struct IconEnt { HICON h; int px; ID2D1Bitmap* bmp; void* rt; ULONGLONG stamp; };
 static IconEnt g_icons[ICON_CACHE_N];
+static BYTE    g_iconMap[ICON_MAP_N];   /* slot -> compact cache index + 1; rebuilt after removals */
 static int     g_iconN;
+static ULONGLONG g_iconStamp;
+/* Icon handles are retired by the collector thread, but their D2D bitmaps belong to the UI
+   thread's single-threaded factory/render targets. Queue handle invalidations here and release
+   the COM bitmaps at the start of the next UI render instead of calling Release cross-thread. */
+/* The queue only needs to cover the cache: more than 96 distinct retirements cannot all be
+   represented by the 96-entry LRU, so overflow safely becomes one full cache flush. */
+enum { ICON_INVALIDATE_N = ICON_CACHE_N };
+static SRWLOCK g_iconInvalidateLock = SRWLOCK_INIT;
+static HICON g_iconInvalidate[ICON_INVALIDATE_N];
+static unsigned g_iconInvalidateN;
+static BYTE g_iconInvalidateAll;
+static volatile LONG g_iconInvalidatePending; /* lock-free render-path check; queue fields remain SRW-locked */
 
-static void IconCacheClear(void)
+static void IconStageFree(void)
+{
+    if (g_iconStageDc && g_iconStageOld) SelectObject(g_iconStageDc, g_iconStageOld);
+    if (g_iconStageDib) DeleteObject(g_iconStageDib);
+    if (g_iconStageDc) DeleteDC(g_iconStageDc);
+    g_iconStageDc = nullptr;
+    g_iconStageDib = nullptr;
+    g_iconStageOld = nullptr;
+    g_iconStageBits = nullptr;
+    g_iconStagePx = 0;
+}
+
+static int IconStageEnsure(int px)
+{
+    BITMAPINFO bi = {};
+    HDC dc;
+    HBITMAP dib;
+    HGDIOBJ old;
+    BYTE* bits = nullptr;
+    int cap;
+    if (px < 1 || px > 256) return 0;
+    /* One max-capacity DIB serves both the thumbnail icon and the smaller header icon. The
+       old exact-size cache alternated between those two sizes on every cold tile, recreating
+       a DC+DIB pair twice per window. Grow only; keep the prior stage alive if growth fails. */
+    if (g_iconStageDc && g_iconStageDib && g_iconStageBits && g_iconStagePx >= px) return 1;
+    cap = px > g_iconStagePx ? px : g_iconStagePx;
+    dc = CreateCompatibleDC(NULL);
+    if (!dc) return 0;
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = cap;
+    bi.bmiHeader.biHeight = -cap;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    dib = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void**)&bits, NULL, 0);
+    if (!dib || !bits) {
+        if (dib) DeleteObject(dib);
+        DeleteDC(dc);
+        return 0;
+    }
+    old = SelectObject(dc, dib);
+    if (!old || old == HGDI_ERROR) {
+        DeleteObject(dib);
+        DeleteDC(dc);
+        return 0;
+    }
+    IconStageFree();
+    g_iconStageDc = dc;
+    g_iconStageDib = dib;
+    g_iconStageOld = old;
+    g_iconStageBits = bits;
+    g_iconStagePx = cap;
+    return 1;
+}
+
+static unsigned IconHash(HICON h, int px, void* rt)
+{
+    UINT_PTR v = ((UINT_PTR)h >> 4) ^ ((UINT_PTR)rt >> 4);
+    v ^= (UINT_PTR)(unsigned)px * (UINT_PTR)0x9E3779B1u;
+    v ^= v >> 16;
+#if defined(_WIN64)
+    v ^= v >> 32;
+#endif
+    v ^= v >> 7;
+    return (unsigned)v & (ICON_MAP_N - 1);
+}
+
+static void IconMapInsert(int index)
+{
+    unsigned slot = IconHash(g_icons[index].h, g_icons[index].px, g_icons[index].rt);
+    while (g_iconMap[slot]) slot = (slot + 1) & (ICON_MAP_N - 1);
+    g_iconMap[slot] = (BYTE)(index + 1);
+}
+
+static void IconMapRebuild(void)
+{
+    ZeroMemory(g_iconMap, sizeof(g_iconMap));
+    for (int i = 0; i < g_iconN; i++)
+        if (g_icons[i].bmp) IconMapInsert(i);
+}
+
+static int IconCacheFind(HICON h, int px, void* rt)
+{
+    unsigned slot = IconHash(h, px, rt);
+    for (int probe = 0; probe < ICON_MAP_N; probe++) {
+        BYTE item = g_iconMap[slot];
+        if (!item) return -1;
+        int i = (int)item - 1;
+        if (i < g_iconN && g_icons[i].h == h && g_icons[i].px == px &&
+            g_icons[i].rt == rt && g_icons[i].bmp) return i;
+        slot = (slot + 1) & (ICON_MAP_N - 1);
+    }
+    return -1;
+}
+
+static void IconCacheClearEntries(void)
 {
     for (int i = 0; i < g_iconN; i++) {
         if (g_icons[i].bmp) g_icons[i].bmp->Release();
         g_icons[i] = {};
     }
     g_iconN = 0;
+    g_iconStamp = 0;
+    ZeroMemory(g_iconMap, sizeof(g_iconMap));
+}
+
+static void IconCacheClear(void)
+{
+    AcquireSRWLockExclusive(&g_iconInvalidateLock);
+    g_iconInvalidateN = 0;
+    g_iconInvalidateAll = 0;
+    InterlockedExchange(&g_iconInvalidatePending, 0);
+    ReleaseSRWLockExclusive(&g_iconInvalidateLock);
+    IconCacheClearEntries();
+}
+
+/* A render target owns its bitmaps. Releasing one monitor must not evict the other monitor's
+   still-live icon set: that used to turn every monitor rebuild into DrawIconEx + DIB + bitmap
+   creation for all windows on the surviving monitor. */
+static void IconCacheClearForRt(void* rt)
+{
+    int i = 0, changed = 0;
+    if (!rt) return;
+    while (i < g_iconN) {
+        if (g_icons[i].rt == rt) {
+            if (g_icons[i].bmp) g_icons[i].bmp->Release();
+            if (i < g_iconN - 1)
+                memmove(&g_icons[i], &g_icons[i + 1], sizeof(IconEnt) * (size_t)(g_iconN - i - 1));
+            g_icons[--g_iconN] = {};
+            changed = 1;
+        } else ++i;
+    }
+    if (changed) IconMapRebuild();
+}
+
+/* HICON handles are borrowed from windows or owned by the window cache. In either case the
+   owner may destroy/replace one while the D2D LRU still holds a bitmap keyed by its numeric
+   handle value; Windows can reuse that value for a different icon. Queue the invalidation:
+   CollectStep may call this while running on the collector thread, but D2D COM objects belong
+   to the UI thread and must only be released there. */
+extern "C" void D2dInvalidateIcon(HICON icon)
+{
+    if (!icon) return;
+    AcquireSRWLockExclusive(&g_iconInvalidateLock);
+    if (!g_iconInvalidateAll) {
+        for (unsigned i = 0; i < g_iconInvalidateN; i++)
+            if (g_iconInvalidate[i] == icon) {
+                ReleaseSRWLockExclusive(&g_iconInvalidateLock);
+                return;
+            }
+        if (g_iconInvalidateN < ICON_INVALIDATE_N)
+            g_iconInvalidate[g_iconInvalidateN++] = icon;
+        else {
+            /* Overflow is still safe: the cache is tiny and bounded, so flush it all on the UI. */
+            g_iconInvalidateN = 0;
+            g_iconInvalidateAll = 1;
+        }
+        InterlockedExchange(&g_iconInvalidatePending, 1);
+    }
+    ReleaseSRWLockExclusive(&g_iconInvalidateLock);
+}
+
+static void IconCacheInvalidateHandle(HICON icon)
+{
+    int i = 0, changed = 0;
+    while (i < g_iconN) {
+        if (g_icons[i].h == icon) {
+            if (g_icons[i].bmp) g_icons[i].bmp->Release();
+            if (i < g_iconN - 1)
+                memmove(&g_icons[i], &g_icons[i + 1], sizeof(IconEnt) * (size_t)(g_iconN - i - 1));
+            g_icons[--g_iconN] = {};
+            changed = 1;
+        } else ++i;
+    }
+    if (changed) IconMapRebuild();
+}
+
+static void IconCacheDrainInvalidations(void)
+{
+    HICON pending[ICON_INVALIDATE_N];
+    unsigned n, i;
+    BYTE all;
+    /* Most frames have no retired icons. Avoid taking the producer lock at all in that
+       common case; the queue contents themselves remain protected by the SRW lock. */
+    if (!InterlockedCompareExchange(&g_iconInvalidatePending, 0, 0)) return;
+    AcquireSRWLockExclusive(&g_iconInvalidateLock);
+    n = g_iconInvalidateN;
+    all = g_iconInvalidateAll;
+    if (n) memcpy(pending, g_iconInvalidate, sizeof(HICON) * n);
+    g_iconInvalidateN = 0;
+    g_iconInvalidateAll = 0;
+    InterlockedExchange(&g_iconInvalidatePending, 0);
+    ReleaseSRWLockExclusive(&g_iconInvalidateLock);
+    if (all) { IconCacheClearEntries(); return; }
+    for (i = 0; i < n; i++) IconCacheInvalidateHandle(pending[i]);
 }
 
 static __forceinline D2D1_COLOR_F Rgb(COLORREF c, float a)
@@ -87,11 +300,16 @@ extern "C" int D2dWarm(void)
            Vista/7 predates ID2D1Factory1 — retry 1.0 and let FMM fall back. */
         D2D1_FACTORY_OPTIONS fo;
         ZeroMemory(&fo, sizeof(fo));
-        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1),
-                &fo, reinterpret_cast<void**>(&g_d2d))) || !g_d2d) {
-            if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory),
-                    &fo, reinterpret_cast<void**>(&g_d2d))) || !g_d2d)
+        HRESULT hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1),
+            &fo, reinterpret_cast<void**>(&g_d2d));
+        if (FAILED(hr) || !g_d2d) {
+            if (g_d2d) { g_d2d->Release(); g_d2d = nullptr; }
+            hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory),
+                &fo, reinterpret_cast<void**>(&g_d2d));
+            if (FAILED(hr) || !g_d2d) {
+                if (g_d2d) { g_d2d->Release(); g_d2d = nullptr; }
                 return 0;
+            }
         }
     }
     if (!g_dwrite) {
@@ -129,17 +347,26 @@ static void FreeBrushes(FrameBrushes* b)
 extern "C" void D2dShutdown(void)
 {
     IconCacheClear();
+    IconStageFree();
     if (g_dwrite) { g_dwrite->Release(); g_dwrite = nullptr; }
     if (g_d2d) { g_d2d->Release(); g_d2d = nullptr; }
+    g_d2dForceSoftware = 0;
+    g_d2dRejectedModes = 0;
     g_m.dpi = 0;
+}
+
+extern "C" void D2dInvalidateFrameBitmap(D2dOverlayState* s)
+{
+    if (!s) return;
+    if (s->fsBmp) { reinterpret_cast<ID2D1Bitmap*>(s->fsBmp)->Release(); s->fsBmp = nullptr; }
+    s->fsGen = 0; s->fsW = s->fsH = 0;
 }
 
 extern "C" void D2dReleaseOverlay(D2dOverlayState* s)
 {
     if (!s) return;
-    IconCacheClear();
-    if (s->fsBmp) { reinterpret_cast<ID2D1Bitmap*>(s->fsBmp)->Release(); s->fsBmp = nullptr; }
-    s->fsGen = 0; s->fsW = s->fsH = 0;
+    IconCacheClearForRt(s->rt);
+    D2dInvalidateFrameBitmap(s);
     if (s->brushes) {
         FreeBrushes(reinterpret_cast<FrameBrushes*>(s->brushes));
         HeapFree(GetProcessHeap(), 0, s->brushes);
@@ -154,6 +381,7 @@ extern "C" void D2dReleaseOverlay(D2dOverlayState* s)
     s->brushEpoch = 0;
     s->boundDc = nullptr;
     s->boundW = s->boundH = 0;
+    s->rtType = 0;
 }
 
 static int EnsureFonts(D2dOverlayState* s, int dpi)
@@ -172,11 +400,19 @@ static int EnsureFonts(D2dOverlayState* s, int dpi)
     };
 
     IDWriteTextFormat *t = nullptr, *sm = nullptr, *se = nullptr, *g = nullptr;
-    if (FAILED(make(L"Segoe UI", (float)Sc(15, dpi), &t))) return 0;
-    if (FAILED(make(L"Segoe UI", (float)Sc(11, dpi), &sm))) { t->Release(); return 0; }
-    if (FAILED(make(L"Segoe UI", (float)Sc(14, dpi), &se))) { t->Release(); sm->Release(); return 0; }
-    if (FAILED(make(L"Segoe MDL2 Assets", (float)Sc(10, dpi), &g)) &&
-        FAILED(make(L"Segoe UI", (float)Sc(10, dpi), &g))) {
+    HRESULT hr = make(L"Segoe UI", (float)Sc(15, dpi), &t);
+    if (FAILED(hr) || !t) { if (t) t->Release(); return 0; }
+    hr = make(L"Segoe UI", (float)Sc(11, dpi), &sm);
+    if (FAILED(hr) || !sm) { if (sm) sm->Release(); t->Release(); return 0; }
+    hr = make(L"Segoe UI", (float)Sc(14, dpi), &se);
+    if (FAILED(hr) || !se) { if (se) se->Release(); t->Release(); sm->Release(); return 0; }
+    hr = make(L"Segoe MDL2 Assets", (float)Sc(10, dpi), &g);
+    if (FAILED(hr) || !g) {
+        if (g) { g->Release(); g = nullptr; }
+        hr = make(L"Segoe UI", (float)Sc(10, dpi), &g);
+    }
+    if (FAILED(hr) || !g) {
+        if (g) g->Release();
         t->Release(); sm->Release(); se->Release(); return 0;
     }
 
@@ -194,8 +430,8 @@ static int EnsureFonts(D2dOverlayState* s, int dpi)
     if (SUCCEEDED(g_dwrite->CreateEllipsisTrimmingSign(t, &ell)) && ell) {
         DWRITE_TRIMMING trim = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
         t->SetTrimming(&trim, ell);
-        ell->Release();
     }
+    if (ell) ell->Release();
 
     s->tfTitle = t; s->tfSmall = sm; s->tfSearch = se; s->tfGlyph = g;
     s->fontDpi = dpi;
@@ -205,6 +441,23 @@ static int EnsureFonts(D2dOverlayState* s, int dpi)
 static ID2D1DCRenderTarget* EnsureRt(D2dOverlayState* s, HDC hdc, int bw, int bh)
 {
     ID2D1DCRenderTarget* rt = reinterpret_cast<ID2D1DCRenderTarget*>(s->rt);
+    /* A failure on one monitor pins SOFTWARE for the whole session. Other overlays may still
+       own perfectly valid hardware targets, so retire those lazily before their next paint. */
+    if (rt && g_d2dForceSoftware &&
+        s->rtType != (int)D2D1_RENDER_TARGET_TYPE_SOFTWARE) {
+        if (s->brushes) {
+            FreeBrushes(reinterpret_cast<FrameBrushes*>(s->brushes));
+            HeapFree(GetProcessHeap(), 0, s->brushes);
+            s->brushes = nullptr;
+        }
+        IconCacheClearForRt(rt);
+        rt->Release();
+        s->rt = nullptr;
+        s->rtType = 0;
+        D2dInvalidateFrameBitmap(s);
+        s->boundDc = nullptr;
+        rt = nullptr;
+    }
     if (rt && s->boundDc == hdc && s->boundW == bw && s->boundH == bh)
         return rt;                                    /* already bound — hot path */
 
@@ -214,92 +467,106 @@ static ID2D1DCRenderTarget* EnsureRt(D2dOverlayState* s, HDC hdc, int bw, int bh
             s->boundDc = hdc; s->boundW = bw; s->boundH = bh;
             return rt;
         }
-        /* bind failed (DIB resized): recreate */
+        /* bind failed (DIB resized): discard every RT-bound resource before trying again */
         if (s->brushes) {
             FreeBrushes(reinterpret_cast<FrameBrushes*>(s->brushes));
             HeapFree(GetProcessHeap(), 0, s->brushes);
             s->brushes = nullptr;
         }
+        IconCacheClearForRt(rt);
         rt->Release();
         s->rt = nullptr;
-        IconCacheClear();
-        if (s->fsBmp) { reinterpret_cast<ID2D1Bitmap*>(s->fsBmp)->Release(); s->fsBmp = nullptr; }
-        s->fsGen = 0; s->fsW = s->fsH = 0;
+        s->rtType = 0;
+        D2dInvalidateFrameBitmap(s);
         s->boundDc = nullptr;
     }
     if (!g_d2d) return nullptr;
-    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_SOFTWARE,     /* a DC target gains nothing from the GPU, and
-                                                 the vendor driver costs tens of MB private */
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-        96.f, 96.f, D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE, D2D1_FEATURE_LEVEL_DEFAULT);
-    if (FAILED(g_d2d->CreateDCRenderTarget(&props, &rt)) || !rt) return nullptr;
-    if (FAILED(rt->BindDC(hdc, &rc))) { rt->Release(); return nullptr; }
-    rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
-    s->rt = rt;
-    s->boundDc = hdc; s->boundW = bw; s->boundH = bh;
-    return rt;
+
+    /* A DC render target can use the hardware backend. Prefer it for the panel; some drivers
+       reject GDI-compatible hardware targets, so retry DEFAULT (automatic hardware when
+       available) and finally SOFTWARE. A later EndDraw error pins software for this session. */
+    {
+        static const D2D1_RENDER_TARGET_TYPE modes[] = {
+            D2D1_RENDER_TARGET_TYPE_HARDWARE,
+            D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1_RENDER_TARGET_TYPE_SOFTWARE
+        };
+        int first = g_d2dForceSoftware ? 2 : 0;
+        for (int i = first; i < 3; i++) {
+            const BYTE bit = (BYTE)(1u << i);
+            D2D1_RENDER_TARGET_PROPERTIES props;
+            HRESULT hr;
+            if (g_d2dRejectedModes & bit) continue;  /* do not repeat a known driver/runtime failure per overlay */
+            props = D2D1::RenderTargetProperties(
+                modes[i],
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                96.f, 96.f, D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE, D2D1_FEATURE_LEVEL_DEFAULT);
+            rt = nullptr;
+            hr = g_d2d->CreateDCRenderTarget(&props, &rt);
+            if (FAILED(hr) || !rt) {
+                if (rt) { rt->Release(); rt = nullptr; }
+                g_d2dRejectedModes |= bit;
+                continue;
+            }
+            hr = rt->BindDC(hdc, &rc);
+            if (FAILED(hr)) {
+                rt->Release(); rt = nullptr;
+                g_d2dRejectedModes |= bit;
+                continue;
+            }
+            rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+            s->rt = rt;
+            s->rtType = (int)modes[i];
+            s->boundDc = hdc; s->boundW = bw; s->boundH = bh;
+            return rt;
+        }
+    }
+    return nullptr;
 }
 
 static ID2D1Bitmap* BitmapFromIcon(ID2D1RenderTarget* rt, HICON icon, int px)
 {
-    if (!rt || !icon || px < 1) return nullptr;
-    /* per-entry rt: one GLOBAL "current rt" key made the two overlays thrash each other on
-       multimon — every paint of overlay B cleared (and then recreated, DrawIconEx +
-       CreateDIBSection + CreateBitmap per tile) the bitmaps overlay A had just built.
-       Entries now carry their own rt, so both overlays share the LRU without clearing
-       each other (Build 3.08c). */
-    for (int i = 0; i < g_iconN; i++)
-        if (g_icons[i].h == icon && g_icons[i].px == px && g_icons[i].rt == rt && g_icons[i].bmp) {
-            /* true LRU on hit: the entry rides to the end, so a full cache evicts the icon
-               that was actually LEAST recently drawn, not merely the oldest insert — with
-               two overlays x two sizes per icon the set outgrew 96 entries and the old
-               FIFO evicted the tiles the user was looking at (Build 3.10) */
-            if (i < g_iconN - 1) {
-                IconEnt e = g_icons[i];
-                memmove(&g_icons[i], &g_icons[i + 1], sizeof(IconEnt) * (size_t)(g_iconN - 1 - i));
-                g_icons[g_iconN - 1] = e;
-            }
-            return g_icons[g_iconN - 1].bmp;
+    if (!rt || !icon || px < 1 || px > 256) return nullptr;
+    /* The cache key includes the owning render target; the compact hash index avoids a 96-entry
+       linear scan for each of the two icons drawn per tile. The LRU array remains compact. */
+    {
+        int i = IconCacheFind(icon, px, rt);
+        if (i >= 0) {
+            g_icons[i].stamp = ++g_iconStamp;
+            return g_icons[i].bmp;
         }
-
-    BITMAPINFO bi = {};
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = px;
-    bi.bmiHeader.biHeight = -px;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
-    void* bits = nullptr;
-    HDC sdc = GetDC(nullptr);
-    HDC mdc = CreateCompatibleDC(sdc);
-    HBITMAP hb = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (!mdc || !hb || !bits) {
-        if (hb) DeleteObject(hb);
-        if (mdc) DeleteDC(mdc);
-        if (sdc) ReleaseDC(nullptr, sdc);
-        return nullptr;
     }
-    HGDIOBJ old = SelectObject(mdc, hb);
-    DrawIconEx(mdc, 0, 0, icon, px, px, 0, nullptr, DI_NORMAL);
-    SelectObject(mdc, old);
-    DeleteDC(mdc);
-    ReleaseDC(nullptr, sdc);
+    /* Grow-only staging keeps both thumbnail and header icon sizes in one reusable DIB. */
+    if (!IconStageEnsure(px)) return nullptr;
+
+    for (int y = 0; y < px; y++)
+        memset(g_iconStageBits + (SIZE_T)y * (SIZE_T)g_iconStagePx * 4, 0, (SIZE_T)px * 4);
+    if (!DrawIconEx(g_iconStageDc, 0, 0, icon, px, px, 0, nullptr, DI_NORMAL)) return nullptr;
+    /* DIBSection bits are read directly by D2D; flush the GDI writes before the CPU copy. */
+    GdiFlush();
 
     ID2D1Bitmap* bmp = nullptr;
     D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-    HRESULT hr = rt->CreateBitmap(D2D1::SizeU((UINT32)px, (UINT32)px), bits, (UINT32)(px * 4), bp, &bmp);
-    DeleteObject(hb);
-    if (FAILED(hr) || !bmp) return nullptr;
+    HRESULT hr = rt->CreateBitmap(D2D1::SizeU((UINT32)px, (UINT32)px),
+                                  g_iconStageBits, (UINT32)(g_iconStagePx * 4), bp, &bmp);
+    if (FAILED(hr) || !bmp) { if (bmp) bmp->Release(); return nullptr; }
 
     if (g_iconN >= ICON_CACHE_N) {
-        if (g_icons[0].bmp) g_icons[0].bmp->Release();
-        memmove(&g_icons[0], &g_icons[1], sizeof(g_icons[0]) * (ICON_CACHE_N - 1));
-        g_iconN = ICON_CACHE_N - 1;
+        int victim = 0;
+        for (int i = 1; i < g_iconN; i++)
+            if (g_icons[i].stamp < g_icons[victim].stamp) victim = i;
+        if (g_icons[victim].bmp) g_icons[victim].bmp->Release();
+        if (victim < g_iconN - 1)
+            memmove(&g_icons[victim], &g_icons[victim + 1], sizeof(IconEnt) * (size_t)(g_iconN - victim - 1));
+        g_icons[g_iconN - 1] = { icon, px, bmp, rt, ++g_iconStamp };
+        IconMapRebuild();
+    } else {
+        g_icons[g_iconN] = { icon, px, bmp, rt, ++g_iconStamp };
+        IconMapInsert(g_iconN);
+        g_iconN++;
     }
-    g_icons[g_iconN++] = { icon, px, bmp, rt };
     return bmp;
 }
 
@@ -348,7 +615,7 @@ static ID2D1Bitmap* FsBitmapFor(ID2D1RenderTarget* rt, D2dOverlayState* s, const
     ID2D1Bitmap* bmp = reinterpret_cast<ID2D1Bitmap*>(s->fsBmp);
     if (bmp && s->fsGen == td->fsGen && s->fsW == td->fsW && s->fsH == td->fsH)
         return bmp;
-    if (bmp) { bmp->Release(); s->fsBmp = nullptr; }
+    if (bmp) { bmp->Release(); s->fsBmp = nullptr; bmp = nullptr; }
     s->fsGen = 0; s->fsW = s->fsH = 0;
     if (!td->fsBits || td->fsW < 1 || td->fsH < 1 || !rt) return nullptr;
     {
@@ -356,7 +623,7 @@ static ID2D1Bitmap* FsBitmapFor(ID2D1RenderTarget* rt, D2dOverlayState* s, const
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
         HRESULT hr = rt->CreateBitmap(D2D1::SizeU((UINT32)td->fsW, (UINT32)td->fsH),
             td->fsBits, (UINT32)(td->fsW * 4), bp, &bmp);
-        if (FAILED(hr) || !bmp) return nullptr;
+        if (FAILED(hr) || !bmp) { if (bmp) bmp->Release(); return nullptr; }
         s->fsBmp = bmp; s->fsGen = td->fsGen; s->fsW = td->fsW; s->fsH = td->fsH;
     }
     return bmp;
@@ -412,7 +679,7 @@ static void PaintTile(ID2D1RenderTarget* rt, D2dOverlayState* s, const D2dTileDe
                 }
                 if (td->fsLabel[0] && s->tfSmall) {
                     auto* tf = reinterpret_cast<IDWriteTextFormat*>(s->tfSmall);
-                    rt->DrawText(td->fsLabel, (UINT32)wcslen(td->fsLabel), tf,
+                    rt->DrawText(td->fsLabel, (UINT32)td->fsLabelLen, tf,
                                  D2D1::RectF(brc.left, brc.bottom - (brc.bottom - brc.top) / 3.f,
                                              brc.right, brc.bottom),
                                  br->textDim, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
@@ -468,18 +735,18 @@ static void PaintTile(ID2D1RenderTarget* rt, D2dOverlayState* s, const D2dTileDe
             tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             titleR = nrL - (float)m.numGap;
         }
-        if (s->tfTitle && td->title[0] && titleR > titleL) {
-            rt->DrawText(td->title, (UINT32)wcslen(td->title),
+        if (s->tfTitle && td->titleLen && titleR > titleL) {
+            rt->DrawText(td->title, (UINT32)td->titleLen,
                          reinterpret_cast<IDWriteTextFormat*>(s->tfTitle),
                          D2D1::RectF(titleL, top, titleR, bot), br->text,
                          D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
         }
     }
 
-    if (tagH && td->vdOrdinal > 0 && td->vdLabel[0] && s->tfSmall) {
+    if (tagH && td->vdOrdinal > 0 && td->vdLabelLen && s->tfSmall) {
         auto* tf = reinterpret_cast<IDWriteTextFormat*>(s->tfSmall);
         tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        rt->DrawText(td->vdLabel, (UINT32)wcslen(td->vdLabel), tf,
+        rt->DrawText(td->vdLabel, (UINT32)td->vdLabelLen, tf,
                      D2D1::RectF((float)(t.left + m.ins), (float)(t.bottom - m.ins - tagH),
                                  (float)(t.right - m.ins), (float)(t.bottom - m.ins)),
                      br->textDim, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
@@ -495,12 +762,24 @@ static int RenderCore(D2dOverlayState* s, HDC hdc, int bw, int bh, int dpi,
     ID2D1DCRenderTarget* rt;
     FrameBrushes* br;
     if (!s || !hdc || bw < 1 || bh < 1 || !th) return 0;
+    IconCacheDrainInvalidations();               /* COM bitmap releases stay on the rendering/UI thread */
     if (!D2dWarm() || !EnsureFonts(s, dpi)) return 0;
     MetricsEnsure(dpi);
     rt = EnsureRt(s, hdc, bw, bh);
     if (!rt) return 0;
     br = EnsureBrushes(s, rt, th);
-    if (!br) return 0;
+    if (!br) {
+        /* A driver can create the target but still fail a small GPU resource allocation.
+           Give software one attempt before abandoning the D2D frame. */
+        int retrySoftware = s->rtType != (int)D2D1_RENDER_TARGET_TYPE_SOFTWARE &&
+                            !g_d2dForceSoftware;
+        if (retrySoftware) { g_d2dForceSoftware = 1; g_d2dRejectedModes |= 0x03; }
+        D2dReleaseOverlay(s);
+        if (retrySoftware)
+            return RenderCore(s, hdc, bw, bh, dpi, th, tiles, nTiles,
+                              searchLabel, emptyMsg, dirty, nDirty);
+        return 0;
+    }
 
     rt->BeginDraw();
 
@@ -519,18 +798,11 @@ static int RenderCore(D2dOverlayState* s, HDC hdc, int bw, int bh, int dpi,
     }
 
     if (nDirty > 0 && dirty) {
-        const int pad = g_m.pad;
-        for (int i = 0; i < nTiles; i++) {
-            RECT tr = tiles[i].tr;
-            InflateRect(&tr, pad, pad);
-            for (int d = 0; d < nDirty; d++) {
-                RECT hit;
-                if (IntersectRect(&hit, &tr, &dirty[d])) {
-                    PaintTile(rt, s, &tiles[i], br);
-                    break;
-                }
-            }
-        }
+        /* D2dFillTiles has already filtered this list against the exact D2D paint margin.
+           Repeating InflateRect + IntersectRect here added two USER/GDI calls per candidate
+           tile on every hover/selection change without changing the result. */
+        for (int i = 0; i < nTiles; i++)
+            PaintTile(rt, s, &tiles[i], br);
     } else if (nTiles > 0) {
         for (int i = 0; i < nTiles; i++)
             PaintTile(rt, s, &tiles[i], br);
@@ -557,7 +829,7 @@ static int RenderCore(D2dOverlayState* s, HDC hdc, int bw, int bh, int dpi,
                          br->textDim, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
             tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         }
-    } else if (searchLabel && searchLabel[0] && s->tfSearch && nTiles > 0) {
+    } else if (searchLabel && searchLabel[0] && s->tfSearch) {
     /* the search band redraws with the dirty frame when the dirty region touches it (the
        typing path repaints band + moved tiles in one pass); a full frame always draws it */
         int bandHit = (nDirty <= 0 || !dirty);
@@ -579,23 +851,20 @@ static int RenderCore(D2dOverlayState* s, HDC hdc, int bw, int bh, int dpi,
 
     {
         HRESULT hr = rt->EndDraw();
-        if (hr == D2DERR_RECREATE_TARGET) {
-            /* device lost: drop RT so the next frame recreates cleanly */
-            if (s->brushes) {
-                FreeBrushes(reinterpret_cast<FrameBrushes*>(s->brushes));
-                HeapFree(GetProcessHeap(), 0, s->brushes);
-                s->brushes = nullptr;
-            }
-            rt->Release();
-            s->rt = nullptr;
-            s->boundDc = nullptr;
-            s->boundW = s->boundH = 0;
-            IconCacheClear();
-            if (s->fsBmp) { reinterpret_cast<ID2D1Bitmap*>(s->fsBmp)->Release(); s->fsBmp = nullptr; }
-            s->fsGen = 0; s->fsW = s->fsH = 0;
+        if (FAILED(hr)) {
+            /* Hardware/default can fail on remote sessions, hybrid GPUs or a driver reset.
+               Retry the same frame once through software before exposing the GDI fallback;
+               the session then stays on the known-safe backend rather than paying this twice. */
+            int retrySoftware = s->rtType != (int)D2D1_RENDER_TARGET_TYPE_SOFTWARE &&
+                                !g_d2dForceSoftware;
+            if (retrySoftware) { g_d2dForceSoftware = 1; g_d2dRejectedModes |= 0x03; }
+            D2dReleaseOverlay(s);
+            if (retrySoftware)
+                return RenderCore(s, hdc, bw, bh, dpi, th, tiles, nTiles,
+                                  searchLabel, emptyMsg, dirty, nDirty);
             return 0;
         }
-        return SUCCEEDED(hr);
+        return 1;
     }
 }
 
@@ -646,6 +915,30 @@ typedef HRESULT (WINAPI *PFN_D3D11CreateDevice)(IDXGIAdapter*, D3D_DRIVER_TYPE, 
     const D3D_FEATURE_LEVEL*, UINT, UINT, ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
 typedef HRESULT (WINAPI *PFN_DCompCreate2)(IUnknown*, REFIID, void**);
 
+/* Windows 8 / older D3D runtimes can return E_INVALIDARG when feature level 11_1 is
+   included in the requested list. Retry the same driver with the broadly supported list. */
+static HRESULT FmmCreateD3dCompat(PFN_D3D11CreateDevice p, D3D_DRIVER_TYPE type,
+                                  ID3D11Device** out)
+{
+    static const D3D_FEATURE_LEVEL all[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
+                                              D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
+    static const D3D_FEATURE_LEVEL compat[] = { D3D_FEATURE_LEVEL_11_0,
+                                                 D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
+    HRESULT hr;
+    if (!p || !out) return E_INVALIDARG;
+    *out = nullptr;
+    hr = p(NULL, type, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+           all, (UINT)(sizeof(all) / sizeof(all[0])), D3D11_SDK_VERSION, out, NULL, NULL);
+    if (hr == E_INVALIDARG) {
+        if (*out) { (*out)->Release(); *out = nullptr; }
+        hr = p(NULL, type, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+               compat, (UINT)(sizeof(compat) / sizeof(compat[0])),
+               D3D11_SDK_VERSION, out, NULL, NULL);
+    }
+    if (FAILED(hr) && *out) { (*out)->Release(); *out = nullptr; }
+    return hr;
+}
+
 static ID3D11Device*        g_fmmD3d;
 static ID2D1Device*         g_fmmDev;
 static ID2D1DeviceContext*  g_fmmCtx;     /* persistent: owns the cached FMM brushes */
@@ -663,37 +956,40 @@ extern "C" int FmmD2dWarm(void)
     if (!D2dWarm()) return 0;
     /* the panel factory must be a D2D 1.1 factory (Windows 8's d2d1.dll has no ID2D1Factory1:
        the spotlight then keeps the classic layered-window path) */
-    if (FAILED(g_d2d->QueryInterface(__uuidof(ID2D1Factory1), (void**)&f1)) || !f1) return 0;
+    hr = g_d2d->QueryInterface(__uuidof(ID2D1Factory1), (void**)&f1);
+    if (FAILED(hr) || !f1) {
+        if (f1) f1->Release();
+        FmmD2dShutdown();
+        return 0;
+    }
 
     if (!g_fmmD3d) {
         PFN_D3D11CreateDevice p;
-        static const D3D_FEATURE_LEVEL fl[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
-                                                D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
         if (!g_hD3d11) {
             g_hD3d11 = LoadLibraryExW(L"d3d11.dll", NULL, 0x800 /* LOAD_LIBRARY_SEARCH_SYSTEM32 */);
-            if (!g_hD3d11) { f1->Release(); return 0; }
+            if (!g_hD3d11) { f1->Release(); FmmD2dShutdown(); return 0; }
         }
         p = (PFN_D3D11CreateDevice)GetProcAddress(g_hD3d11, "D3D11CreateDevice");
-        if (!p) { f1->Release(); return 0; }
-        hr = p(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-               fl, 4, D3D11_SDK_VERSION, &g_fmmD3d, NULL, NULL);
+        if (!p) { f1->Release(); FmmD2dShutdown(); return 0; }
+        hr = FmmCreateD3dCompat(p, D3D_DRIVER_TYPE_HARDWARE, &g_fmmD3d);
         if (FAILED(hr))                      /* no GPU driver (RDP, VM): WARP renders, same API */
-            hr = p(NULL, D3D_DRIVER_TYPE_WARP, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                   fl, 4, D3D11_SDK_VERSION, &g_fmmD3d, NULL, NULL);
-        if (FAILED(hr) || !g_fmmD3d) { f1->Release(); return 0; }
+            hr = FmmCreateD3dCompat(p, D3D_DRIVER_TYPE_WARP, &g_fmmD3d);
+        if (FAILED(hr) || !g_fmmD3d) { f1->Release(); FmmD2dShutdown(); return 0; }
     }
     if (!g_fmmDev) {
-        if (FAILED(g_fmmD3d->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgi)) || !dxgi) {
-            f1->Release(); return 0;
+        hr = g_fmmD3d->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgi);
+        if (FAILED(hr) || !dxgi) {
+            if (dxgi) dxgi->Release();
+            f1->Release(); FmmD2dShutdown(); return 0;
         }
         hr = f1->CreateDevice(dxgi, &g_fmmDev);
         dxgi->Release();
-        if (FAILED(hr) || !g_fmmDev) { f1->Release(); return 0; }
+        if (FAILED(hr) || !g_fmmDev) { f1->Release(); FmmD2dShutdown(); return 0; }
     }
     if (!g_fmmCtx) {
         if (FAILED(g_fmmDev->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &g_fmmCtx)) ||
             !g_fmmCtx) {
-            f1->Release(); return 0;
+            f1->Release(); FmmD2dShutdown(); return 0;
         }
         g_fmmBr = nullptr;
         g_fmmBrDim = -1;
@@ -702,12 +998,12 @@ extern "C" int FmmD2dWarm(void)
         PFN_DCompCreate2 p2;
         if (!g_hDcomp) {
             g_hDcomp = LoadLibraryExW(L"dcomp.dll", NULL, 0x800);
-            if (!g_hDcomp) { f1->Release(); return 0; }
+            if (!g_hDcomp) { f1->Release(); FmmD2dShutdown(); return 0; }
         }
         p2 = (PFN_DCompCreate2)GetProcAddress(g_hDcomp, "DCompositionCreateDevice2");
-        if (!p2) { f1->Release(); return 0; }
+        if (!p2) { f1->Release(); FmmD2dShutdown(); return 0; }
         hr = p2(g_fmmDev, __uuidof(IDCompositionDevice), (void**)&g_fmmDcomp);
-        if (FAILED(hr) || !g_fmmDcomp) { f1->Release(); return 0; }
+        if (FAILED(hr) || !g_fmmDcomp) { f1->Release(); FmmD2dShutdown(); return 0; }
     }
     f1->Release();
     return 1;
@@ -727,17 +1023,24 @@ extern "C" void FmmD2dShutdown(void)
 
 extern "C" int FmmD2dEnsure(FmmD2dMon* s, HWND hWnd, int w, int h)
 {
-    IDCompositionTarget* tg;
-    IDCompositionVisual* vi;
+    IDCompositionTarget* tg = nullptr;
+    IDCompositionVisual* vi = nullptr;
     if (!s || !hWnd || w < 1 || h < 1 || !FmmD2dWarm()) return 0;
     if (s->target && s->visual && s->w == w && s->h == h) return 1;   /* warm */
     FmmD2dFree(s);
     /* the host window must not be WS_EX_LAYERED: CreateTargetForHwnd refuses it */
-    if (FAILED(g_fmmDcomp->CreateTargetForHwnd(hWnd, TRUE /* topmost */, &tg)) || !tg) return 0;
-    if (FAILED(g_fmmDcomp->CreateVisual(&vi)) || !vi) { tg->Release(); return 0; }
-    vi->SetContent(NULL);
-    tg->SetRoot(vi);
-    g_fmmDcomp->Commit();
+    HRESULT hr = g_fmmDcomp->CreateTargetForHwnd(hWnd, TRUE /* topmost */, &tg);
+    if (FAILED(hr) || !tg) { if (tg) tg->Release(); return 0; }
+    hr = g_fmmDcomp->CreateVisual(&vi);
+    if (FAILED(hr) || !vi) { if (vi) vi->Release(); tg->Release(); return 0; }
+    /* Do not publish a half-built composition pair. Every failed COM step releases both
+       temporary interfaces here; FmmFree can then remain a simple owner teardown. */
+    if (FAILED(vi->SetContent(NULL)) || FAILED(tg->SetRoot(vi)) || FAILED(g_fmmDcomp->Commit())) {
+        tg->SetRoot(NULL);
+        vi->Release();
+        tg->Release();
+        return 0;
+    }
     s->target = tg; s->visual = vi; s->w = w; s->h = h;
     return 1;
 }
@@ -747,9 +1050,17 @@ extern "C" void FmmD2dDropSurface(FmmD2dMon* s)
 {
     if (!s) return;
     if (s->surface) {
-        if (s->visual) reinterpret_cast<IDCompositionVisual*>(s->visual)->SetContent(NULL);
+        HRESULT hr = s->visual
+            ? reinterpret_cast<IDCompositionVisual*>(s->visual)->SetContent(NULL) : E_FAIL;
         reinterpret_cast<IDCompositionSurface*>(s->surface)->Release();
         s->surface = nullptr;
+        /* If DComp refuses to detach, the visual may still own the multi-MB surface. Tear
+           down that monitor's tiny target/visual pair too; FmmEnsure recreates it next show. */
+        if (FAILED(hr)) {
+            if (s->visual) { reinterpret_cast<IDCompositionVisual*>(s->visual)->Release(); s->visual = nullptr; }
+            if (s->target) { reinterpret_cast<IDCompositionTarget*>(s->target)->Release(); s->target = nullptr; }
+            s->w = s->h = 0;
+        }
     }
 }
 
@@ -800,11 +1111,15 @@ static ID2D1RadialGradientBrush* FmmBrFor(int r, unsigned dim)
             gs[i].position = (3.0f + x) / 4.0f;       /* d/(r+f) with d = r(1+x/3) — r-free */
             gs[i].color = D2D1::ColorF(0.f, 0.f, 0.f, (6.0f * x + x * x) / 7.0f * (dim / 255.0f));
         }
-        if (FAILED(g_fmmCtx->CreateGradientStopCollection(gs, FMM_BR_STOPS, D2D1_GAMMA_1_0,
-                D2D1_EXTEND_MODE_CLAMP, &sc)) || !sc) return nullptr;
+        hr = g_fmmCtx->CreateGradientStopCollection(gs, FMM_BR_STOPS, D2D1_GAMMA_1_0,
+                D2D1_EXTEND_MODE_CLAMP, &sc);
+        if (FAILED(hr) || !sc) { if (sc) sc->Release(); return nullptr; }
         hr = g_fmmCtx->CreateRadialGradientBrush(gp, bp, sc, &g_fmmBr);
         sc->Release();
-        if (FAILED(hr) || !g_fmmBr) return nullptr;
+        if (FAILED(hr) || !g_fmmBr) {
+            if (g_fmmBr) { g_fmmBr->Release(); g_fmmBr = nullptr; }
+            return nullptr;
+        }
         g_fmmBrDim = (int)dim;
     }
     return g_fmmBr;
@@ -834,10 +1149,17 @@ extern "C" int FmmD2dRender(FmmD2dMon* s, int cx, int cy, int r, const RECT* dir
        the caller's business (FmmUpdate's failure counter rebuilds on the layered path) */
     if (!s->surface) {
         IDCompositionSurface* ns = nullptr;
-        if (FAILED(g_fmmDcomp->CreateSurface((UINT)s->w, (UINT)s->h, DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_ALPHA_MODE_PREMULTIPLIED, &ns)) || !ns) return 0;
+        HRESULT createHr = g_fmmDcomp->CreateSurface((UINT)s->w, (UINT)s->h, DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_ALPHA_MODE_PREMULTIPLIED, &ns);
+        if (FAILED(createHr) || !ns) {
+            if (ns) ns->Release();
+            return 0;
+        }
         s->surface = ns;
-        reinterpret_cast<IDCompositionVisual*>(s->visual)->SetContent(ns);
+        if (FAILED(reinterpret_cast<IDCompositionVisual*>(s->visual)->SetContent(ns))) {
+            FmmD2dDropSurface(s);
+            return 0;
+        }
         fresh = 1;
         /* Build 3.07: no Commit here. The old immediate Commit published a fresh TRANSPARENT
            surface mid-session (the monitor blinked undimmed for a frame after every dropped
@@ -857,7 +1179,9 @@ extern "C" int FmmD2dRender(FmmD2dMon* s, int cx, int cy, int r, const RECT* dir
         if (ur.bottom > s->h) ur.bottom = s->h;
     }
     if (ur.left >= ur.right || ur.top >= ur.bottom) return 1;        /* nothing on this monitor */
-    if (FAILED(sf->BeginDraw(&ur, __uuidof(ID2D1DeviceContext), (void**)&ctx, &off)) || !ctx) {
+    hr = sf->BeginDraw(&ur, __uuidof(ID2D1DeviceContext), (void**)&ctx, &off);
+    if (FAILED(hr) || !ctx) {
+        if (ctx) ctx->Release();
         FmmD2dDropSurface(s);                                        /* stale surface: recreate next show */
         return 0;
     }
@@ -909,12 +1233,12 @@ extern "C" int FmmD2dRender(FmmD2dMon* s, int cx, int cy, int r, const RECT* dir
            COPY solid fill, never to Clear (Clear would also hit pixels OUTSIDE the update
            rect, which the docs forbid and EndDraw punishes) */
         ID2D1SolidColorBrush* dimBr = nullptr;
-        if (SUCCEEDED(ctx->CreateSolidColorBrush(
-                D2D1::ColorF(0.f, 0.f, 0.f, dim / 255.0f), &dimBr)) && dimBr) {
+        hr = ctx->CreateSolidColorBrush(D2D1::ColorF(0.f, 0.f, 0.f, dim / 255.0f), &dimBr);
+        if (SUCCEEDED(hr) && dimBr) {
             ctx->FillRectangle(D2D1::RectF((float)off.x, (float)off.y,
                 (float)(off.x + (ur.right - ur.left)), (float)(off.y + (ur.bottom - ur.top))), dimBr);
-            dimBr->Release();
         }
+        if (dimBr) dimBr->Release();
     }
     ctx->Release();
     hr = sf->EndDraw();
@@ -925,7 +1249,9 @@ extern "C" int FmmD2dRender(FmmD2dMon* s, int cx, int cy, int r, const RECT* dir
     return grBr != nullptr;
 }
 
-extern "C" void FmmD2dCommit(void)
+extern "C" int FmmD2dCommit(void)
 {
-    if (g_fmmDcomp) g_fmmDcomp->Commit();
+    /* A successful EndDraw only closes the surface draw. The frame is not visible until the
+       composition transaction commits, so callers must treat Commit failure as a lost frame. */
+    return g_fmmDcomp && SUCCEEDED(g_fmmDcomp->Commit());
 }

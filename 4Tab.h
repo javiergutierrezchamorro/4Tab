@@ -1,4 +1,4 @@
-/* 4Tab.h — Build 3.11 (C++23) */
+/* 4Tab.h — Build 3.22 (C++23) */
 #ifndef _4TAB_H_
 #define _4TAB_H_
 
@@ -25,7 +25,7 @@
 #include "resource.h"
 
 #define APP_NAME        L"4Tab"
-#define APP_VERSION     L"3.13"
+#define APP_VERSION     L"3.22"
 #define APP_AUTHOR      L"Javier Gutierrez Chamorro"
 #define APP_YEAR        L"2026"
 #define APP_CLASS       L"4TabMsgWnd"
@@ -110,6 +110,7 @@ typedef struct {
     BYTE   dirty;                     /* collector changed a field: repaint the tile */
     WCHAR  title[MAX_TITLE];
     WCHAR  exe[64];
+    WORD   titleLen, exeLen;          /* cached lengths: hot GDI/D2D paint avoids rescanning strings */
     WCHAR  cls[40];                   /* window class name: one GetClassNameW per new window, no message */
     RECT   rcWin;                     /* window rect, fetched message-free at every snapshot pass */
     BYTE   fsClass;                   /* 0 windowed, 1 covers a monitor (borderless: thumbnail ok),

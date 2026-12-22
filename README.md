@@ -25,7 +25,7 @@ One tiny native binary. **x86, x64 and ARM64.** No .NET, no runtime, no installe
 
 ## Download
 
-Current source release: **4Tab 3.49**.
+Current source release: **4Tab 4.03**.
 
 **[⬇ Download 4Tab.zip](https://raw.githubusercontent.com/javiergutierrezchamorro/4Tab/refs/heads/main/4Tab.zip)**
 — the latest packaged build for every architecture, plus `4Tab.ini` and the language

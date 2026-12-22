@@ -1,4 +1,4 @@
-﻿/* 4Tab.h — Build 3.54 (C++23) */
+﻿/* 4Tab.h — Build 4.03 (C++23) */
 #ifndef _4TAB_H_
 #define _4TAB_H_
 
@@ -25,7 +25,7 @@
 #include "resource.h"
 
 #define APP_NAME        L"4Tab"
-#define APP_VERSION     L"3.54"
+#define APP_VERSION     L"4.03"
 #define APP_AUTHOR      L"Javier Gutierrez Chamorro"
 #define APP_YEAR        L"2026"
 #define APP_CLASS       L"4TabMsgWnd"

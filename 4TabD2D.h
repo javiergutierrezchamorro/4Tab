@@ -1,4 +1,4 @@
-﻿/* 4TabD2D.h — Build 3.52 — Direct2D is the default panel renderer (GPU-resident DComp, D2D-DC fallback)
+﻿/* 4TabD2D.h — Build 4.03 — Direct2D is the default panel renderer (GPU-resident DComp, D2D-DC fallback)
    plus the Find My Mouse DirectComposition spotlight. GDI is emergency fallback only. */
 #ifndef _4TAB_D2D_H_
 #define _4TAB_D2D_H_
@@ -132,12 +132,26 @@ int  D2dRenderDirty(D2dOverlayState* s, HDC hdc, int bw, int bh, int dpi,
    size. Returns 0 if hardware is unavailable. */
 int  D2dGpuPanelWarm(void);
 
+/* Convert the session's tile icons into D2D bitmaps for the shared panel context without
+   rendering or presenting (Build 4.03): the ALT-down prepaint cannot paint a hidden DComp
+   swapchain, so without this the show's first frame paid every DrawIconEx + staging-DIB +
+   CreateBitmap conversion on its critical path. Misses pay that cost here, off the show
+   path; hits are one hash lookup. No swapchain required — the icon LRU is a device
+   resource. pxSmall = header icon size, pxFallback = centred fallback size (the exact
+   values the renderer derives from dpi). Returns 0 if the device chain is unavailable. */
+int  D2dGpuPanelPrefetchIcons(const HICON* icons, int n, int pxSmall, int pxFallback);
+
 /* GPU-resident Alt-Tab panel (default when UseDirect2D is on). Every call repaints the
    whole panel. Returns 0 on any unsupported API/device/present failure; caller must switch
    the host HWND back to the layered D2D-DC/GDI path before retrying. */
 int  D2dGpuPanelRender(D2dGpuPanelState* s, HWND hwnd, int bw, int bh, int dpi,
                        const D2dTheme* th, const D2dTileDesc* tiles, int nTiles,
                        const WCHAR* searchLabel, const WCHAR* emptyMsg);
+/* Same as D2dGpuPanelRender but paints/presents only dirty rects (selection/hover). */
+int  D2dGpuPanelRenderDirty(D2dGpuPanelState* s, HWND hwnd, int bw, int bh, int dpi,
+                            const D2dTheme* th, const D2dTileDesc* tiles, int nTiles,
+                            const WCHAR* searchLabel, const WCHAR* emptyMsg,
+                            const RECT* dirty, int nDirty);
 int  D2dGpuPanelIsReady(const D2dGpuPanelState* s);
 int  D2dGpuPanelNeedsPresent(const D2dGpuPanelState* s);
 void D2dGpuPanelDeferUntilVisible(D2dGpuPanelState* s);

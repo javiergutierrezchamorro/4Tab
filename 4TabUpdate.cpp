@@ -57,8 +57,13 @@
    ============================================================================================ */
 typedef unsigned int   U32;    /* the portable core's 32-bit type; windows.h owns BYTE/WORD/DWORD */
 
-static U32 UpdRd16(const BYTE* p) { return (U32)p[0] | ((U32)p[1] << 8); }
-static U32 UpdRd32(const BYTE* p) { return (U32)p[0] | ((U32)p[1] << 8) | ((U32)p[2] << 16) | ((U32)p[3] << 24); }
+#if defined(_MSC_VER) && !defined(__clang__)
+#define UPD_INLINE __forceinline
+#else
+#define UPD_INLINE inline
+#endif
+static UPD_INLINE U32 UpdRd16(const BYTE* p) { return (U32)p[0] | ((U32)p[1] << 8); }
+static UPD_INLINE U32 UpdRd32(const BYTE* p) { return (U32)p[0] | ((U32)p[1] << 8) | ((U32)p[2] << 16) | ((U32)p[3] << 24); }
 
 static int UpdNameEq(const char* a, const char* b)      /* case-insensitive, ASCII */
 {
@@ -608,8 +613,14 @@ static struct UpdState s_upd;
 WCHAR g_szUpdResult[512] = L"";
 WCHAR g_szUpdVer[32] = L"";
 
-void UpdSetNotifyWindow(HWND hWnd) { InterlockedExchangePointer((PVOID volatile*)&s_upd.hNotify, (PVOID)hWnd); }
-int  UpdSwappedThisStart(void) { return s_upd.bSwapped; }
+void UpdSetNotifyWindow(HWND hWnd)
+{
+    InterlockedExchangePointer((PVOID volatile*)&s_upd.hNotify, (PVOID)hWnd);
+}
+int UpdSwappedThisStart(void)
+{
+    return s_upd.bSwapped;
+}
 
 static long UpdNow(void)
 {

@@ -1,6 +1,6 @@
 ﻿<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="4Tab" version="3.54.0.0" processorArchitecture="*"/>
+  <assemblyIdentity type="win32" name="4Tab" version="4.0.3.0" processorArchitecture="*"/>
   <description>4Tab - compact Alt-Tab task switcher</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
     <security>
@@ -27,6 +27,9 @@
     <asmv3:windowsSettings>
       <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true</dpiAware>
       <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+      <!-- long paths (system policy dependent): the updater's staged-swap and INI paths are
+           always below MAX_PATH today, but a deep %LOCALAPPDATA% profile must not stall them -->
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
     </asmv3:windowsSettings>
   </asmv3:application>
 </assembly>

@@ -1,4 +1,47 @@
-﻿/* 4Tab.cpp — Build 3.54
+﻿/* 4Tab.cpp — Build 4.03
+   Build 4.03: perceived-latency pass on the default (GPU) renderer.
+   - The GPU panel converted every tile's icons (DrawIconEx + staging DIB + alpha scan +
+     CreateBitmap) inside the show's first PaintPanelGpu: the ALT-down prepaint cannot paint
+     a hidden DComp swapchain, so — unlike the GDI/D2D-DC sessions, whose prepaint absorbed
+     these conversions off-screen — the first Alt+Tab after launch paid them on the
+     latency-critical path. PrePaintIdle now prefetches the shared icon LRU off the show
+     path (D2dGpuPanelPrefetchIcons: device chain + shared context, both panel sizes, no
+     render target, no present, message-free). Misses land while Alt travels; the show's
+     PaintTile lookups hit. The conversions run under g_csWin, exactly like the paint they
+     stand in for.
+   - Typing in the search box on the GPU renderer repainted the WHOLE panel per keystroke:
+     PaintBandD2D fell back to PaintChromeFull on that path. Its band is now a one-rect
+     D2dGpuPanelRenderDirty pass (clear to transparent + search label + dirty Present1),
+     parity with the D2D-DC band the fast path already used; BltOverlay stays a no-op on
+     the ready DComp visual and a failed band pass still falls back to the full paint.
+   - Manifest: the assembly identity rides the build again (4.0.3.0 — it had drifted back
+     to 4.0.0.0) and longPathAware is declared; PerMonitorV2 and the Win10/11 supportedOS
+     GUIDs were verified correct and stay untouched.
+   - 4TabUpdate.cpp and the Find My Mouse paths re-walked handle by handle: no new findings.
+   Build 4.02: interaction pass — the mouse wheel anchored the selection at the hovered tile
+   on EVERY wheel message, so with the pointer resting on a tile the ring oscillated between
+   that tile and its neighbour instead of walking the row; the hovered tile now anchors the
+   walk once (s_wheelPin) and select-on-hover stays out of the way until the pointer moves.
+   Up/Down followed the logical grid column, but a partial last row is drawn centred — its
+   visual column is offset, so the ring skipped tiles not drawn directly above/below; the
+   step now picks the drawn tile of the target row whose centre x is nearest. Next/Prev walk
+   the panel that draws the selection instead of the global tile order (OnlyThisMonitor=1
+   could otherwise park the ring on a window no visible panel shows). The tray tooltip carries
+   only "4Tab <version> (GDI|Direct2D)" plus "(Paused)"/"(Error <fault>)" when the icon is gray;
+   the Panel/FMM internals moved to the About dialog long ago. GDI/D2D resource audit: GPU
+   mode allocates no DIB, no GDI fonts/pens and no key brush per session (theme brushes are
+   shared with the backdrop window in every mode; g_brKey stays resident as the instant
+   fallback); GDI mode never loads d2d1.dll/dwrite.dll and never creates a D2D object.
+   Build 4.01: maintenance pass — the GPU panel no longer unloads d3d11.dll/dcomp.dll while
+   Find My Mouse still borrows the panel's device stack (a device-loss recovery with the
+   spotlight on screen could fault the next COM call); FmmD2dShutdown unloads them when it is
+   the last user. Dead code removed (unused CACHEALIGN macro, redundant SnapshotIcon wrapper,
+   unreachable third cloak check in CanBeTile, stale comment); FreePaintFonts/FreePaintPens
+   merged into FreeFontsPens; TM_DISPDEB reuses EnsureMonitorTopology; WarmUp zero-inits the
+   D2D tile descriptor it hands the renderer.
+   Build 4.00: unified PanelRebuildLayout, shorter FilterList lock, search cache,
+   GPU Present dirty rects, no GDI on GPU path, stable monitor topology, D2D title
+   layout cache, skip redundant cloak/SetWindowPos.
    Build 3.52: stability pass — EqualRect fix, GDI font slot names (rpcndr), memory trims,
    selection-only reconcile without RelayoutAll, WarmThumbs, shared GPU/FMM device.
    Build 3.51: DirectComposition GPU panel is the default whenever UseDirect2D is on
@@ -928,7 +971,8 @@ typedef LONG NTSTATUS;               /* hidpi.h needs it; WIN32_LEAN_AND_MEAN le
    The hot paths are Win32/DWM/GDI syscalls, which dominate any codegen difference, so the
    per-arch work is deliberately small and factual:
    - x64/ARM64: the big sequential tables (window cache, snapshot scratch buffers) are 64-byte
-     aligned so the snapshot copy walks whole cache lines. On x86 it buys nothing and is skipped.
+     aligned by _aligned_malloc(…, 64) so the snapshot copy walks whole cache lines.
+     On x86 it buys nothing and is skipped.
    - all architectures: Sc() replaces the MulDiv library call with bounded 32-bit math, the
      flags shared with the keyboard hook go through volatile/Interlocked accesses, and no struct
      is packed in a way that would create unaligned 64-bit accesses.
@@ -938,11 +982,6 @@ typedef LONG NTSTATUS;               /* hidpi.h needs it; WIN32_LEAN_AND_MEAN le
      /O2 + /GL + /LTCG per platform, SSE2 baseline on x86. There is no /arch:AVX: see the
      Release|x64 comment in 4Tab.vcxproj — an AVX image would refuse to start on pre-2011
      x64 CPUs, and nothing here is worth that trade. */
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
-#define CACHEALIGN __declspec(align(64))
-#else
-#define CACHEALIGN
-#endif
 
 #define TM_POLL         1
 #define TM_REFRESH      2
@@ -1005,6 +1044,14 @@ typedef struct { int cw, ch, cols, rows, pw, ph, ox, oy, gap; } Layout;
    per-monitor DPI (system DPI answers instead), Store app icons and the Acrylic/Mica/DWM-
    attribute calls that fail SUCCEEDED() guards, and the Segoe MDL2 Assets glyph font. */
 
+/* Force-inline hot helpers on MSVC (/Ob3 already inlines aggressively; __forceinline removes
+   residual call sites on the filter/paint/hook paths). Clang falls back to plain inline. */
+#if defined(_MSC_VER) && !defined(__clang__)
+#define SC_INLINE __forceinline
+#else
+#define SC_INLINE inline
+#endif
+
 /* effective DPI of a monitor. GetDpiForMonitor answers on Windows 8.1+; the GetDeviceCaps
    fallback (the system's LOGPIXELSX) keeps Windows 8 / 7 / Vista at the correct system-scaled
    size instead of failing. 96 is the floor answer. */
@@ -1040,8 +1087,8 @@ static int OsBuild(void)
    the multiplication sign U+00D7, which Segoe UI has carried since Vista */
 static const WCHAR s_glyphMdl[]   = { 0xE8BB, 0 };
 static const WCHAR s_glyphPlain[] = { 0xD7, 0 };
-static LPCWSTR CloseGlyph(void) { return OsBuild() >= 10240 ? s_glyphMdl : s_glyphPlain; }
-static int CloseGlyphIsMdl(void) { return OsBuild() >= 10240; }
+static SC_INLINE LPCWSTR CloseGlyph(void) { return OsBuild() >= 10240 ? s_glyphMdl : s_glyphPlain; }
+static SC_INLINE int CloseGlyphIsMdl(void) { return OsBuild() >= 10240; }
 
 typedef struct {
     HWND hBack, hFront;
@@ -1074,6 +1121,11 @@ typedef struct {
     HRGN rgn;
     int  rgnW, rgnH, rgnR, rgnX, rgnY;
     ULONGLONG gpuRegionHash;         /* region used by the non-layered DComp host for click-through gaps */
+    BYTE dwmCloaked;                 /* 0xFF unknown, 0 shown, 1 cloaked — skip redundant DWMWA_CLOAK */
+    /* Last geometry applied to the overlay pair by PositionOverlayPair. Avoids GetWindowRect
+       on the steady Alt+Tab path when tile count and panel size are unchanged. */
+    BYTE posValid;
+    int  posX, posY, posW, posH;
 } Overlay;
 
 typedef struct {
@@ -1122,6 +1174,12 @@ static PFN_GetAppUserModelId pGetAumidProc;   /* kernel32: AUMID of a packaged p
 
 static volatile LONG g_bVisible;
 static int       g_iSelected, g_iHot, g_bHotX, g_iActiveMon, g_bBigIcons, g_nRefresh;
+static int       s_wheelPin = -1;      /* Build 4.02: tile the wheel last anchored at (-1 none).
+                                          While the pointer rests on it the wheel owns the selection:
+                                          hover may not drag the ring back (the old handler re-anchored
+                                          to the hovered tile on EVERY wheel message, so the ring could
+                                          never walk past that tile's neighbour). Cleared when the panel
+                                          hides, the pointer moves elsewhere or the tile set rebuilds. */
 static int       g_cWin, g_cTile, g_cMon, g_cOv;
 static int       g_monDirty = 1;        /* re-enumerate monitors after display topology change */
 /* collector fetch ticket: what a window still needs, moved up here so the heap scratch buffers
@@ -1154,7 +1212,7 @@ typedef struct {
    on x64/ARM64 keeps its alignment — and the collector's fetch scratch grows the same way.
    Capacity never shrinks mid-session (no realloc on the hot path); FreeWinCache returns it
    all at shutdown. */
-static WinInfo*  g_win;                 /* CACHEALIGN: _aligned_malloc(64) keeps the base 64-aligned */
+static WinInfo*  g_win;                 /* _aligned_malloc(64): the base stays 64-aligned on x64/ARM64 */
 static WinInfo*  s_nwScratch;           /* FastCollect's rebuild buffer, same capacity as g_win */
 static FetchRes* s_resScratch;          /* CollectStep's fetch buffer, grows with the work list */
 static int       g_capWin, s_capRes;
@@ -1293,7 +1351,7 @@ typedef enum {
 } SESSION_STATE;
 static SESSION_STATE g_session;
 static SESSION_STATE g_sessionBase;
-static BYTE s_maskMods;                   /* swallowed a key of this chord: mask the modifier release */       /* what SESSION_MENU returns to */
+static BYTE s_maskMods;                   /* swallowed a key of this chord: mask the modifier release */
 /* Keys the hook consumed and the system never saw, in consumption order. Teardown balances
    exactly these and nothing else: a Shift held since before the chord, or an AltGr, went through
    untouched and must stay that way (suppression by entry order). The swallowed Alt-up is not
@@ -1312,7 +1370,11 @@ static INT_PTR CALLBACK AboutProc(HWND, UINT, WPARAM, LPARAM);
 static INT_PTR CALLBACK PrefsProc(HWND, UINT, WPARAM, LPARAM);
 static void HideSwitcher(int doSwitch);
 static void RelayoutAll(void);
-static void BuildOverlaySlots(int withBackdrop);   /* create + map the overlay slots the filter wants */
+static void BuildOverlaySlots(int withBackdrop);
+static void EnsureMonitorTopology(void);
+static void PanelRebuildLayout(int withBackdrop, int retile);
+static void LayoutOverlay(Overlay* o);
+static void OverlaySetCloak(Overlay* o, BOOL cloak);
 static void PrepareBackdrop(Overlay* o);           /* per-show backdrop tweaks (the helper calls it) */
 static int  CreateOverlayWindows(Overlay* o);       /* recreate GPU hosts as proper layered HWNDs on fallback */
 static void ShowSwitcher(int dir, int how);
@@ -1373,6 +1435,7 @@ static int  PaintHit(void);                        /* the pre-painted frame alre
 static int  TabQueued(void);                       /* a WM_APP_HOTKEY (Tab) is already in this queue */
 static void PrePaintIdle(void);                    /* ALT-down: paint the chrome off-screen while Alt travels */
 static void RequestPrePaint(void);                 /* coalesced re-paint after the collector's burst */
+static void PanelGpuPrefetchIcons(const Overlay* o); /* GPU: warm the icon LRU off the show path */
 static void GamepadRegister(void);                /* RawInput sink on the message window */
 static void GamepadShutdown(void);
 static void GamepadDeviceRemove(HANDLE hDev);     /* WM_INPUT_DEVICE_CHANGE: release HID cache */
@@ -1384,11 +1447,6 @@ static void PerfReport(HWND owner);               /* About double-click: µs per
 /* Scale a design-pixel length by the monitor DPI. MulDiv's 64-bit intermediate is not needed:
    every input is bounded (<= ~500 dp, dpi <= 480), so one 32-bit imul plus a rounded division
    is exact — a single instruction sequence on x86, x64 and ARM64, no library call. */
-#if defined(_MSC_VER) && !defined(__clang__)
-#define SC_INLINE __forceinline
-#else
-#define SC_INLINE inline
-#endif
 static SC_INLINE int Sc(int v, int dpi) { return (v * dpi + 48) / 96; }
 
 /* ---- µs chronometer (Build 2.05) ----
@@ -1687,9 +1745,9 @@ static void InitBmi32(BITMAPINFO* bi, int w, int h)
    (3) the collector thread (frame grabs) and the UI thread both drive the pool, so the slot
    table is now behind an SRW lock — two threads picking the same free slot lost a DIB. */
 typedef struct { HBITMAP hbm; void* bits; int w, h; BYTE used; DWORD rel; } DibSlot;
-#define DIB_POOL_SLOTS 20
-#define DIB_POOL_KEEP  (12u * 1024 * 1024)        /* free (unused) bytes kept resident */
-#define DIB_IDLE_MS    20000                      /* a free surface unused this long is deleted */
+#define DIB_POOL_SLOTS 16
+#define DIB_POOL_KEEP  (8u * 1024 * 1024)         /* free (unused) bytes kept resident — enough for one warm panel reuse, not a multi-size museum */
+#define DIB_IDLE_MS    12000                      /* free surface idle this long is deleted (was 20 s) */
 static DibSlot s_dib[DIB_POOL_SLOTS];
 static SRWLOCK s_dibLock = SRWLOCK_INIT;
 
@@ -1779,8 +1837,8 @@ static void DibDrop(HBITMAP hbm, int keep)
     DeleteObject(hbm);                            /* never tracked: the plain old free path */
 }
 
-static void DibRelease(HBITMAP hbm) { DibDrop(hbm, 1); }
-static void DibDiscard(HBITMAP hbm) { DibDrop(hbm, 0); }
+static SC_INLINE void DibRelease(HBITMAP hbm) { DibDrop(hbm, 1); }
+static SC_INLINE void DibDiscard(HBITMAP hbm) { DibDrop(hbm, 0); }
 
 /* watchdog tick: a free surface idle past DIB_IDLE_MS goes back to the system (all = shutdown) */
 static void DibPoolAge(int all)
@@ -1852,24 +1910,23 @@ static LPCWSTR TrayFaultText(void)
     }
 }
 
+/* Build 4.02: the tooltip carries only what the user sees: the app identity, the panel
+   renderer in use (GDI or Direct2D — both D2D variants count as Direct2D) and, only when the
+   icon is gray, the reason: "(Paused)" or "(Error <fault>)". The Panel/FMM internals (DComp,
+   D2D-DC fallback stages, failure HRESULTs) stay in the About dialog. Pause outranks a fault
+   in the wording, exactly like the gray icon itself does (TrayRefresh). */
 static void TrayTipText(WCHAR tip[128])
 {
-    LPCWSTR status = g_cfg.paused ? Tr(L"Paused") : TrayFaultText();
-    LPCWSTR fmm = FmmRendererName();
-    WCHAR panel[64];
-    if (PanelUseGpuD2D()) StringCchCopyW(panel, ARRAYSIZE(panel), L"Direct2D+DComp");
-    else if (s_panelGpuOff && PanelUseD2D()) {
-        UINT stage = 0; HRESULT hr = S_OK;
-        D2dGpuPanelGetFailure(&stage, &hr);
-        StringCchPrintfW(panel, ARRAYSIZE(panel), L"D2D-DC fallback:%s/%08X",
-                         D2dGpuPanelFailureName(stage), (UINT)hr);
-    } else StringCchCopyW(panel, ARRAYSIZE(panel), PanelUseD2D() ? L"Direct2D-DC" : L"GDI");
-    if (status && status[0])
-        StringCchPrintfW(tip, 128, L"%s %s | Panel: %s | FMM: %s | %s",
-                         APP_NAME, APP_VERSION, panel, fmm, status);
-    else
-        StringCchPrintfW(tip, 128, L"%s %s | Panel: %s | FMM: %s",
-                         APP_NAME, APP_VERSION, panel, fmm);
+    LPCWSTR renderer = PanelUseD2D() ? L"Direct2D" : L"GDI";
+    if (g_cfg.paused)
+        StringCchPrintfW(tip, 128, L"%s %s (%s) (Paused)", APP_NAME, APP_VERSION, renderer);
+    else {
+        LPCWSTR fault = TrayFaultText();
+        if (fault && fault[0])
+            StringCchPrintfW(tip, 128, L"%s %s (%s) (Error %s)", APP_NAME, APP_VERSION, renderer, fault);
+        else
+            StringCchPrintfW(tip, 128, L"%s %s (%s)", APP_NAME, APP_VERSION, renderer);
+    }
 }
 
 /* push the icon for the current pause state plus the tooltip text; called at every re-add
@@ -2141,11 +2198,10 @@ static int CanBeTile(HWND h, DWORD* outPid)
         /* DWM distinguishes app-, shell- and inherited cloaking. Apps can leave their own
            top-level HWND app-cloaked after an RDP reconnect (Telegram is a known example); keep
            those switchable, like AltTabio. Shell/inherited cloaking still identifies internal
-           or workspace-hidden windows and remains excluded. Unknown cloak reasons fail closed. */
-        const DWORD knownReasons = DWM_CLOAKED_APP | DWM_CLOAKED_SHELL | DWM_CLOAKED_INHERITED;
-        if (cloaked & ~knownReasons) return 0;
+           or workspace-hidden windows and remains excluded. Unknown cloak reasons fail closed —
+           which also means only the app flag can survive both tests below. */
+        if (cloaked & ~(DWM_CLOAKED_APP | DWM_CLOAKED_SHELL | DWM_CLOAKED_INHERITED)) return 0;
         if (cloaked & (DWM_CLOAKED_SHELL | DWM_CLOAKED_INHERITED)) return 0;
-        if (!(cloaked & DWM_CLOAKED_APP)) return 0;
     }
     return 1;
 }
@@ -2176,13 +2232,6 @@ static HICON ClassIconOf(HWND h, int big)
     return r ? (HICON)r : StockAppIcon();
 }
 
-/* Copy a foreign HICON while its owner is still known to be alive. The returned handle belongs
-   to this process and must be released with DestroyIcon; NULL means the source could not be copied. */
-static HICON SnapshotIcon(HICON source)
-{
-    return source ? CopyIcon(source) : NULL;
-}
-
 /* message-free: does the window class publish a non-null icon? AltTabio #81 prioritises windows
    without one so their WM_SETICON-only icons are not starved by slow class-icon peers. */
 /* *pTimedOut: 1 if every WM_GETICON attempt timed out / failed and only a class/stock fallback
@@ -2199,7 +2248,7 @@ static HICON GetWinIcon(HWND h, int* pTimedOut, int* pOwned)
     if (pOwned) *pOwned = 0;
     for (i = 0; i < 3; i++) {
         if (SendMessageTimeoutW(h, WM_GETICON, o[i], 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, ICON_TIMEOUT_MS, &r) && r) {
-            HICON copy = SnapshotIcon((HICON)(ULONG_PTR)r);
+            HICON copy = CopyIcon((HICON)(ULONG_PTR)r);   /* foreign handle: snapshot before caching */
             if (copy) { if (pOwned) *pOwned = 1; return copy; }
             /* The owner may be changing/destroying this handle. Never cache the borrowed value;
                try another size and then the class snapshot instead. */
@@ -2207,7 +2256,7 @@ static HICON GetWinIcon(HWND h, int* pTimedOut, int* pOwned)
         if (i == 0) {
             HICON cls = ClassIconOf(h, g_bBigIcons);
             if (cls && cls != stock) {
-                HICON copy = SnapshotIcon(cls);
+                HICON copy = CopyIcon(cls);
                 if (copy) { if (pOwned) *pOwned = 1; return copy; }
             }
         }
@@ -2217,7 +2266,7 @@ static HICON GetWinIcon(HWND h, int* pTimedOut, int* pOwned)
     {
         HICON cls = ClassIconOf(h, g_bBigIcons);
         if (cls && cls != stock) {
-            HICON copy = SnapshotIcon(cls);
+            HICON copy = CopyIcon(cls);
             if (copy) { if (pOwned) *pOwned = 1; return copy; }
         }
     }
@@ -2506,7 +2555,7 @@ static void FastExeName(DWORD pid, WCHAR* exe)
 static void FastClassIcon(HWND h, HICON* cls)
 {
     HICON source = ClassIconOf(h, 1);
-    *cls = source && source != StockAppIcon() ? SnapshotIcon(source) : NULL;
+    *cls = source && source != StockAppIcon() ? CopyIcon(source) : NULL;
 }                                                       /* owned placeholder snapshot, never a borrowed class handle */
 
 /* UI thread. Rebuilds g_win in z-order reusing the persistent cache. Strictly message-free:
@@ -2868,11 +2917,23 @@ static void StopCollector(void)
 }
 
 /* exe names are filled by FastCollect; elevated or blocked titles fall back to them */
-static int MatchSearch(const WinInfo* w)
+/* Normalized search needle: updated only when g_szSearch changes. */
+static WCHAR s_searchNeedle[MAX_SEARCH];
+static int   s_searchNeedleReady;
+
+static void SearchNeedleSync(void)
 {
-    if (!g_szSearch[0]) return 1;
-    if (StrStrIW(w->title, g_szSearch)) return 1;
-    return w->exe[0] && StrStrIW(w->exe, g_szSearch) != NULL;
+    if (s_searchNeedleReady && !lstrcmpW(s_searchNeedle, g_szSearch)) return;
+    lstrcpynW(s_searchNeedle, g_szSearch, MAX_SEARCH);
+    s_searchNeedleReady = 1;
+}
+
+static SC_INLINE int MatchSearch(const WinInfo* w)
+{
+    /* No active search is the common Alt+Tab path — keep it a predicted-taken early out. */
+    if (!s_searchNeedle[0]) [[likely]] return 1;
+    if (StrStrIW(w->title, s_searchNeedle)) return 1;
+    return w->exe[0] && StrStrIW(w->exe, s_searchNeedle) != NULL;
 }
 
 /* tiles are the collected windows that pass the monitor restriction and the search filter */
@@ -2882,38 +2943,35 @@ static int MatchSearch(const WinInfo* w)
 static int FilterList(int* idx, WinIdent* ids)
 {
     int i, n = 0;
-    /* Active-monitor-only mode always restricts the tile list to that monitor. A stale
-       g_iActiveMon clamps to 0 (never widens to "all monitors"). When panels are shown on
-       every monitor, FilterList keeps the full set and LayoutOverlay applies onlyOnThisMonitor
-       per overlay — the two preferences must not fight each other after PrefsApply. */
     HMONITOR only = NULL;
+    /* Search needle outside the lock; mon/vd/match under lock stays short (no heap). */
+    SearchNeedleSync();
     if (g_cMon > 0 && !g_cfg.showOnAllMonitors) {
         int am = (g_iActiveMon >= 0 && g_iActiveMon < g_cMon) ? g_iActiveMon : 0;
         only = g_mons[am].hMon;
     }
     EnterCriticalSection(&g_csWin);
-    for (i = 0; i < g_cWin; i++)
-        if ((!only || g_win[i].hMon == only) && MatchSearch(&g_win[i])
-            && (g_cfg.vdMode || g_win[i].vdCur != VD_OTHER)) {   /* Windows 11 default: the current
-                                                            desktop's windows; VirtualDesktops=1
-                                                            lists every desktop. Unknown passes —
-                                                            the filter never hides on a failed query */
-            idx[n] = i;
-            if (ids) { ids[n].hwnd = g_win[i].hwnd; ids[n].pid = g_win[i].pid; }
-            n++;
-        }
+    for (i = 0; i < g_cWin; i++) {
+        if (only && g_win[i].hMon != only) [[unlikely]] continue;
+        if (!g_cfg.vdMode && g_win[i].vdCur == VD_OTHER) [[unlikely]] continue;
+        if (!MatchSearch(&g_win[i])) continue;
+        idx[n] = i;
+        if (ids) { ids[n].hwnd = g_win[i].hwnd; ids[n].pid = g_win[i].pid; }
+        n++;
+    }
     LeaveCriticalSection(&g_csWin);
     return n;
 }
 
-static void RebuildTiles(void)
+static SC_INLINE void RebuildTiles(void)
 {
     g_cTile = FilterList(g_tile, NULL);
+    s_wheelPin = -1;                    /* tile indexes shifted: the wheel anchor is stale */
 }
 
 /* did a rebuild leave the very same tiles in the very same places? callers snapshot g_tile
    before the rebuild and pass the copy back (WM_APP_SEARCH and WM_APP_ASYNC share it) */
-static int TilesUnchanged(const int* prev, int prevCnt)
+static SC_INLINE int TilesUnchanged(const int* prev, int prevCnt)
 {
     return prevCnt == g_cTile && !memcmp(prev, g_tile, (size_t)g_cTile * sizeof(int));
 }
@@ -3537,26 +3595,17 @@ static GdiPenSlot* GdiPenSlotEnsure(int dpi, int epoch, int rw, int dk, COLORREF
     return &s_gdiPens[freeSlot];
 }
 
-static void FreePaintFonts(Overlay* o)
+static void FreeFontsPens(Overlay* o)
 {
+    /* The shared font/pen slots keep their objects; only this overlay's bindings go. */
     if (o->hdc) {
         SelectObject(o->hdc, GetStockObject(SYSTEM_FONT));
         o->paintFont = GetStockObject(SYSTEM_FONT);
     } else o->paintFont = NULL;
     o->fTitle = o->fSmall = o->fSearch = o->fGlyph = NULL;
     o->fontDpi = 0;
-}
-
-static void FreePaintPens(Overlay* o)
-{
     o->penAccent = o->penDark = NULL;
     o->penEpoch = -1;
-}
-
-static void FreeFontsPens(Overlay* o)
-{
-    FreePaintFonts(o);
-    FreePaintPens(o);
     o->paintTextValid = 0;
 }
 
@@ -3658,7 +3707,7 @@ static void EnsureBackbuffer(Overlay* o)
                                                          the stock object only after a full rebuild */
 }
 
-#define PANEL_DIB_WARM_KEEP (3u * 1024 * 1024) /* GDI/D2D-DC only; GPU path keeps no panel DIB */
+#define PANEL_DIB_WARM_KEEP (2u * 1024 * 1024) /* GDI/D2D-DC only; GPU path keeps no panel DIB */
 
 static ULONGLONG PanelBackbufferBytes(void)
 {
@@ -3733,7 +3782,7 @@ static HRESULT PanelLastErrorHr(void)
     return HRESULT_FROM_WIN32(e ? e : ERROR_GEN_FAILURE);
 }
 
-static int PanelUseD2D(void)
+static SC_INLINE int PanelUseD2D(void)
 {
     /* This is a policy test, not a warm-up. RenderCore owns the single D2dWarm attempt and
        reports failure through PanelD2dFail; warming here made every paint perform the same
@@ -3744,7 +3793,7 @@ static int PanelUseD2D(void)
 /* GPU-resident DComp panel is the default Direct2D path. It requires the non-layered host
    created with WS_EX_NOREDIRECTIONBITMAP; any runtime/device/present failure returns the
    whole session to the layered D2D-DC (or GDI) path rather than mixing window styles. */
-static int PanelUseGpuD2D(void)
+static SC_INLINE int PanelUseGpuD2D(void)
 {
     return PanelUseD2D() && !s_panelGpuOff;
 }
@@ -4099,12 +4148,22 @@ static void PaintBandD2D(Overlay* o, RECT* band)
     WCHAR bar[MAX_SEARCH + 288];
     LARGE_INTEGER tPaint;
     OverlayMetrics(o);
+    if (PanelUseGpuD2D()) { o->bw = o->L.pw; o->bh = o->L.ph; }   /* logical panel size, no CPU DIB */
     band->left = o->mMx;
     band->top = o->mSearchTop;
     band->right = o->bw - o->mMx;
     band->bottom = o->mStrip;
     FillD2dTheme(&th);
     if (PanelUseGpuD2D()) {
+        /* Band-only GPU typing (Build 4.03, parity with the D2D-DC band below): clear the
+           band to transparent, draw the search label and present exactly that rect via
+           Present1's dirty list — the old branch repainted the WHOLE panel per keystroke.
+           nTiles = 0: no tile intersects the search strip. The caller's BltOverlay stays a
+           no-op while the DComp visual is ready; a failed band pass falls back below. */
+        int slot = (int)(o - g_ov);
+        if (D2dGpuPanelRenderDirty(&s_panelGpu[slot], o->hFront, o->bw, o->bh, o->dpi,
+                &th, s_d2dTiles, 0, MakeSearchLabel(bar), NULL, band, 1))
+            return;
         PaintChromeFull(o);
         SetRect(band, 0, 0, o->bw, o->bh);
         return;
@@ -4144,29 +4203,52 @@ static void PaintChromeFull(Overlay* o)
     PerfEnd(&g_perfChromeGdi, &tPaint);
 }
 
+/* Inflated tile rects for a dirty chrome pass. Returns count; >8 means "too many, do full". */
+static int CollectDirtyTileRects(const Overlay* o, const int* ps, int n, RECT out[8])
+{
+    int i, nd = 0;
+    for (i = 0; i < n; i++) {
+        int p = ps[i], j;
+        if (p < 0 || p >= g_cTile) continue;
+        j = o->jOf[p];
+        if (j < 0 || j >= o->cnt) continue;
+        if (nd < 8) {
+            out[nd] = o->tr[j];
+            InflateRect(&out[nd], o->mRingInf, o->mRingInf);
+        }
+        nd++;
+        if (nd > 8) return nd;
+    }
+    return nd;
+}
+
 static void PaintChromeDirty(Overlay* o, const int* ps, int n)
 {
-    int i;
+    RECT d[8];
+    int nd, nt, i;
     LARGE_INTEGER tPaint;
+    WCHAR band[MAX_SEARCH + 288];
+    D2dTheme th;
     if (!o || !o->hFront) return;
-    if (PanelUseGpuD2D()) {             /* the GPU panel always repaints whole */
+    if (PanelUseGpuD2D()) {
+        /* Prefer a dirty GPU frame; fall back to full if too many regions. */
+        nd = (n > 0) ? CollectDirtyTileRects(o, ps, n, d) : 0;
+        if (nd > 0 && nd <= 8) {
+            int slot = (int)(o - g_ov);
+            FillD2dTheme(&th);
+            o->bw = o->L.pw; o->bh = o->L.ph;
+            /* Only descriptors that touch the dirty rects — selection/hover is 1–2 tiles. */
+            nt = D2dFillTiles(o, s_d2dTiles, MAX_WINDOWS, d, nd);
+            if (D2dGpuPanelRenderDirty(&s_panelGpu[slot], o->hFront, o->bw, o->bh, o->dpi,
+                    &th, s_d2dTiles, nt, MakeSearchLabel(band), NULL, d, nd))
+                return;
+        }
         PaintChromeFull(o);
         return;
     }
     if (!o->hdc || !o->hbm) return;
     if (PanelUseD2D()) {
-        D2dTheme th;
-        RECT d[8];
-        WCHAR band[MAX_SEARCH + 288];
-        int nd = 0, nt;
-        for (i = 0; i < n && nd <= 8; i++) {
-            int p = ps[i], j;
-            if (p < 0 || p >= g_cTile) continue;
-            j = o->jOf[p];
-            if (j < 0 || j >= o->cnt) continue;
-            if (nd < 8) { d[nd] = o->tr[j]; InflateRect(&d[nd], o->mRingInf, o->mRingInf); }
-            nd++;
-        }
+        nd = CollectDirtyTileRects(o, ps, n, d);
         if (!nd) return;
         if (nd <= 8) {
             PerfBegin(&tPaint);
@@ -4199,6 +4281,8 @@ static int CreateOverlayWindows(Overlay* o)
     int off = 1, round = 2;
     if (o->hTip) { DestroyWindow(o->hTip); o->hTip = NULL; }
     o->tipTools = 0;                                            /* new front HWND needs fresh tool IDs */
+    o->dwmCloaked = 0xFF;                                       /* force first cloak/uncloak through */
+    o->posValid = 0;                                            /* new HWNDs have no applied geometry yet */
     if (o->hBack) { DestroyWindow(o->hBack); o->hBack = NULL; } /* never leak a partial pair */
     if (o->hFront) { DestroyWindow(o->hFront); o->hFront = NULL; }
     o->tracking = 0;    /* TME_LEAVE was armed on the old HWND: re-arm on the new one or hover-leave dies */
@@ -4285,6 +4369,8 @@ static void DestroyOverlayWindows(void)
         o->tracking = 0;
         o->bw = o->bh = 0;
         o->cnt = 0;
+        o->posValid = 0;
+        o->layoutValid = 0;
     }
     D2dGpuPanelShutdown();                            /* all per-slot composition targets are detached */
     g_cOv = 0;
@@ -4296,6 +4382,47 @@ static void DestroyOverlayWindows(void)
    (three copies that had already started to drift). withBackdrop=1 also runs the per-show
    backdrop tweaks (acrylic pulse, accent, dark mode) — the pre-paint leaves the hidden
    backdrop alone so the show's pulse still lands immediately before its composition. */
+/* Re-enumerate monitors only when topology is dirty (WM_DISPLAYCHANGE etc.). */
+static void EnsureMonitorTopology(void)
+{
+    if (!g_monDirty && g_cMon > 0) return;
+    g_cMon = 0;
+    EnumDisplayMonitors(NULL, NULL, EnumMonCb, 0);
+    g_monDirty = 0;
+}
+
+/* Shared slots+tiles setup used by the show path and ALT-down prepaint.
+   Caller owns FastCollect / theme / g_iActiveMon. retile=0 when tiles already rebuilt. */
+static void PanelPrepareSlots(int withBackdrop, int retile)
+{
+    BuildOverlaySlots(withBackdrop);
+    if (retile) {
+        RebuildTiles();
+        if (g_iSelected >= g_cTile) g_iSelected = g_cTile ? g_cTile - 1 : -1;
+    }
+}
+
+/* Unified layout entry: slots → optional retile → LayoutOverlay. */
+static void PanelRebuildLayout(int withBackdrop, int retile)
+{
+    int m;
+    PanelPrepareSlots(withBackdrop, retile);
+    for (m = 0; m < g_cOv; m++)
+        LayoutOverlay(&g_ov[m]);
+}
+
+static void OverlaySetCloak(Overlay* o, BOOL cloak)
+{
+    BYTE v;
+    if (!o || (!o->hBack && !o->hFront)) return;
+    v = cloak ? 1 : 0;
+    /* Skip only when we already applied this exact cloak state ourselves. */
+    if (o->dwmCloaked == v) return;
+    if (o->hBack) DwmSetWindowAttribute(o->hBack, DWMWA_CLOAK, &cloak, sizeof(cloak));
+    if (o->hFront) DwmSetWindowAttribute(o->hFront, DWMWA_CLOAK, &cloak, sizeof(cloak));
+    o->dwmCloaked = v;
+}
+
 static void BuildOverlaySlots(int withBackdrop)
 {
     int m;
@@ -4340,7 +4467,7 @@ static void PrepareBackdrop(Overlay* o)
 
 /* does this rect physically cover monitor m? tolerance: a few px of slop for borderless apps
    that size themselves one pixel short */
-static BOOL CoversMon(const RECT* rc, int m)
+static SC_INLINE BOOL CoversMon(const RECT* rc, int m)
 {
     const RECT* mr = &g_mons[m].rcMon;
     return rc->left <= mr->left + 8 && rc->top <= mr->top + 8 &&
@@ -4348,7 +4475,7 @@ static BOOL CoversMon(const RECT* rc, int m)
 }
 
 /* which monitor does this rect (nearly) cover, or -1 */
-static int MonCovering(const RECT* rc)
+static SC_INLINE int MonCovering(const RECT* rc)
 {
     int m;
     for (m = 0; m < g_cMon; m++) if (CoversMon(rc, m)) return m;
@@ -4673,7 +4800,9 @@ static void CALLBACK WinEvtCb(HWINEVENTHOOK h, DWORD ev, HWND hwnd, LONG idObj, 
    monitor's panel is on screen before any DwmRegisterThumbnail cost — OmniTab's Prepare/Reveal. */
 /* an unchanged position or size is never re-applied: re-sizing a layered window makes DWM
    reallocate its surface, and consecutive Alt+Tabs over the same tile count land on the very
-   same geometry (the warm-up parks the pair at 1x1, which simply differs and takes the full path) */
+   same geometry (the warm-up parks the pair at 1x1, which simply differs and takes the full path).
+   Prefer the overlay's last applied geometry (no kernel round-trip); fall back to GetWindowRect
+   only when the cache is cold (first show, after recreate, after warm-up park). */
 static UINT PlaceFlags(HWND h, int x, int y, int w, int ht, UINT fl)
 {
     RECT r;
@@ -4694,10 +4823,25 @@ static int PositionOverlayPair(Overlay* o, int x, int y, int w, int h, UINT show
     HDWP dw;
     BOOL ok;
     UINT flags = SWP_NOACTIVATE | SWP_NOCOPYBITS | show;
+    int sameGeo;
     if (!o || !o->hBack || !o->hFront || w <= 0 || h <= 0) return 0;
-    fb = PlaceFlags(o->hBack, x, y, w, h, flags);
-    ff = PlaceFlags(o->hFront, x, y, w, h, flags);
-    if (resized) *resized = !(fb & SWP_NOSIZE) || !(ff & SWP_NOSIZE);
+    sameGeo = o->posValid && o->posX == x && o->posY == y && o->posW == w && o->posH == h;
+    if (sameGeo) {
+        fb = ff = flags | SWP_NOMOVE | SWP_NOSIZE;
+        if (resized) *resized = 0;
+        /* Geometry and visibility already match: skip the DWM round-trip entirely. */
+        if (!(show & SWP_SHOWWINDOW))
+            return 1;
+    } else {
+        fb = PlaceFlags(o->hBack, x, y, w, h, flags);
+        ff = PlaceFlags(o->hFront, x, y, w, h, flags);
+        if (resized) *resized = !(fb & SWP_NOSIZE) || !(ff & SWP_NOSIZE);
+        if ((fb & SWP_NOMOVE) && (fb & SWP_NOSIZE) && (ff & SWP_NOMOVE) && (ff & SWP_NOSIZE)
+            && !(show & SWP_SHOWWINDOW)) {
+            o->posValid = 1; o->posX = x; o->posY = y; o->posW = w; o->posH = h;
+            return 1;
+        }
+    }
     dw = BeginDeferWindowPos(2);
     if (dw) dw = DeferWindowPos(dw, o->hBack, HWND_TOPMOST, x, y, w, h, fb);
     if (dw) dw = DeferWindowPos(dw, o->hFront, HWND_TOPMOST, x, y, w, h, ff);
@@ -4707,6 +4851,12 @@ static int PositionOverlayPair(Overlay* o, int x, int y, int w, int h, UINT show
         BOOL backOk = SetWindowPos(o->hBack, HWND_TOPMOST, x, y, w, h, fb);
         BOOL frontOk = SetWindowPos(o->hFront, HWND_TOPMOST, x, y, w, h, ff);
         ok = backOk && frontOk;
+    }
+    if (ok) {
+        o->posValid = 1;
+        o->posX = x; o->posY = y; o->posW = w; o->posH = h;
+    } else {
+        o->posValid = 0;
     }
     return ok != FALSE;
 }
@@ -4795,7 +4945,7 @@ static void LayoutCompute(Overlay* o)
         o->tr[j].left = x; o->tr[j].top = y;
         o->tr[j].right = x + o->L.cw; o->tr[j].bottom = y + o->L.ch;
     }
-    ZeroMemory(o->noThumb, sizeof(o->noThumb));
+    if (o->cnt > 0) ZeroMemory(o->noThumb, (size_t)o->cnt);
     o->layoutHash = LayoutInputHash(o);
     o->layoutValid = 1;
 }
@@ -4808,7 +4958,7 @@ static void LayoutOverlay(Overlay* o)
     LARGE_INTEGER tL;
     PerfBegin(&tL);                                   /* µs chronometer: one overlay's full relayout pass */
     if (!o->layoutValid || o->layoutHash != LayoutInputHash(o)) LayoutCompute(o);
-    else ZeroMemory(o->noThumb, sizeof(o->noThumb));  /* thumbnail availability is session-local */
+    else if (o->cnt > 0) ZeroMemory(o->noThumb, (size_t)o->cnt); /* only the live tile slots */
     OverlayMetrics(o);                                /* cheap no-op when dpi unchanged */
     px = o->rcWork.left + (o->rcWork.right - o->rcWork.left - o->L.pw) / 2;
     py = o->rcWork.top + (o->rcWork.bottom - o->rcWork.top - o->L.ph) / 2;
@@ -4831,11 +4981,8 @@ static void LayoutOverlay(Overlay* o)
        away and DWM composes a stale or blank first frame. Show cloaked, paint, then uncloak
        (the caller does it, once every panel and thumbnail is in place). */
     hidden = show && !IsWindowVisible(o->hFront);
-    if (hidden) {
-        BOOL cloak = TRUE;
-        DwmSetWindowAttribute(o->hBack, DWMWA_CLOAK, &cloak, sizeof(cloak));
-        DwmSetWindowAttribute(o->hFront, DWMWA_CLOAK, &cloak, sizeof(cloak));
-    }
+    if (hidden)
+        OverlaySetCloak(o, TRUE);   /* track state — raw DWMWA_CLOAK left dwmCloaked stale */
     /* On the first GPU frame, establish the final HWND bounds and TOPMOST z-order before
        creating/binding the DirectComposition target and painting. The HWND remains cloaked, so
        no blank frame can leak to the desktop; SWP_NOACTIVATE leaves the current app foreground.
@@ -4968,36 +5115,32 @@ static void RelayoutAll(void)
     int i;
     for (i = 0; i < g_cOv; i++) LayoutOverlay(&g_ov[i]);
     if (g_bVisible) {
-        BOOL cloak = FALSE;
         RevealAllThumbs();
-        GdiFlush();
-        for (i = 0; i < g_cOv; i++) {                 /* a panel that was hidden stays cloaked until here */
-            DwmSetWindowAttribute(g_ov[i].hBack, DWMWA_CLOAK, &cloak, sizeof(cloak));
-            DwmSetWindowAttribute(g_ov[i].hFront, DWMWA_CLOAK, &cloak, sizeof(cloak));
-        }
-        PanelGpuScheduleVisiblePresent();       /* let DWM process uncloak/region before the GPU reveal frame */
+        if (!PanelUseGpuD2D()) GdiFlush();
+        for (i = 0; i < g_cOv; i++) OverlaySetCloak(&g_ov[i], FALSE);
+        PanelGpuScheduleVisiblePresent();
         RequestTooltipUpdate();
     }
 }
 
 /* elevated (UIPI-blocked) or not-yet-fetched titles fall back to the exe name */
-static LPCWSTR TileTitle(const WinInfo* w)
+static SC_INLINE LPCWSTR TileTitle(const WinInfo* w)
 {
-    if (w->title[0]) return w->title;
+    if (w->title[0]) [[likely]] return w->title;
     return w->exe[0] ? w->exe : w->title;
 }
 
-static int TileTitleLen(const WinInfo* w)
+static SC_INLINE int TileTitleLen(const WinInfo* w)
 {
     return w->title[0] ? (int)w->titleLen : (int)w->exeLen;
 }
 
 /* icon shown on a tile: the collector's real icon once fetched, else the message-free class icon */
-static HICON TileIcon(const WinInfo* w)
+static SC_INLINE HICON TileIcon(const WinInfo* w)
 {
     /* A shared stock icon is only a last resort: keep a copied class icon visible if a window
        answered with no usable WM_GETICON handle after its class icon had already been captured. */
-    if (w->icon && w->icon != StockAppIcon()) return w->icon;
+    if (w->icon && w->icon != StockAppIcon()) [[likely]] return w->icon;
     if (w->clsIcon) return w->clsIcon;
     return w->icon ? w->icon : StockAppIcon();
 }
@@ -5005,7 +5148,7 @@ static HICON TileIcon(const WinInfo* w)
 /* does this tile carry a "Desktop N" strip? Only when every desktop is listed (VirtualDesktops=1)
    and the shell classified the window onto a different one. The strip must sit BELOW the
    thumbnail area: a live DWM preview composites above any pixels drawn inside its rect. */
-static int TileVdTag(const WinInfo* w)
+static SC_INLINE int TileVdTag(const WinInfo* w)
 {
     return g_cfg.vdMode && w->vdCur == VD_OTHER && w->vdOk;
 }
@@ -5317,6 +5460,8 @@ static void SetHotSel(int hot, int onX, int sel)
     if (hot != oldHot || onX != g_bHotX) { g_iHot = hot; g_bHotX = onX; ps[n++] = oldHot; ps[n++] = hot; }
     if (sel != oldSel) { g_iSelected = sel; ps[n++] = oldSel; ps[n++] = sel; }
     if (!n) return;
+    /* Hidden: the next show paints full chrome from the new selection — no partial blit. */
+    if (!g_bVisible) return;
     n = DedupPos(ps, n);
     EnterCriticalSection(&g_csWin);
     RepaintTiles(ps, n);
@@ -5324,34 +5469,58 @@ static void SetHotSel(int hot, int onX, int sel)
 }
 
 /* Selection / hover: chrome-only. Geometry and DWM thumb dest rects stay put. */
-static void SetSel(int p) { SetHotSel(g_iHot, g_bHotX, p); }
+static SC_INLINE void SetSel(int p) { SetHotSel(g_iHot, g_bHotX, p); }
 
 /* dir: 0 next, 1 prev, 2 down (same column), 3 up — grid columns from the overlay that holds the selection */
 static int MoveSelection(int dir)
 {
-    int m, j, cols, cnt, rows, col, row, nj;
+    int m, j, cols, cnt, rows;
     const Overlay* o = NULL;
     if (g_cTile <= 0 || g_iSelected < 0) return 0;
-    if (dir <= 1)
-        return dir == 0 ? (g_iSelected + 1) % g_cTile : (g_iSelected - 1 + g_cTile) % g_cTile;
     for (m = 0; m < g_cOv; m++)
         if (g_ov[m].jOf[g_iSelected] >= 0) { o = &g_ov[m]; break; }
+    if (dir <= 1) {
+        /* Walk the overlay that draws the selection, not the global order: with
+           OnlyThisMonitor=1 the global list also holds windows another monitor's panel
+           draws (or none), so next/prev could land on a tile with no ring anywhere on
+           screen. The overlay list preserves the global order, so a panel that lists
+           everything walks exactly as before (Build 4.02). */
+        if (o && o->cnt > 0) {
+            j = o->jOf[g_iSelected];
+            j = dir == 0 ? (j + 1) % o->cnt : (j - 1 + o->cnt) % o->cnt;
+            return o->list[j];
+        }
+        return dir == 0 ? (g_iSelected + 1) % g_cTile : (g_iSelected - 1 + g_cTile) % g_cTile;
+    }
     if (!o || o->cnt <= 0)
         return dir == 2 ? (g_iSelected + 1) % g_cTile : (g_iSelected - 1 + g_cTile) % g_cTile;
-    j = o->jOf[g_iSelected];
-    cols = o->L.cols > 0 ? o->L.cols : 1;
-    cnt = o->cnt;
-    rows = (cnt + cols - 1) / cols;
-    col = j % cols;
-    row = j / cols;
-    if (dir == 2) { if (++row >= rows) row = 0; }
-    else          { if (--row < 0) row = rows - 1; }
-    nj = row * cols + col;
-    if (nj >= cnt) {
-        nj = col;
-        while (nj + cols < cnt) nj += cols;
+    {
+        int row, nj, j0, j1, best, have;
+        long cxSrc, dx, dxBest = 0;
+        j = o->jOf[g_iSelected];
+        cols = o->L.cols > 0 ? o->L.cols : 1;
+        cnt = o->cnt;
+        rows = (cnt + cols - 1) / cols;
+        row = j / cols;
+        if (dir == 2) { if (++row >= rows) row = 0; }
+        else          { if (--row < 0) row = rows - 1; }
+        /* Up/down follows the PICTURE, not the grid index (Build 4.02): TilePos centres a
+           partial last row, so its visual column sits offset from the logical one and
+           stepping by the logical column selected a tile that is not the one drawn directly
+           above/below. Pick the drawn tile of the target row whose centre x is nearest the
+           current tile's centre x — the grid is regular, so on full rows this is the same
+           column, and on a centred partial row it is the visually adjacent tile. */
+        j0 = row * cols;
+        j1 = j0 + cols; if (j1 > cnt) j1 = cnt;
+        cxSrc = ((long)o->tr[j].left + o->tr[j].right) / 2;
+        best = j0; have = 0;
+        for (nj = j0; nj < j1; nj++) {
+            dx = ((long)o->tr[nj].left + o->tr[nj].right) / 2 - cxSrc;
+            if (dx < 0) dx = -dx;
+            if (!have || dx < dxBest) { have = 1; dxBest = dx; best = nj; }
+        }
+        return o->list[best];
     }
-    return o->list[nj];
 }
 
 static int HitTest(const Overlay* o, int x, int y, int* onX)
@@ -5406,12 +5575,12 @@ static void SendKeyTap(WORD vk)
     if (sent == 1) SendInput(1, &in[1], sizeof(INPUT));
 }
 
-static int AltSidePhysicallyDown(UINT vk)
+static SC_INLINE int AltSidePhysicallyDown(UINT vk)
 {
     return (GetAsyncKeyState((int)vk) & 0x8000) != 0;
 }
 
-static int AltPhysicallyDown(void)
+static SC_INLINE int AltPhysicallyDown(void)
 {
     return AltSidePhysicallyDown(VK_LMENU) || AltSidePhysicallyDown(VK_RMENU);
 }
@@ -5800,11 +5969,8 @@ static void ShowSwitcher(int dir, int how)
         SetSel(MoveSelection(dir));
         return;
     }
-    g_szSearch[0] = 0; g_hkSearch = 0; g_iHot = -1; g_bHotX = 0;
-    if (g_monDirty || !g_cMon) {
-        g_cMon = 0; EnumDisplayMonitors(NULL, NULL, EnumMonCb, 0);
-        g_monDirty = 0;
-    }
+    g_szSearch[0] = 0; g_hkSearch = 0; g_iHot = -1; g_bHotX = 0; s_wheelPin = -1;
+    EnsureMonitorTopology();
     if (!g_cMon) { g_hkActive = 0; SessionEnd(); TraySetFault(TRAY_FAULT_DISPLAY); return; } /* no usable display */
     g_iActiveMon = ActiveMonitorIndex();
     g_bBigIcons = g_mons[g_iActiveMon].dpi >= 120;
@@ -5842,18 +6008,13 @@ static void ShowSwitcher(int dir, int how)
            for the tray flow it is our own window, whose layout is as good as any. A NULL
            fg yields thread id 0 and GetKeyboardLayout answers our own layout. */
         g_hklShow = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), NULL));
-        BuildOverlaySlots(1);
+        PanelRebuildLayout(1, 0);
         if (!g_cOv) { g_hkVis = 0; g_bVisible = 0; g_hkActive = 0; g_bAltShown = 0; SessionEnd(); TraySetFault(TRAY_FAULT_OVERLAY); return; } /* no overlay slot */
-        /* chrome and live previews for every monitor while cloaked, then one reveal: the first
-           composed frame is the finished panel, with nothing popping in afterwards */
-        for (m = 0; m < g_cOv; m++) LayoutOverlay(&g_ov[m]);
+        /* chrome and live previews for every monitor while cloaked, then one reveal */
         RevealAllThumbs();
-        GdiFlush();
-        for (m = 0; m < g_cOv; m++) {
-            BOOL cloak = FALSE;
-            DwmSetWindowAttribute(g_ov[m].hBack, DWMWA_CLOAK, &cloak, sizeof(cloak));
-            DwmSetWindowAttribute(g_ov[m].hFront, DWMWA_CLOAK, &cloak, sizeof(cloak));
-        }
+        if (!PanelUseGpuD2D()) GdiFlush();
+        for (m = 0; m < g_cOv; m++)
+            OverlaySetCloak(&g_ov[m], FALSE);
         PanelGpuScheduleVisiblePresent();       /* guarantee chrome is submitted after reveal */
         PerfEnd(&g_perfShow, &tShow);
     }
@@ -5905,6 +6066,9 @@ static void HideSwitcher(int doSwitch)
             if (g_ov[i].hTip) SendMessageW(g_ov[i].hTip, TTM_POP, 0, 0);
             ShowWindow(g_ov[i].hFront, SW_HIDE);
             ShowWindow(g_ov[i].hBack, SW_HIDE);
+            /* HWND is hidden but DWM cloak attribute may still be FALSE; do not let the
+               skip-cache think we are already uncloaked for the next show's reveal. */
+            g_ov[i].dwmCloaked = 0xFF;
         }
         if (to) SwitchToWindow(to);
         HideThumbs();                                 /* after the switch: DWM work must not delay FG */
@@ -5928,7 +6092,7 @@ static void HideSwitcher(int doSwitch)
     } else {
         SetTimer(g_hMsgWnd, TM_PREPAINT, PREPAINT_IDLE_MS, NULL);
     }
-    g_szSearch[0] = 0; g_iHot = -1; g_bHotX = 0; g_pressP = -1;
+    g_szSearch[0] = 0; g_iHot = -1; g_bHotX = 0; g_pressP = -1; s_wheelPin = -1;
     SessionEnd();
 }
 
@@ -6007,8 +6171,11 @@ static LRESULT CALLBACK OverlayProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         if (sp.x == g_ptMouse.x && sp.y == g_ptMouse.y) return 0;   /* synthetic move when the panel appears */
         g_ptMouse = sp;
         p = HitTest(o, pt.x, pt.y, &onX);
-        /* Select on hover mirrors Windows 11; when off only the close-button highlight moves */
-        SetHotSel(p, onX, (g_cfg.selectOnHover && p >= 0) ? p : g_iSelected);
+        if (p != s_wheelPin) s_wheelPin = -1;   /* off the wheel anchor: hover owns the selection again */
+        /* Select on hover mirrors Windows 11; when off only the close-button highlight moves.
+           While the pointer rests on the wheel's anchor tile the wheel keeps the selection —
+           a resting hand's micro-moves must not drag the ring back to the hover point. */
+        SetHotSel(p, onX, (g_cfg.selectOnHover && p >= 0 && p != s_wheelPin) ? p : g_iSelected);
         return 0;
     }
     case WM_MOUSELEAVE:
@@ -6018,10 +6185,15 @@ static LRESULT CALLBACK OverlayProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_MOUSEWHEEL: {
         /* AltTab/AltSnap-style: hover a tile, roll the wheel, the selection walks from there.
            Notch accumulation keeps high-resolution wheels honest; WM_MOUSEWHEEL's lParam carries
-           SCREEN coordinates, so the hover hit-test converts them first. */
+           SCREEN coordinates, so the hover hit-test converts them first. The hovered tile
+           anchors the walk ONCE per hover spot (Build 4.02): the old handler re-anchored on
+           every wheel message, and since the cursor never moves while rolling, the selection
+           oscillated between the hovered tile and its neighbour instead of walking the row.
+           s_wheelPin also keeps select-on-hover from pulling the ring back while the pointer
+           rests on the anchor tile; any physical move hands the selection to hover again. */
         static int s_wheelRem;
         int d = GET_WHEEL_DELTA_WPARAM(wp), steps;
-        if (!g_bVisible || g_cTile <= 0) { s_wheelRem = 0; return 0; }
+        if (!g_bVisible || g_cTile <= 0) { s_wheelRem = 0; s_wheelPin = -1; return 0; }
         s_wheelRem += d;
         steps = s_wheelRem / WHEEL_DELTA;
         s_wheelRem -= steps * WHEEL_DELTA;
@@ -6032,8 +6204,11 @@ static LRESULT CALLBACK OverlayProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
             pt.x = GET_X_LPARAM(lp); pt.y = GET_Y_LPARAM(lp);
             ScreenToClient(hWnd, &pt);
             p = HitTest(o, pt.x, pt.y, &onX);
-            if (p >= 0 && p != g_iSelected) SetSel(p);    /* start from the hovered tile even when
-                                                             select-on-hover is off */
+            if (p != s_wheelPin) {                     /* a new anchor tile (or the dim) */
+                s_wheelPin = p;
+                if (p >= 0 && p != g_iSelected) SetSel(p);   /* start from the hovered tile even when
+                                                                select-on-hover is off */
+            }
         }
         while (steps > 0) { SetSel(MoveSelection(1)); steps--; }   /* wheel up: previous */
         while (steps < 0) { SetSel(MoveSelection(0)); steps++; }   /* wheel down: next */
@@ -7142,7 +7317,7 @@ static UINT KeyChar(UINT vk)
 /* AltGr = Left-Ctrl + Right-Alt. Windows cannot tell it from a real Ctrl either, but an
    AltGr character is TEXT, never a shortcut: the search accepts it while real Ctrl chords
    (Ctrl+C, Ctrl+V) stay excluded, and AltGr+digit types instead of jumping (Build 3.08c). */
-static int AltGrDown(void)
+static SC_INLINE int AltGrDown(void)
 {
     return (GetAsyncKeyState(VK_RMENU) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000);
 }
@@ -7157,13 +7332,13 @@ static LRESULT CALLBACK LLKeyboardProc(int code, WPARAM wp, LPARAM lp)
     const KBDLLHOOKSTRUCT* k = (const KBDLLHOOKSTRUCT*)lp;
     UINT vk;
     int ctx, down;
-    if (code != HC_ACTION || ((k->flags & LLKHF_INJECTED) && k->dwExtraInfo == HK_MAGIC))
+    if (code != HC_ACTION || ((k->flags & LLKHF_INJECTED) && k->dwExtraInfo == HK_MAGIC)) [[unlikely]]
         return CallNextHookEx(NULL, code, wp, lp);
     vk = k->vkCode;
     down = !(k->flags & LLKHF_UP);
     /* Find My Mouse: observes, never eats. One volatile read when it is off and hidden. */
-    if (g_cfg.findMouse || g_bFmmOn) FmmHookKey(vk, down, k->time);
-    if (g_cfg.paused) return CallNextHookEx(NULL, code, wp, lp);
+    if (g_cfg.findMouse || g_bFmmOn) [[unlikely]] FmmHookKey(vk, down, k->time);
+    if (g_cfg.paused) [[unlikely]] return CallNextHookEx(NULL, code, wp, lp);
     ctx = (g_hkActive | g_hkVis) != 0;                /* panel open: own the keyboard (Alt or tray) */
 
     /* Alt+Shift and Ctrl+Shift are Windows' OTHER language hotkeys. With the Tab (or arrow, or
@@ -7215,7 +7390,8 @@ static LRESULT CALLBACK LLKeyboardProc(int code, WPARAM wp, LPARAM lp)
         return CallNextHookEx(NULL, code, wp, lp);
     }
 
-    if (!down || (!ctx && vk != VK_TAB)) return CallNextHookEx(NULL, code, wp, lp);
+    /* Plain keys while the panel is closed: the dominant path — pass through immediately. */
+    if (!down || (!ctx && vk != VK_TAB)) [[likely]] return CallNextHookEx(NULL, code, wp, lp);
 
     /* Alt+Tab: the LLKHF_ALTDOWN flag, the hook's own belief and the async Alt state all
        decide. The async check is what revives the second Tab after a mouse-click commit:
@@ -7746,11 +7922,18 @@ static void PrefsApplyLive(void)
     }
     BuildTheme();                             /* the paints below read g_th pens and the epoch */
     g_themeDirty = 0;
-    BuildOverlaySlots(1);                     /* recreates slots after a background/renderer teardown */
-    if (!g_cOv) { HideSwitcher(0); return; }  /* the new filter leaves no slot: dismiss cleanly */
-    RebuildTiles();                           /* the desktop filter may have changed the tile set */
-    if (g_iSelected >= g_cTile) g_iSelected = g_cTile ? g_cTile - 1 : -1;
-    RelayoutAll();                            /* the panel moves / relists / repaints live */
+    EnsureMonitorTopology();
+    g_iActiveMon = ActiveMonitorIndex();
+    PanelRebuildLayout(1, 1);                 /* slots → tiles → layout (unified path) */
+    if (!g_cOv) { HideSwitcher(0); return; }
+    if (g_bVisible) {
+        int i;
+        RevealAllThumbs();
+        if (!PanelUseGpuD2D()) GdiFlush();
+        for (i = 0; i < g_cOv; i++) OverlaySetCloak(&g_ov[i], FALSE);
+        PanelGpuScheduleVisiblePresent();
+        RequestTooltipUpdate();
+    }
 }
 
 /* Rebuild the optional shared D2D renderer for the panel and Find My Mouse. */
@@ -8005,7 +8188,8 @@ static void WarmUp(void)
                     FillRect(o->hdc, &all, g_brKey);
                     if (PanelUseD2D()) {
                         D2dTheme th;
-                        D2dTileDesc none;
+                        D2dTileDesc none = { 0 };   /* zeroed: the renderer takes nTiles=0, but a
+                                                       descriptor must never ride in uninitialized */
                         FillD2dTheme(&th);
                         if (!D2dRenderPanel(&s_panelD2d, o->hdc, o->bw, o->bh, o->dpi,
                                             &th, &none, 0, NULL, NULL))
@@ -8024,6 +8208,7 @@ static void WarmUp(void)
             SetWindowPos(o->hFront, HWND_TOPMOST, -32000, -32000, 1, 1, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             ShowWindow(o->hFront, SW_HIDE);
         }
+        o->posValid = 0; /* parked off-screen: next real show must re-measure */
     }
     /* Warm only the GDI spotlight texture while idle. The optional hardware D3D/D2D chain is
        created on actual Find My Mouse activation (never on an ordinary Ctrl press) and is
@@ -8063,35 +8248,54 @@ static void RequestPrePaint(void)
         PostMessageW(g_hMsgWnd, WM_APP_PREPAINT, 0, 0);
 }
 
+/* GPU session (Build 4.03): convert this overlay's tile icons into D2D bitmaps while the
+   panel is still hidden. The D2D-DC/GDI prepaint absorbs the same conversions inside its
+   full off-screen paint; the GPU prepaint cannot paint a hidden swapchain, so without this
+   the show's first frame paid every DrawIconEx + staging-DIB + CreateBitmap conversion.
+   The collection and the conversion both hold g_csWin — the same guard the show's paint
+   uses — so a collector icon retirement can never race the borrowed HICON values. */
+static void PanelGpuPrefetchIcons(const Overlay* o)
+{
+    HICON icons[MAX_WINDOWS];
+    int j, n = 0;
+    int fb, ic;
+    if (!o || !o->cnt) return;
+    fb = Sc(THUMB_FALLBACK_D, o->dpi);                /* the renderer derives the same two */
+    ic = Sc(ICON_D, o->dpi);                          /* sizes from dpi (MetricsEnsure) */
+    EnterCriticalSection(&g_csWin);
+    for (j = 0; j < o->cnt && n < MAX_WINDOWS; j++) {
+        int p = o->list[j];
+        if (p < 0 || p >= g_cTile) continue;
+        icons[n++] = TileIcon(&g_win[g_tile[p]]);
+    }
+    if (n > 0) D2dGpuPanelPrefetchIcons(icons, n, ic, fb);
+    LeaveCriticalSection(&g_csWin);
+}
+
 static void PrePaintIdle(void)
 {
     int i;
     if (g_bVisible || g_cfg.paused || g_bShuttingDown) return;
     if (TabQueued()) return;
     if (!g_th.bPanel || g_themeDirty) { BuildTheme(); g_themeDirty = 0; }
-    if (g_monDirty || !g_cMon) {
-        g_cMon = 0; EnumDisplayMonitors(NULL, NULL, EnumMonCb, 0);
-        g_monDirty = 0;
-    }
+    EnsureMonitorTopology();
     if (!g_cMon) return;
-    g_iActiveMon = ActiveMonitorIndex();              /* the same helper the show calls: the
-                                                         pre-paint's monitor decision and the
-                                                         show's can never drift */
-    g_bBigIcons = g_mons[g_iActiveMon].dpi >= 120;    /* the collector's icon fetches follow */
-    RebuildTiles();                                   /* message-free: the fresh set becomes the tiles */
-    /* the show's opening state, dir = next (the likeliest Tab): Shift flips it, the fingerprint
-       then simply misses and the show repaints */
-    g_iSelected = g_cTile > 1 ? 1 : (g_cTile ? 0 : -1);
+    g_iActiveMon = ActiveMonitorIndex();              /* same helper as show — no drift */
+    g_bBigIcons = g_mons[g_iActiveMon].dpi >= 120;
     g_iHot = -1; g_bHotX = 0;
     if (!g_cWin) return;
-    BuildOverlaySlots(0);                             /* the slot loop the show uses: one mapping, no drift */
+    PanelPrepareSlots(0, 1);
+    /* Default selection matches the first show: next window after the foreground. */
+    g_iSelected = g_cTile > 1 ? 1 : (g_cTile ? 0 : -1);
     if (!g_cOv) return;
     for (i = 0; i < g_cOv; i++) {
-        LayoutCompute(&g_ov[i]);
+        Overlay* o = &g_ov[i];
+        LayoutCompute(o);
         if (PanelUseGpuD2D()) {
-            g_ov[i].bw = g_ov[i].L.pw; g_ov[i].bh = g_ov[i].L.ph;
-        } else EnsureBackbuffer(&g_ov[i]);
-        WarmThumbs(&g_ov[i]);                 /* DwmRegister off the show path */
+            o->bw = o->L.pw; o->bh = o->L.ph;
+            PanelGpuPrefetchIcons(o);         /* icon bitmaps off the show path (Build 4.03) */
+        } else EnsureBackbuffer(o);
+        WarmThumbs(o);                        /* DwmRegister off the show path */
     }
     EnterCriticalSection(&g_csWin);
     if (PanelUseGpuD2D()) {
@@ -8643,8 +8847,9 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         } else if (wp == TM_DISPDEB) {
             int mo, ov, gone = 0;
             KillTimer(hWnd, TM_DISPDEB);
-            g_cMon = 0; EnumDisplayMonitors(NULL, NULL, EnumMonCb, 0);
-            g_monDirty = 0;
+            EnsureMonitorTopology();                      /* WM_DISPLAYCHANGE armed this timer with
+                                                             g_monDirty set; a WarmUp/PrePaintIdle that
+                                                             ran meanwhile already refreshed the table */
             if (!g_cMon) gone = 1;
             for (ov = 0; ov < g_cOv && !gone; ov++) { /* overlays follow their monitors in place */
                 int f = -1;

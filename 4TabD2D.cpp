@@ -23,6 +23,8 @@
 
 static ID2D1Factory*   g_d2d;
 static IDWriteFactory* g_dwrite;
+static void TitleLayoutCacheClear(void);
+
 
 /* One UI-thread staging DIB is reused for every D2D icon cache miss. Previously every miss
    created/deleted a memory DC and DIB before copying its pixels into an RT bitmap. Icon sizes
@@ -34,8 +36,11 @@ static HGDIOBJ g_iconStageOld;
 static BYTE*   g_iconStageBits;
 static int     g_iconStagePx;
 
-/* ---- icon LRU (bitmaps tied to their owning RT) ---- */
-enum { ICON_CACHE_N = 96, ICON_MAP_N = 256 };
+/* ---- icon LRU (bitmaps tied to their owning RT) ----
+   64 entries covers a typical multi-mon Alt+Tab set; overflow is true LRU, not a hard fail.
+   Each entry holds a GPU bitmap — smaller cache = less VRAM when the panel is closed and the
+   next show warms only the icons still on screen. */
+enum { ICON_CACHE_N = 64, ICON_MAP_N = 128 };
 struct IconEnt { HICON h; int px; ID2D1Bitmap* bmp; void* rt; ULONGLONG stamp; };
 static IconEnt g_icons[ICON_CACHE_N];
 static BYTE    g_iconMap[ICON_MAP_N];   /* slot -> compact cache index + 1; rebuilt after removals */
@@ -44,8 +49,8 @@ static ULONGLONG g_iconStamp;
 /* Icon handles are retired by the collector thread, but their D2D bitmaps belong to the UI
    thread's single-threaded factory/render targets. Queue handle invalidations here and release
    the COM bitmaps at the start of the next UI render instead of calling Release cross-thread. */
-/* The queue only needs to cover the cache: more than 96 distinct retirements cannot all be
-   represented by the 96-entry LRU, so overflow safely becomes one full cache flush. */
+/* The queue only needs to cover the cache: more than ICON_CACHE_N distinct retirements cannot
+   all be represented by the LRU, so overflow safely becomes one full cache flush. */
 enum { ICON_INVALIDATE_N = ICON_CACHE_N };
 static SRWLOCK g_iconInvalidateLock = SRWLOCK_INIT;
 static HICON g_iconInvalidate[ICON_INVALIDATE_N];
@@ -216,7 +221,7 @@ extern "C" void D2dInvalidateIcon(HICON icon)
 }
 
 /* Apply a collector's whole retirement batch in one stable compaction. Rebuilding the
-   open-addressed index after every retired HICON made a burst of window closes do up to 96
+   open-addressed index after every retired HICON made a burst of window closes do many
    separate cache scans and map rebuilds on the next paint. */
 static void IconCacheInvalidateHandles(const HICON* icons, unsigned n)
 {
@@ -355,6 +360,7 @@ static void FreeBrushes(FrameBrushes* b)
 
 extern "C" void D2dShutdown(void)
 {
+    TitleLayoutCacheClear();
     /* Callers must D2dGpuPanelShutdown / FmmD2dShutdown first so no device still
        references this factory. */
     IconCacheClear();
@@ -397,6 +403,7 @@ static int EnsureFonts(D2dOverlayState* s, int dpi)
 {
     if (!g_dwrite) return 0;
     if (s->tfTitle && s->fontDpi == dpi) return 1;
+    TitleLayoutCacheClear(); /* dpi/face change invalidates layouts */
 
     auto kill = [](void*& p) {
         if (p) { reinterpret_cast<IDWriteTextFormat*>(p)->Release(); p = nullptr; }
@@ -508,8 +515,8 @@ static ID2D1DCRenderTarget* EnsureRt(D2dOverlayState* s, HDC hdc, int bw, int bh
 static ID2D1Bitmap* BitmapFromIcon(ID2D1RenderTarget* rt, HICON icon, int px)
 {
     if (!rt || !icon || px < 1 || px > 256) return nullptr;
-    /* The cache key includes the owning render target; the compact hash index avoids a 96-entry
-       linear scan for each of the two icons drawn per tile. The LRU array remains compact. */
+    /* The cache key includes the owning render target; the compact hash index avoids a
+       linear scan of the whole LRU for each of the two icons drawn per tile. */
     {
         int i = IconCacheFind(icon, px, rt);
         if (i >= 0) {
@@ -633,6 +640,74 @@ static ID2D1Bitmap* FsBitmapFor(ID2D1RenderTarget* rt, D2dOverlayState* s, const
     return bmp;
 }
 
+
+/* Small LRU of title layouts — hover/selection repaints hit the same strings and widths. */
+enum { TITLE_LAYOUT_CACHE_N = 24 };
+struct TitleLayoutEnt {
+    IDWriteTextLayout* layout;
+    UINT64 key;
+    int dpi;
+};
+static TitleLayoutEnt g_titleLayouts[TITLE_LAYOUT_CACHE_N];
+static int g_titleLayoutClock;
+
+static UINT64 TitleLayoutKey(const WCHAR* title, int titleLen, float maxW, int dpi)
+{
+    UINT64 h = 1469598103934665603ULL;
+    int i;
+    for (i = 0; i < titleLen; i++) {
+        h ^= (UINT64)title[i];
+        h *= 1099511628211ULL;
+    }
+    h ^= (UINT64)(INT)(maxW * 4.f);
+    h *= 1099511628211ULL;
+    h ^= (UINT64)(UINT)dpi;
+    h *= 1099511628211ULL;
+    return h;
+}
+
+static IDWriteTextLayout* TitleLayoutGet(IDWriteTextFormat* tf, const WCHAR* title, int titleLen,
+                                         float maxW, float maxH, int dpi)
+{
+    UINT64 key;
+    int i, freeSlot = -1;
+    HRESULT hr;
+    IDWriteTextLayout* lay = nullptr;
+    if (!g_dwrite || !tf || !title || titleLen <= 0 || maxW < 1.f) return nullptr;
+    key = TitleLayoutKey(title, titleLen, maxW, dpi);
+    for (i = 0; i < TITLE_LAYOUT_CACHE_N; i++) {
+        if (g_titleLayouts[i].layout && g_titleLayouts[i].key == key && g_titleLayouts[i].dpi == dpi)
+            return g_titleLayouts[i].layout;
+        if (!g_titleLayouts[i].layout && freeSlot < 0) freeSlot = i;
+    }
+    hr = g_dwrite->CreateTextLayout(title, (UINT32)titleLen, tf, maxW, maxH, &lay);
+    if (FAILED(hr) || !lay) return nullptr;
+    if (freeSlot < 0) {
+        freeSlot = g_titleLayoutClock % TITLE_LAYOUT_CACHE_N;
+        g_titleLayoutClock++;
+        if (g_titleLayouts[freeSlot].layout) {
+            g_titleLayouts[freeSlot].layout->Release();
+            g_titleLayouts[freeSlot].layout = nullptr;
+        }
+    }
+    g_titleLayouts[freeSlot].layout = lay;
+    g_titleLayouts[freeSlot].key = key;
+    g_titleLayouts[freeSlot].dpi = dpi;
+    return lay;
+}
+
+static void TitleLayoutCacheClear(void)
+{
+    int i;
+    for (i = 0; i < TITLE_LAYOUT_CACHE_N; i++) {
+        if (g_titleLayouts[i].layout) {
+            g_titleLayouts[i].layout->Release();
+            g_titleLayouts[i].layout = nullptr;
+        }
+        g_titleLayouts[i].key = 0;
+    }
+}
+
 static void PaintTile(ID2D1RenderTarget* rt, D2dOverlayState* s, const D2dTileDesc* td, FrameBrushes* br)
 {
     const RECT& t = td->tr;
@@ -742,10 +817,20 @@ static void PaintTile(ID2D1RenderTarget* rt, D2dOverlayState* s, const D2dTileDe
             titleR = nrL - (float)m.numGap;
         }
         if (s->tfTitle && td->titleLen && titleR > titleL) {
-            rt->DrawText(td->title, (UINT32)td->titleLen,
-                         reinterpret_cast<IDWriteTextFormat*>(s->tfTitle),
-                         D2D1::RectF(titleL, top, titleR, bot), br->text,
-                         D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            /* Reuse IDWriteTextLayout when title + max width + dpi are unchanged. */
+            float maxW = titleR - titleL;
+            IDWriteTextLayout* lay = TitleLayoutGet(
+                reinterpret_cast<IDWriteTextFormat*>(s->tfTitle),
+                td->title, td->titleLen, maxW, bot - top, g_m.dpi);
+            if (lay) {
+                rt->DrawTextLayout(D2D1::Point2F(titleL, top), lay, br->text,
+                                   D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            } else {
+                rt->DrawText(td->title, (UINT32)td->titleLen,
+                             reinterpret_cast<IDWriteTextFormat*>(s->tfTitle),
+                             D2D1::RectF(titleL, top, titleR, bot), br->text,
+                             D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            }
         }
     }
 
@@ -986,8 +1071,15 @@ static void GpuPanelDeviceRelease(void)
     if (g_gpuD2d) { g_gpuD2d->Release(); g_gpuD2d = nullptr; }
     if (g_gpuD3dCtx) { g_gpuD3dCtx->Release(); g_gpuD3dCtx = nullptr; }
     if (g_gpuD3d) { g_gpuD3d->Release(); g_gpuD3d = nullptr; }
-    if (g_gpuDcompMod) { FreeLibrary(g_gpuDcompMod); g_gpuDcompMod = nullptr; }
-    if (g_gpuD3dMod) { FreeLibrary(g_gpuD3dMod); g_gpuD3dMod = nullptr; }
+    /* d3d11.dll/dcomp.dll may still be borrowed by Find My Mouse: its live D3D/DComp
+       interfaces are implemented inside those modules, so unloading them while the
+       spotlight holds references would fault the next COM call (device-loss recovery
+       with the spotlight on screen). Leave them resident; FmmD2dShutdown unloads them
+       when it is the last user of the borrowed stack. */
+    if (!(g_fmmSharesGpu && g_fmmD3d && g_fmmDcomp)) {
+        if (g_gpuDcompMod) { FreeLibrary(g_gpuDcompMod); g_gpuDcompMod = nullptr; }
+        if (g_gpuD3dMod) { FreeLibrary(g_gpuD3dMod); g_gpuD3dMod = nullptr; }
+    }
 }
 
 static int GpuPanelDeviceEnsure(void)
@@ -1102,6 +1194,44 @@ extern "C" int D2dGpuPanelWarm(void)
        with the correct size, avoiding a ResizeBuffers tax on the first Alt-Tab. */
     D2dGpuPanelSetFailure(D2D_GPU_FAIL_NONE, S_OK);
     return GpuPanelDeviceEnsure();
+}
+
+/* Build 4.03: convert the session's icons into D2D bitmaps off the show path. The GPU
+   prepaint cannot paint a hidden swapchain (a hidden Present1 is not reusable), so without
+   this the show's first PaintPanelGpu paid every icon's DrawIconEx + staging-DIB + alpha
+   scan + CreateBitmap on its latency-critical path — the exact conversions the D2D-DC/GDI
+   prepaint absorbed for their sessions. Runs on the UI thread while Alt travels; strictly
+   message-free (DrawIconEx never sends a message), no render target, no present. The LRU
+   keys include the owning context, and this warms g_gpuPaint.rt — the same context every
+   panel paint uses — so the show's PaintTile lookups hit. */
+extern "C" int D2dGpuPanelPrefetchIcons(const HICON* icons, int n, int pxSmall, int pxFallback)
+{
+    ID2D1DeviceContext* ctx;
+    int i;
+    if (!icons || n < 1 || pxSmall < 1 || pxSmall > 256 || pxFallback < 1 || pxFallback > 256) return 0;
+    if (!GpuPanelDeviceEnsure()) return 0;
+    ctx = reinterpret_cast<ID2D1DeviceContext*>(g_gpuPaint.rt);
+    if (!ctx) {
+        /* Same lazy create as GpuPanelEnsureBitmap, minus the swapchain dependency: the
+           context and its bitmap resources are device objects, valid with no target bound.
+           GpuPanelEnsureBitmap later finds this context and reuses it as-is. */
+        HRESULT hr = g_gpuD2d->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &ctx);
+        if (FAILED(hr) || !ctx) return 0;
+        g_gpuPaint.rt = ctx;
+        ctx->SetDpi(96.f, 96.f);
+        ctx->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        /* Grayscale: composition surfaces have no opaque backdrop for ClearType. */
+        ctx->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    }
+    IconCacheDrainInvalidations();
+    /* A miss here is the full DrawIconEx + CreateBitmap conversion; a hit is one hash probe.
+       Both panel sizes per icon: the header icon and the no-thumbnail centred fallback. */
+    for (i = 0; i < n; i++) {
+        if (!icons[i]) continue;
+        BitmapFromIcon(ctx, icons[i], pxSmall);
+        BitmapFromIcon(ctx, icons[i], pxFallback);
+    }
+    return 1;
 }
 
 static int GpuPanelCreateSwapChain(D2dGpuPanelState* s, HWND hwnd, int w, int h)
@@ -1249,6 +1379,69 @@ extern "C" int D2dGpuPanelRender(D2dGpuPanelState* s, HWND hwnd, int bw, int bh,
     hr = reinterpret_cast<IDXGISwapChain1*>(s->swapChain)->Present1(0, 0, &pp);
     if (FAILED(hr)) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_PRESENT, hr); return 0; }
     /* OCCLUDED is a success code: rendering worked, but the frame must be presented again */
+    s->pending = hr == DXGI_STATUS_OCCLUDED;
+    return 1;
+}
+
+
+extern "C" int D2dGpuPanelRenderDirty(D2dGpuPanelState* s, HWND hwnd, int bw, int bh, int dpi,
+                                      const D2dTheme* th, const D2dTileDesc* tiles, int nTiles,
+                                      const WCHAR* searchLabel, const WCHAR* emptyMsg,
+                                      const RECT* dirty, int nDirty)
+{
+    UINT64 need;
+    HRESULT hr;
+    ID2D1DeviceContext* ctx;
+    FrameBrushes* br;
+    RECT passes[8];
+    int passCount, i;
+    DXGI_PRESENT_PARAMETERS pp = {};
+    RECT presentRects[8];
+    D2dGpuPanelSetFailure(D2D_GPU_FAIL_NONE, S_OK);
+    if (!dirty || nDirty <= 0)
+        return D2dGpuPanelRender(s, hwnd, bw, bh, dpi, th, tiles, nTiles, searchLabel, emptyMsg);
+    if (!s || !hwnd || bw < 1 || bh < 1 || !th || bw > 16384 || bh > 16384 ||
+        dpi < 48 || dpi > 960 || nTiles < 0 || nTiles > 256 || (nTiles && !tiles) || nDirty > 8) {
+        D2dGpuPanelSetFailure(D2D_GPU_FAIL_ARGUMENT, E_INVALIDARG); return 0;
+    }
+    passCount = BuildDirtyPasses(bw, bh, dirty, nDirty, passes);
+    if (passCount <= 0)
+        return D2dGpuPanelRender(s, hwnd, bw, bh, dpi, th, tiles, nTiles, searchLabel, emptyMsg);
+
+    need = (UINT64)(UINT)bw * (UINT64)(UINT)bh * 8u;
+    if (!GpuPanelDeviceEnsure()) return 0;
+    if (s->swapChain && s->hwnd != hwnd) D2dGpuPanelFree(s);
+    if (!s->swapChain || s->width != (UINT)bw || s->height != (UINT)bh) {
+        /* Size change requires a full frame. */
+        return D2dGpuPanelRender(s, hwnd, bw, bh, dpi, th, tiles, nTiles, searchLabel, emptyMsg);
+    }
+    if (!GpuPanelEnsureBitmap(s)) return 0;
+    ctx = reinterpret_cast<ID2D1DeviceContext*>(g_gpuPaint.rt);
+    IconCacheDrainInvalidations();
+    if (!EnsureFonts(&g_gpuPaint, dpi)) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_FONTS, E_FAIL); return 0; }
+    MetricsEnsure(dpi);
+    br = EnsureBrushes(&g_gpuPaint, ctx, th);
+    if (!br) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_DRAW, E_OUTOFMEMORY); return 0; }
+
+    ctx->SetTarget(reinterpret_cast<ID2D1Bitmap1*>(s->bitmap));
+    ctx->BeginDraw();
+    for (i = 0; i < passCount; i++) {
+        D2D1_RECT_F clip = D2D1::RectF((float)passes[i].left, (float)passes[i].top,
+                                       (float)passes[i].right, (float)passes[i].bottom);
+        ctx->PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_ALIASED);
+        ctx->Clear(D2D1::ColorF(0.f, 0.f, 0.f, 0.f));
+        PaintScene(&g_gpuPaint, ctx, br, bw, bh, tiles, nTiles, searchLabel, emptyMsg, &passes[i]);
+        ctx->PopAxisAlignedClip();
+        presentRects[i] = passes[i];
+    }
+    hr = ctx->EndDraw();
+    ctx->SetTarget(NULL);
+    if (FAILED(hr)) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_DRAW, hr); return 0; }
+
+    pp.DirtyRectsCount = (UINT)passCount;
+    pp.pDirtyRects = presentRects;
+    hr = reinterpret_cast<IDXGISwapChain1*>(s->swapChain)->Present1(0, 0, &pp);
+    if (FAILED(hr)) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_PRESENT, hr); return 0; }
     s->pending = hr == DXGI_STATUS_OCCLUDED;
     return 1;
 }
@@ -1443,10 +1636,15 @@ extern "C" void FmmD2dShutdown(void)
     if (g_fmmDcomp) { g_fmmDcomp->Release(); g_fmmDcomp = nullptr; }
     if (g_fmmDev) { g_fmmDev->Release(); g_fmmDev = nullptr; }
     if (g_fmmD3d) { g_fmmD3d->Release(); g_fmmD3d = nullptr; }
-    /* Modules stay with the panel when we borrowed its stack. */
     if (!g_fmmSharesGpu) {
+        /* Own modules from an own hardware stack. */
         if (g_hDcomp) { FreeLibrary(g_hDcomp); g_hDcomp = nullptr; }
         if (g_hD3d11) { FreeLibrary(g_hD3d11); g_hD3d11 = nullptr; }
+    } else if (!g_gpuD3d) {
+        /* Borrowed panel stack whose panel chain is already gone: the panel deferred
+           its module unload for this shutdown, so we were the last user. */
+        if (g_gpuDcompMod) { FreeLibrary(g_gpuDcompMod); g_gpuDcompMod = nullptr; }
+        if (g_gpuD3dMod) { FreeLibrary(g_gpuD3dMod); g_gpuD3dMod = nullptr; }
     }
     g_fmmSharesGpu = 0;
 }

@@ -1,4 +1,4 @@
-#include <windows.h>
+﻿#include <windows.h>
 #include "resource.h"
 
 IDI_4TAB ICON "4Tab.ico"
@@ -33,7 +33,7 @@ BEGIN
     CONTROL         "The mouse's monitor",IDC_PREF_CURSOR,"Button",BS_AUTORADIOBUTTON | WS_GROUP,190,19,140,12
     CONTROL         "The front window's monitor",IDC_PREF_FOREGROUND,"Button",BS_AUTORADIOBUTTON,190,33,140,12
 
-    CONTROL         "Each monitor shows only its own windows",IDC_PREF_ONLYTHIS,"Button",BS_AUTOCHECKBOX,20,58,310,12
+    CONTROL         "Each monitor shows only its own windows",IDC_PREF_ONLYTHIS,"Button",BS_AUTOCHECKBOX | WS_GROUP | WS_TABSTOP,20,58,310,12
 
     GROUPBOX        "Background",-1,10,76,160,62
     CONTROL         "See-through",IDC_PREF_BG_SEETHRU,"Button",BS_AUTORADIOBUTTON | WS_GROUP,20,89,140,12
@@ -56,7 +56,7 @@ BEGIN
     CONTROL         "Replace Win+Tab",IDC_PREF_WINTAB,"Button",BS_AUTOCHECKBOX,190,207,140,12
     CONTROL         "Show windows from all desktops",IDC_PREF_VD,"Button",BS_AUTOCHECKBOX,20,223,310,12
     CONTROL         "Panel opposite the taskbar",IDC_PREF_ANCHOR,"Button",BS_AUTOCHECKBOX,20,239,310,12
-    CONTROL         "Use Direct2D (Experimental)",IDC_PREF_D2D,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,20,255,310,12
+    CONTROL         "Use Direct2D",IDC_PREF_D2D,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,20,255,310,12
     CONTROL         "Check for updates",IDC_PREF_UPDATES,"Button",BS_AUTOCHECKBOX,20,271,310,12
     LTEXT           "",IDC_PREF_LASTCHECK,20,289,220,12
     PUSHBUTTON      "Check now",IDC_PREF_CHECKNOW,252,285,78,14
@@ -67,8 +67,8 @@ BEGIN
 END
 
 1 VERSIONINFO
-FILEVERSION 3,46,0,0
-PRODUCTVERSION 3,46,0,0
+FILEVERSION 3,54,0,0
+PRODUCTVERSION 3,54,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -81,12 +81,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Javier Gutierrez Chamorro"
             VALUE "FileDescription", "4Tab - Alt-Tab task switcher"
-            VALUE "FileVersion", "3.46"
+            VALUE "FileVersion", "3.54"
             VALUE "InternalName", "4Tab"
             VALUE "LegalCopyright", "Copyright (c) 2026 Javier Gutierrez Chamorro (MIT)"
             VALUE "OriginalFilename", "4Tab.exe"
             VALUE "ProductName", "4Tab"
-            VALUE "ProductVersion", "3.46"
+            VALUE "ProductVersion", "3.54"
         END
     END
     BLOCK "VarFileInfo"

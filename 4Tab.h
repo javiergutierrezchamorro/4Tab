@@ -1,4 +1,4 @@
-/* 4Tab.h — Build 3.46 (C++23) */
+﻿/* 4Tab.h — Build 3.54 (C++23) */
 #ifndef _4TAB_H_
 #define _4TAB_H_
 
@@ -25,7 +25,7 @@
 #include "resource.h"
 
 #define APP_NAME        L"4Tab"
-#define APP_VERSION     L"3.46"
+#define APP_VERSION     L"3.54"
 #define APP_AUTHOR      L"Javier Gutierrez Chamorro"
 #define APP_YEAR        L"2026"
 #define APP_CLASS       L"4TabMsgWnd"
@@ -56,6 +56,7 @@
 #define WM_APP_ASYNC    (WM_APP + 9)   /* collector thread published new data; wParam: 1 = fields changed, 2 = the window set changed */
                                   /* (WM_APP + 10) = WM_APP_UPDATEDONE, see 4TabUpdate.h */
 #define WM_APP_RECONCILE (WM_APP + 11) /* a watched session window died or retitled: reconcile the visible session */
+#define WM_APP_RENDERERFALLBACK (WM_APP + 12) /* GPU panel failed: rebuild every visible monitor on D2D-DC/GDI */
 #define WM_APP_PREPAINT (WM_APP + 13)  /* coalesced: the collector's burst updated fields while hidden — refresh the pre-painted frame */
 #define WM_APP_PREFS    (WM_APP + 20)  /* deferred from the tray menu: Settings dialog */
 #define WM_APP_ABOUT    (WM_APP + 21)  /* deferred from the tray menu: About dialog */
@@ -65,6 +66,7 @@
 #define ACT_MIN         2
 #define ACT_MAX         3
 #define ACT_ENDTASK     4
+#define ACT_MOVE_MON    5   /* move the window onto the panel's monitor (all-windows mode) */
 
 /* The defaults ride the struct as C++23 default member initializers: LoadSettings() overrides
    them from the INI, and the old 17-field positional aggregate at the definition of g_cfg —
@@ -91,7 +93,7 @@ typedef struct Settings {
                                1 list every desktop, foreign tiles labelled like Task View */
     int   panelAnchor = 0;  /* 0 centre the panel in the work area (default), 1 pin it to the edge
                                opposite the taskbar */
-    int   fmmD2D = 0;       /* experimental: hardware Direct2D for Alt-Tab + DirectComposition FMM */
+    int   fmmD2D = 1;       /* Direct2D (GPU DComp panel + FMM) is the default; GDI is emergency fallback only */
     WCHAR lang[16] = L"";
 } Settings;
 

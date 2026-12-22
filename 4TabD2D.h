@@ -1,5 +1,5 @@
-﻿/* 4TabD2D.h — Direct2D chrome into the panel DIB (COLORKEY present) + the Find My Mouse
-   spotlight drawn on DirectComposition when the D2D option is on */
+﻿/* 4TabD2D.h — Build 3.52 — Direct2D is the default panel renderer (GPU-resident DComp, D2D-DC fallback)
+   plus the Find My Mouse DirectComposition spotlight. GDI is emergency fallback only. */
 #ifndef _4TAB_D2D_H_
 #define _4TAB_D2D_H_
 
@@ -68,10 +68,26 @@ typedef struct D2dOverlayState {
     void* fsBmp;              /* ID2D1Bitmap of the fullscreen frame (keyed by fsGen) */
     UINT  fsGen; int fsW, fsH;
     int   fontDpi;
+    BYTE  glyphMdl;           /* 1 = Segoe MDL2 U+E8BB (matches GDI CloseGlyph on Win10+) */
     HDC   boundDc;            /* backing DIB DC associated with this target */
     int   boundW, boundH;
     int   boundFull;          /* last BindDC covered the full panel, not a dirty sub-rect */
 } D2dOverlayState;
+
+/* GPU-resident panel (default Direct2D path since 3.51).
+   Per monitor: composition target + flip-sequential swapchain + buffer-0 target bitmap.
+   Shared across all monitors: one ID2D1DeviceContext, fonts, brushes and icon cache (so
+   multi-monitor does not re-upload the same icons or duplicate text formats). No CPU DIB. */
+typedef struct D2dGpuPanelState {
+    void* swapChain;          /* IDXGISwapChain1* */
+    void* target;             /* IDCompositionTarget* */
+    void* visual;             /* IDCompositionVisual* */
+    void* bitmap;             /* ID2D1Bitmap1*: target wrapper of swapchain buffer 0 */
+    HWND  hwnd;
+    UINT  width, height;
+    BYTE  pending;            /* must be presented again once the host is visible */
+    UINT64 bytes;             /* accounted swapchain bytes (two BGRA buffers) */
+} D2dGpuPanelState;
 
 /* ---- Find My Mouse on the Direct2D path (Build 3.03) ----
    One DirectComposition visual per monitor surface: the dim + radial hole are drawn by D2D
@@ -110,6 +126,58 @@ int  D2dRenderPanel(D2dOverlayState* s, HDC hdc, int bw, int bh, int dpi,
 int  D2dRenderDirty(D2dOverlayState* s, HDC hdc, int bw, int bh, int dpi,
                     const D2dTheme* th, const D2dTileDesc* tiles, int nTiles,
                     const RECT* dirty, int nDirty, const WCHAR* searchLabel);
+
+/* Ensure the shared D3D11 / D2D / DirectComposition device chain only (no per-monitor
+   swapchain). Safe from idle warm-up; first real paint creates swapchains at the correct
+   size. Returns 0 if hardware is unavailable. */
+int  D2dGpuPanelWarm(void);
+
+/* GPU-resident Alt-Tab panel (default when UseDirect2D is on). Every call repaints the
+   whole panel. Returns 0 on any unsupported API/device/present failure; caller must switch
+   the host HWND back to the layered D2D-DC/GDI path before retrying. */
+int  D2dGpuPanelRender(D2dGpuPanelState* s, HWND hwnd, int bw, int bh, int dpi,
+                       const D2dTheme* th, const D2dTileDesc* tiles, int nTiles,
+                       const WCHAR* searchLabel, const WCHAR* emptyMsg);
+int  D2dGpuPanelIsReady(const D2dGpuPanelState* s);
+int  D2dGpuPanelNeedsPresent(const D2dGpuPanelState* s);
+void D2dGpuPanelDeferUntilVisible(D2dGpuPanelState* s);
+/* Last GPU-panel failure, retained after teardown so the tray/About can identify the fallback. */
+enum D2D_GPU_PANEL_FAILURE {
+    D2D_GPU_FAIL_NONE = 0,
+    D2D_GPU_FAIL_ARGUMENT,
+    D2D_GPU_FAIL_D2D_WARM,
+    D2D_GPU_FAIL_D3D_LIBRARY,
+    D2D_GPU_FAIL_D3D_CREATE,
+    D2D_GPU_FAIL_DXGI_DEVICE,
+    D2D_GPU_FAIL_D2D_DEVICE,
+    D2D_GPU_FAIL_DCOMP_LIBRARY,
+    D2D_GPU_FAIL_DCOMP_DEVICE,
+    D2D_GPU_FAIL_DXGI_FACTORY,
+    D2D_GPU_FAIL_SWAPCHAIN,
+    D2D_GPU_FAIL_DCOMP_TARGET,
+    D2D_GPU_FAIL_DCOMP_VISUAL,
+    D2D_GPU_FAIL_DCOMP_ATTACH,
+    D2D_GPU_FAIL_DCOMP_COMMIT,
+    D2D_GPU_FAIL_D2D_CONTEXT,
+    D2D_GPU_FAIL_SWAPCHAIN_BUFFER,
+    D2D_GPU_FAIL_D2D_BITMAP,
+    D2D_GPU_FAIL_RESIZE,
+    D2D_GPU_FAIL_FONTS,
+    D2D_GPU_FAIL_DRAW,
+    D2D_GPU_FAIL_PRESENT,
+    D2D_GPU_FAIL_MEMORY,
+    D2D_GPU_FAIL_WINDOW_STYLE = 32,
+    D2D_GPU_FAIL_WINDOW_SIZE,
+    D2D_GPU_FAIL_INPUT_REGION,
+    D2D_GPU_FAIL_WINDOW_RECREATE
+};
+void D2dGpuPanelSetFailure(UINT stage, HRESULT hr);
+void D2dGpuPanelGetFailure(UINT* stage, HRESULT* hr);
+LPCWSTR D2dGpuPanelFailureName(UINT stage);
+UINT D2dGpuPanelMemoryMiB(void);          /* approximate swapchain-buffer budget, not driver allocations */
+void D2dGpuPanelFree(D2dGpuPanelState* s);
+void D2dGpuPanelShutdown(void);        /* call after every per-monitor state has been freed */
+void D2dGpuPanelInvalidateFrameBitmap(void); /* drop the shared fullscreen-frame D2D bitmap */
 
 #ifdef __cplusplus
 }

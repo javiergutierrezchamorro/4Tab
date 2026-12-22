@@ -1,4 +1,4 @@
-# 4Tab — The Compact, Lightning-Fast Task Switcher for Windows 11 (and 10)
+﻿# 4Tab — The Compact, Lightning-Fast Task Switcher for Windows 11 (and 10)
 
 **4Tab** is a feather-light **Alt-Tab task switcher** for Windows 11 and
 Windows 10, written in lean native C++23 (C-style Win32 code, no frameworks). It replicates the exact Windows 11 Alt-Tab layout — same
@@ -24,6 +24,8 @@ One tiny native binary. **x86, x64 and ARM64.** No .NET, no runtime, no installe
 
 
 ## Download
+
+Current source release: **4Tab 3.49**.
 
 **[⬇ Download 4Tab.zip](https://raw.githubusercontent.com/javiergutierrezchamorro/4Tab/refs/heads/main/4Tab.zip)**
 — the latest packaged build for every architecture, plus `4Tab.ini` and the language
@@ -55,9 +57,10 @@ If Windows runs, 4Tab runs — there is nothing to install first:
 - **Any CPU 4Tab ships for.** An x86 processor with SSE, any x64 processor (SSE2 is part of the
   architecture itself, so every x64 CPU qualifies), or an ARM64 device — the ARM build is
   native, no emulation.
-- **Nothing else.** No .NET, no Visual C++ redistributable, no DirectX requirement beyond what
-  Windows already loads: thumbnails are composited and scaled by the Desktop Window Manager's
-  GPU pipeline, and 4Tab itself never owns a 3D dependency.
+- **Nothing to install.** No .NET or Visual C++ redistributable. The default GDI path has no
+  3D-device dependency. The optional Direct2D/DirectComposition backends dynamically use the
+  D3D11/DXGI runtimes supplied by Windows; no graphics runtime is bundled, and unsupported
+  hardware or drivers fall back to the GDI path.
 
 ## Why 4Tab?
 
@@ -76,7 +79,8 @@ Most window switchers force a choice: good-looking *or* fast. 4Tab refuses the t
 - **Cycling that keeps up with you.** Every Alt+Tab repaints exactly two tiles into a
   double-buffered surface and blits them straight to the screen — no repaint round trips, no
   flicker, no perceptible delay even with dozens of windows open.
-- **One Direct2D option for both renderers.** Preferences → *Use Direct2D (Experimental)* selects hardware Direct2D for the Alt-Tab panel and the hardware D3D11 + Direct2D/DirectComposition spotlight for Find My Mouse; disabling it puts both paths on GDI. The panel still renders into its backbuffer DIB and layered window, so this is not a direct GPU presentation path. Find My Mouse uses per-monitor composition surfaces only while visible, drops them on hide, and releases the small device chain after 15 seconds. Neither path uses WARP; unavailable hardware falls back to GDI, with a failed setup latched for the session until the option is toggled.
+- **Three panel renderer choices, with GDI always available.** Preferences → *Use Direct2D (Experimental)* selects the Direct2D-DC renderer for the panel and the D3D11 + Direct2D/DirectComposition spotlight for Find My Mouse. The DC renderer still paints its shared DIB and presents through the layered window. The opt-in `DirectCompositionPanel=1` entry in `4Tab.ini` enables the GPU-resident panel: a premultiplied-alpha flip-sequential swapchain is attached directly to a DirectComposition visual, so panel pixels no longer pass through a CPU DIB or `BitBlt`. If device creation, composition, drawing or presentation fails, 4Tab tears down that backend, destroys and recreates the incompatible host HWNDs with the layered style required by the fallback (rather than toggling the style in place), rebuilds tooltip/DWM thumbnail targets, and performs a full relayout through the shared painter before returning to Direct2D-DC, then GDI. The tray tooltip and About expose the failure stage and HRESULT. On its first reveal, the cloaked GPU host pair is positioned/sized TOPMOST with SWP_NOACTIVATE before the swapchain is bound and painted, then uncovered only after every monitor is ready. GDI remains the frozen compatibility/reference path. The GPU panel is off by default; neither D2D path uses WARP.
+- **Remote Desktop window handling.** 4Tab keeps top-level windows cloaked by their own application (`DWM_CLOAKED_APP`) in the switcher, which matters for apps that leave a window app-cloaked after an RDP reconnect. Windows cloaked by the shell or inherited from an owner remain excluded. The GPU panel uses DXGI flip-model dirty-region presentation, whose metadata can help DWM and terminal-server transports avoid sending unchanged pixels; however, the DirectComposition panel is still experimental and must be benchmarked on the target RDP host/client before claiming a latency advantage.
 - **Compact where it counts.** A single small executable in native C++23 — each binary under 150 KB.
   The whole program is three short source files you can read in an afternoon — and they replace a
   system component that ships with a desktop operating system.

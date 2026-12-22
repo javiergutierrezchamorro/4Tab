@@ -1,14 +1,18 @@
-﻿/* 4TabD2D.cpp — optional Direct2D renderers: the Alt-Tab panel chrome (DC render target bound
-   to the COLORKEY panel DIB) and the Find My Mouse spotlight (DirectComposition). Both are
-   hardware only and fall back to GDI.
-   Build 3.46 performance review: preserve the DC association across dirty rectangles and
-   track whether the last BindDC covered the full backing DIB. Dirty batches over eight rects
-   consolidate to one clipped union so no later dirty area is silently lost. */
+/* 4TabD2D.cpp — Direct2D renderers (product release 3.51).
+   3.51: GPU-resident DirectComposition panel is the default whenever UseDirect2D is on
+   (DirectCompositionPanel INI key removed). D2D-DC is the automatic fallback. Idle warm
+   only brings up the shared D3D/D2D/DComp device chain; per-monitor swapchains are created
+   at first real paint (correct size, no ResizeBuffers tax on first Alt-Tab).
+   3.50: GPU panel paints into swapchain buffer 0 only (other flip buffers are read-only in
+   D3D11) and always full-repaints — no damage history or GPU-to-GPU copies.
+   Shared tile/text painter for DC-bound and GPU backends. Find My Mouse also uses hardware
+   Direct2D/DirectComposition. No path uses WARP. */
 #include "4TabD2D.h"
 #include <d2d1_1.h>
 #include <dwrite.h>
 #include <d3d11.h>
 #include <dxgi.h>
+#include <dxgi1_2.h>
 #include <dcomp.h>
 #include <string.h>
 
@@ -79,7 +83,7 @@ static int IconStageEnsure(int px)
     if (!dc) return 0;
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bi.bmiHeader.biWidth = cap;
-    bi.bmiHeader.biHeight = -cap;
+    bi.bmiHeader.biHeight = -cap * 2;                 /* lower half: scratch for icon masks */
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
@@ -268,7 +272,7 @@ static __forceinline int Sc(int v, int dpi) { return (v * dpi + 48) / 96; }
 
 /* per-dpi layout metrics — recomputed only when dpi changes */
 struct Metrics {
-    int dpi, hdr, R, ic, ins, gap, dk, rw, tagH, pad, fb, iconX, textX, numW, numGap, strip, mx;
+    int dpi, hdr, R, ic, ins, gap, dk, rw, tagH, pad, fb, iconX, textX, numW, numGap, strip, mx, searchTop;
 };
 static Metrics g_m;
 
@@ -292,6 +296,7 @@ static void MetricsEnsure(int dpi)
     g_m.numGap = Sc(4, dpi);
     g_m.strip = Sc(STRIP_D, dpi);
     g_m.mx = Sc(MARGIN_X_D, dpi);
+    g_m.searchTop = Sc(8, dpi);
 }
 
 extern "C" int D2dWarm(void)
@@ -350,6 +355,8 @@ static void FreeBrushes(FrameBrushes* b)
 
 extern "C" void D2dShutdown(void)
 {
+    /* Callers must D2dGpuPanelShutdown / FmmD2dShutdown first so no device still
+       references this factory. */
     IconCacheClear();
     IconStageFree();
     if (g_dwrite) { g_dwrite->Release(); g_dwrite = nullptr; }
@@ -374,12 +381,13 @@ extern "C" void D2dReleaseOverlay(D2dOverlayState* s)
         HeapFree(GetProcessHeap(), 0, s->brushes);
         s->brushes = nullptr;
     }
-    if (s->rt) { reinterpret_cast<ID2D1DCRenderTarget*>(s->rt)->Release(); s->rt = nullptr; }
+    if (s->rt) { reinterpret_cast<IUnknown*>(s->rt)->Release(); s->rt = nullptr; }
     if (s->tfTitle) { reinterpret_cast<IDWriteTextFormat*>(s->tfTitle)->Release(); s->tfTitle = nullptr; }
     if (s->tfSmall) { reinterpret_cast<IDWriteTextFormat*>(s->tfSmall)->Release(); s->tfSmall = nullptr; }
     if (s->tfSearch) { reinterpret_cast<IDWriteTextFormat*>(s->tfSearch)->Release(); s->tfSearch = nullptr; }
     if (s->tfGlyph) { reinterpret_cast<IDWriteTextFormat*>(s->tfGlyph)->Release(); s->tfGlyph = nullptr; }
     s->fontDpi = 0;
+    s->glyphMdl = 0;
     s->boundDc = nullptr;
     s->boundW = s->boundH = 0;
     s->boundFull = 0;
@@ -407,23 +415,29 @@ static int EnsureFonts(D2dOverlayState* s, int dpi)
     if (FAILED(hr) || !sm) { if (sm) sm->Release(); t->Release(); return 0; }
     hr = make(L"Segoe UI", (float)Sc(14, dpi), &se);
     if (FAILED(hr) || !se) { if (se) se->Release(); t->Release(); sm->Release(); return 0; }
+    /* Match GDI CloseGlyph(): MDL2 U+E8BB on Windows 10+, else U+00D7 in Segoe UI. */
+    int glyphMdl = 1;
     hr = make(L"Segoe MDL2 Assets", (float)Sc(10, dpi), &g);
     if (FAILED(hr) || !g) {
         if (g) { g->Release(); g = nullptr; }
+        glyphMdl = 0;
         hr = make(L"Segoe UI", (float)Sc(10, dpi), &g);
     }
     if (FAILED(hr) || !g) {
         if (g) g->Release();
         t->Release(); sm->Release(); se->Release(); return 0;
     }
+    s->glyphMdl = (BYTE)glyphMdl;
 
     t->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
     t->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     t->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     sm->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     sm->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    sm->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
     se->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     se->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    se->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     g->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     g->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
@@ -506,11 +520,35 @@ static ID2D1Bitmap* BitmapFromIcon(ID2D1RenderTarget* rt, HICON icon, int px)
     /* Grow-only staging keeps both thumbnail and header icon sizes in one reusable DIB. */
     if (!IconStageEnsure(px)) return nullptr;
 
-    for (int y = 0; y < px; y++)
-        memset(g_iconStageBits + (SIZE_T)y * (SIZE_T)g_iconStagePx * 4, 0, (SIZE_T)px * 4);
+    const SIZE_T stride = (SIZE_T)g_iconStagePx * 4;
+    /* Top px rows are contiguous in the staging DIB (stride = stage width). */
+    memset(g_iconStageBits, 0, (SIZE_T)px * stride);
     if (!DrawIconEx(g_iconStageDc, 0, 0, icon, px, px, 0, nullptr, DI_NORMAL)) return nullptr;
     /* DIBSection bits are read directly by D2D; flush the GDI writes before the CPU copy. */
     GdiFlush();
+
+    /* A mask-only (no alpha channel) icon leaves every alpha byte at 0, which premultiplied
+       D2D would show as invisible: rebuild the alpha from the AND mask. Early-out as soon
+       as any non-zero alpha is seen (the common case for modern icons). */
+    DWORD alpha = 0;
+    for (int y = 0; y < px && !(alpha & 0xFF000000u); y++) {
+        const DWORD* row = reinterpret_cast<const DWORD*>(g_iconStageBits + (SIZE_T)y * stride);
+        for (int x = 0; x < px; x++) {
+            alpha |= row[x];
+            if (alpha & 0xFF000000u) break;
+        }
+    }
+    if (!(alpha & 0xFF000000u)) {
+        memset(g_iconStageBits + (SIZE_T)g_iconStagePx * stride, 0, (SIZE_T)px * stride);
+        if (!DrawIconEx(g_iconStageDc, 0, g_iconStagePx, icon, px, px, 0, nullptr, DI_MASK)) return nullptr;
+        GdiFlush();
+        for (int y = 0; y < px; y++) {
+            DWORD* row = reinterpret_cast<DWORD*>(g_iconStageBits + (SIZE_T)y * stride);
+            const DWORD* mask = reinterpret_cast<const DWORD*>(g_iconStageBits + (SIZE_T)(y + g_iconStagePx) * stride);
+            for (int x = 0; x < px; x++)
+                row[x] = (mask[x] & 0x00FFFFFFu) ? 0 : (row[x] | 0xFF000000u);
+        }
+    }
 
     ID2D1Bitmap* bmp = nullptr;
     D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
@@ -603,16 +641,24 @@ static void PaintTile(ID2D1RenderTarget* rt, D2dOverlayState* s, const D2dTileDe
     int tagH = td->vdOrdinal > 0 ? m.tagH : 0;
     ID2D1SolidColorBrush* fill = td->sel ? br->fillSel : br->fillUnsel;
 
+    /* Selection ring: match GDI PS_INSIDEFRAME pens. GDI draws the stroke entirely inside the
+       expanded rect; D2D centres the stroke on the path, so inset the path by half the width. */
     if (td->sel) {
         float e = (float)(m.gap + m.dk);
+        float sw = (float)m.dk;
+        float inset = sw * 0.5f;
         D2D1_ROUNDED_RECT rr;
-        rr.rect = D2D1::RectF(t.left - e, t.top - e, t.right + e, t.bottom + e);
-        rr.radiusX = rr.radiusY = rad + e;
-        rt->DrawRoundedRectangle(rr, br->stroke, (float)m.dk);
+        rr.rect = D2D1::RectF(t.left - e + inset, t.top - e + inset,
+                              t.right + e - inset, t.bottom + e - inset);
+        rr.radiusX = rr.radiusY = rad + e - inset;
+        rt->DrawRoundedRectangle(rr, br->stroke, sw);
         e += (float)m.rw;
-        rr.rect = D2D1::RectF(t.left - e, t.top - e, t.right + e, t.bottom + e);
-        rr.radiusX = rr.radiusY = rad + e;
-        rt->DrawRoundedRectangle(rr, br->ring, (float)m.rw);
+        sw = (float)m.rw;
+        inset = sw * 0.5f;
+        rr.rect = D2D1::RectF(t.left - e + inset, t.top - e + inset,
+                              t.right + e - inset, t.bottom + e - inset);
+        rr.radiusX = rr.radiusY = rad + e - inset;
+        rt->DrawRoundedRectangle(rr, br->ring, sw);
     }
 
     {
@@ -626,10 +672,7 @@ static void PaintTile(ID2D1RenderTarget* rt, D2dOverlayState* s, const D2dTileDe
         D2D1_RECT_F brc = { (float)(t.left + m.ins), (float)(t.top + m.hdr),
                             (float)(t.right - m.ins), (float)(t.bottom - m.ins - tagH) };
         if (td->noThumb) {
-            /* exclusive fullscreen (fsClass == 2): the cached frame when the opt-in captured
-               one, else the black tile labelled "Fullscreen app" with the app icon centred —
-               the same content the GDI path paints (parity, Build 3.03). A plain noThumb tile
-               (DWM gave no thumbnail) keeps the centred icon only. */
+            /* exclusive fullscreen: cached frame or black + centred icon + label (GDI parity). */
             ID2D1Bitmap* fsb = td->fsBits ? FsBitmapFor(rt, s, td) : nullptr;
             if (fsb) {
                 rt->DrawBitmap(fsb, brc, 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
@@ -645,14 +688,17 @@ static void PaintTile(ID2D1RenderTarget* rt, D2dOverlayState* s, const D2dTileDe
                 }
                 if (td->fsLabel[0] && s->tfSmall) {
                     auto* tf = reinterpret_cast<IDWriteTextFormat*>(s->tfSmall);
+                    tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                     rt->DrawText(td->fsLabel, (UINT32)td->fsLabelLen, tf,
                                  D2D1::RectF(brc.left, brc.bottom - (brc.bottom - brc.top) / 3.f,
                                              brc.right, brc.bottom),
                                  br->textDim, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                    tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                 }
             }
-        }                                /* a live thumbnail covers the area: no icon under it */
+        }
         if (br->thumb) {
+            /* Hairline frame: expand 1 px like GDI InflateRect(&br, 1, 1) + FrameRect. */
             brc.left -= 1; brc.top -= 1; brc.right += 1; brc.bottom += 1;
             rt->DrawRectangle(brc, br->thumb, 1.f);
         }
@@ -664,7 +710,8 @@ static void PaintTile(ID2D1RenderTarget* rt, D2dOverlayState* s, const D2dTileDe
         if (td->hot && td->hotX)
             rt->FillRectangle(D2D1::RectF(xl, xt, xr, xb), br->close);
         if (td->hot && s->tfGlyph) {
-            static const WCHAR glyph[] = { 0xE8BB, 0 };
+            /* GDI CloseGlyph(): U+E8BB (MDL2) or U+00D7 (Segoe UI fallback). */
+            WCHAR glyph[2] = { (WCHAR)(s->glyphMdl ? 0xE8BB : 0x00D7), 0 };
             rt->DrawText(glyph, 1, reinterpret_cast<IDWriteTextFormat*>(s->tfGlyph),
                          D2D1::RectF(xl, xt, xr, xb),
                          (td->hotX && br->white) ? br->white : br->text);
@@ -713,130 +760,122 @@ static void PaintTile(ID2D1RenderTarget* rt, D2dOverlayState* s, const D2dTileDe
     }
 }
 
+/* Dirty-region planner for the D2D-DC path. Merges nearby rects when the union is not
+   much larger than the sum, so one BindDC/BeginDraw covers the work without overdraw. */
+static int BuildDirtyPasses(int bw, int bh, const RECT* dirty, int nDirty, RECT pass[8])
+{
+    const RECT all = { 0, 0, bw, bh };
+    RECT un = { 0, 0, 0, 0 };
+    int nPass = 0;
+    if (!dirty || nDirty <= 0 || bw < 1 || bh < 1) return 0;
+    if (nDirty > 8) {
+        for (int i = 0; i < nDirty; i++) {
+            RECT c;
+            if (!IntersectRect(&c, &dirty[i], &all)) continue;
+            if (!nPass) { un = c; nPass = 1; }
+            else UnionRect(&un, &un, &c);
+        }
+        if (nPass) pass[0] = un;
+        return nPass;
+    }
+    {
+        LONGLONG sum = 0;
+        for (int i = 0; i < nDirty; i++) {
+            RECT c;
+            if (!IntersectRect(&c, &dirty[i], &all)) continue;
+            pass[nPass++] = c;
+            sum += (LONGLONG)(c.right - c.left) * (c.bottom - c.top);
+            if (nPass == 1) un = c;
+            else UnionRect(&un, &un, &c);
+        }
+        if (nPass && (LONGLONG)(un.right - un.left) * (un.bottom - un.top) <= sum + sum / 3) {
+            pass[0] = un;
+            nPass = 1;
+        }
+    }
+    return nPass;
+}
+
+/* One scene painter for both backends. clip == NULL draws everything (and the empty-state
+   message); otherwise only what touches clip is redrawn. */
+static void PaintScene(D2dOverlayState* s, ID2D1RenderTarget* rt, FrameBrushes* br, int bw, int bh,
+                       const D2dTileDesc* tiles, int nTiles,
+                       const WCHAR* searchLabel, const WCHAR* emptyMsg, const RECT* clip)
+{
+    auto* tf = reinterpret_cast<IDWriteTextFormat*>(s->tfSearch);
+    const bool search = tf && searchLabel && searchLabel[0];
+    for (int i = 0; i < nTiles; i++) {
+        if (clip) {
+            const RECT& t = tiles[i].tr;
+            if (t.right + g_m.pad <= clip->left || t.left - g_m.pad >= clip->right ||
+                t.bottom + g_m.pad <= clip->top || t.top - g_m.pad >= clip->bottom)
+                continue;
+        }
+        PaintTile(rt, s, &tiles[i], br);
+    }
+    if (search && (!clip || (clip->top < g_m.strip && clip->bottom > 0))) {
+        rt->DrawText(searchLabel, (UINT32)wcslen(searchLabel), tf,
+            D2D1::RectF((float)g_m.mx, (float)g_m.searchTop, (float)(bw - g_m.mx), (float)g_m.strip),
+            br->text, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+    }
+    if (!clip && tf && emptyMsg && emptyMsg[0]) {
+        tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        rt->DrawText(emptyMsg, (UINT32)wcslen(emptyMsg), tf,
+            D2D1::RectF(0.f, search ? (float)g_m.strip : 0.f, (float)bw, (float)bh),
+            br->textDim, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    }
+}
+
+/* Hardware D2D DC renderer. A partial BindDC establishes that rect's local origin; the
+   translation restores panel coordinates for the shared painter. */
 static int RenderCore(D2dOverlayState* s, HDC hdc, int bw, int bh, int dpi,
                       const D2dTheme* th, const D2dTileDesc* tiles, int nTiles,
                       const WCHAR* searchLabel, const WCHAR* emptyMsg,
                       const RECT* dirty, int nDirty)
 {
     ID2D1DCRenderTarget* rt;
-    FrameBrushes* br;
-    if (!s || !hdc || bw < 1 || bh < 1 || !th) return 0;
-    IconCacheDrainInvalidations();               /* COM bitmap releases stay on the rendering/UI thread */
+    FrameBrushes* br = nullptr;
+    RECT passes[8];
+    int passCount = 0, ok;
+    if (!s || !hdc || bw < 1 || bh < 1 || bw > 16384 || bh > 16384 || !th ||
+        dpi < 48 || dpi > 960 || nTiles < 0 || nTiles > 256 || (nTiles && !tiles) ||
+        nDirty < 0 || nDirty > 256 || (nDirty && !dirty)) return 0;
+
+    /* Plan once, before icon invalidation, D2D warm-up, font creation or RT binding. A dirty
+       request wholly outside this surface cannot affect a pixel and is a genuine no-op. */
+    if (nDirty) {
+        passCount = BuildDirtyPasses(bw, bh, dirty, nDirty, passes);
+        if (!passCount) return 1;
+    }
+
+    IconCacheDrainInvalidations();
     if (!D2dWarm() || !EnsureFonts(s, dpi)) return 0;
     MetricsEnsure(dpi);
     rt = EnsureRt(s, hdc, bw, bh);
-    if (!rt) return 0;
-    br = EnsureBrushes(s, rt, th);
-    if (!br) { D2dReleaseOverlay(s); return 0; }
-
-    const D2D1_COLOR_F key = D2D1::ColorF(1.f, 0.f, 1.f, 1.f);
-    /* A DC render target moves its whole bound rectangle to and from the DIB around every
-       BeginDraw/EndDraw: a partial update binds only what changed. Scattered tiles get one pass
-       each; neighbours share one (same rule as the GDI blit).
-       Under a partial BindDC the RT origin is the bound top-left, so world coords still use
-       panel space via a Translation(-left,-top). Search / empty text lives in panel space too;
-       it is drawn only on a pass whose bound intersects the strip (or on a full frame). */
-    RECT pass[8], un = { 0, 0, 0, 0 };
-    int nPass = 0;
-    const bool partial = nDirty > 0 && dirty;
-    const int stripBottom = g_m.strip;
-    const bool wantSearch = searchLabel && searchLabel[0] && s->tfSearch;
-    const UINT32 searchLen = wantSearch ? (UINT32)wcslen(searchLabel) : 0;
-    const UINT32 emptyLen = (!partial && emptyMsg && emptyMsg[0] && s->tfSearch) ? (UINT32)wcslen(emptyMsg) : 0;
-    if (partial) {
-        const RECT all = { 0, 0, bw, bh };
-        LONGLONG sum = 0;
-        if (nDirty > 8) {
-            /* The normal panel caller caps dirty rectangles at eight. Keep the renderer correct
-               for future callers too: do not silently drop rectangles 9+, which would leave stale
-               pixels. A single clipped bounding pass is bounded and avoids a dynamic allocation. */
-            for (int i = 0; i < nDirty; i++) {
-                RECT c;
-                if (!IntersectRect(&c, &dirty[i], &all)) continue;
-                if (!nPass) { un = c; nPass = 1; }
-                else UnionRect(&un, &un, &c);
-            }
-            if (!nPass) return 1;
-            pass[0] = un;
-        } else {
-            for (int i = 0; i < nDirty; i++) {
-                RECT c;
-                if (!IntersectRect(&c, &dirty[i], &all)) continue;
-                pass[nPass++] = c;
-                sum += (LONGLONG)(c.right - c.left) * (c.bottom - c.top);
-                UnionRect(&un, &un, &c);
-            }
-            if (!nPass) return 1;
-            if ((LONGLONG)(un.right - un.left) * (un.bottom - un.top) <= sum + sum / 3) {
-                pass[0] = un; nPass = 1;
-            }
-        }
-    }
-
-    /* EnsureRt tracks the backing DIB association, not the last sub-rectangle. A dirty pass
-       binds only its own rect; the old code cleared boundDc here, making the next dirty render
-       bind the whole DIB in EnsureRt and immediately bind a partial rect again. */
-    if (!partial && !s->boundFull) {
+    if (rt) br = EnsureBrushes(s, rt, th);
+    ok = br != nullptr;
+    if (ok && !passCount && !s->boundFull) {
         const RECT full = { 0, 0, bw, bh };
-        if (FAILED(rt->BindDC(hdc, &full))) { D2dReleaseOverlay(s); return 0; }
-        s->boundFull = 1;
+        ok = SUCCEEDED(rt->BindDC(hdc, &full));
+        s->boundFull = ok;
     }
-    for (int p = 0; p < (partial ? nPass : 1); p++) {
-        const int last = (p + 1 >= (partial ? nPass : 1));
-        if (partial) {
-            if (FAILED(rt->BindDC(hdc, &pass[p]))) { D2dReleaseOverlay(s); return 0; }
+    for (int p = 0; ok && p < (passCount ? passCount : 1); p++) {
+        const RECT* clip = passCount ? &passes[p] : nullptr;
+        if (clip) {
+            ok = SUCCEEDED(rt->BindDC(hdc, clip));
             s->boundFull = 0;
+            if (!ok) break;
         }
         rt->BeginDraw();
-        rt->SetTransform(partial ? D2D1::Matrix3x2F::Translation((float)-pass[p].left, (float)-pass[p].top)
-                                 : D2D1::Matrix3x2F::Identity());
-        rt->Clear(key);
-        for (int i = 0; i < nTiles; i++) {
-            if (partial) {
-                const RECT& t = tiles[i].tr;
-                /* D2dFillTiles supplies the union of dirty candidates. With scattered changes,
-                   each BindDC pass used to redraw every candidate and rely on the clip to throw
-                   most calls away. Test the current pass first, including the selected ring pad. */
-                if (t.right + g_m.pad <= pass[p].left || t.left - g_m.pad >= pass[p].right ||
-                    t.bottom + g_m.pad <= pass[p].top || t.top - g_m.pad >= pass[p].bottom)
-                    continue;
-            }
-            PaintTile(rt, s, &tiles[i], br);
-        }
-
-        /* Search text uses panel-space rects. Under a partial transform those coords remain
-           correct; DRAW_TEXT_OPTIONS_CLIP keeps them inside the current bound. Draw only when
-           this pass actually covers the strip so intermediate tile-only passes stay cheap. */
-        if (wantSearch) {
-            int coverStrip = !partial;
-            if (partial)
-                coverStrip = pass[p].top < stripBottom && pass[p].bottom > 0;
-            if (coverStrip)
-                rt->DrawText(searchLabel, searchLen,
-                             reinterpret_cast<IDWriteTextFormat*>(s->tfSearch),
-                             D2D1::RectF((float)g_m.mx, (float)Sc(8, dpi),
-                                         (float)(bw - g_m.mx), (float)stripBottom),
-                             br->text, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-        }
-
-        if (!partial && last && emptyLen && s->tfSearch) {
-            /* empty session on a full frame — parity with the GDI RenderFull (Build 3.09):
-               message centres BELOW the search band while a filter is active */
-            auto* tf = reinterpret_cast<IDWriteTextFormat*>(s->tfSearch);
-            tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            rt->DrawText(emptyMsg, emptyLen, tf,
-                         D2D1::RectF(0.f, wantSearch ? (float)stripBottom : 0.f,
-                                     (float)bw, (float)bh),
-                         br->textDim, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
-            tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        }
-
-        if (FAILED(rt->EndDraw())) {
-            D2dReleaseOverlay(s);                    /* device loss: the next frame recreates */
-            return 0;
-        }
+        rt->SetTransform(clip ? D2D1::Matrix3x2F::Translation((float)-clip->left, (float)-clip->top)
+                              : D2D1::Matrix3x2F::Identity());
+        rt->Clear(D2D1::ColorF(1.f, 0.f, 1.f, 1.f));
+        PaintScene(s, rt, br, bw, bh, tiles, nTiles, searchLabel, emptyMsg, clip);
+        ok = SUCCEEDED(rt->EndDraw());
     }
-    return 1;
+    if (!ok) D2dReleaseOverlay(s);
+    return ok;
 }
 
 extern "C" int D2dRenderPanel(D2dOverlayState* s, HDC hdc, int bw, int bh, int dpi,
@@ -851,6 +890,419 @@ extern "C" int D2dRenderDirty(D2dOverlayState* s, HDC hdc, int bw, int bh, int d
                               const RECT* dirty, int nDirty, const WCHAR* searchLabel)
 {
     return RenderCore(s, hdc, bw, bh, dpi, th, tiles, nTiles, searchLabel, nullptr, dirty, nDirty);
+}
+
+
+/* ---- DirectComposition GPU panel (default Direct2D path) ----
+   Host HWND: WS_EX_NOREDIRECTIONBITMAP, not layered. Flip-sequential premultiplied DXGI
+   swapchain attached to a DirectComposition visual. D2D draws into buffer 0 via one shared
+   ID2D1DeviceContext (fonts, brushes, icon cache shared across monitors). No CPU DIB,
+   GetDC, BitBlt, UpdateLayeredWindow or GPU readback. UI-thread only. */
+typedef HRESULT (WINAPI *PFN_D3D11CreateDevicePanel)(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT,
+    const D3D_FEATURE_LEVEL*, UINT, UINT, ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
+typedef HRESULT (WINAPI *PFN_DCompCreatePanel)(IUnknown*, REFIID, void**);
+
+static HMODULE              g_gpuD3dMod, g_gpuDcompMod;
+static ID3D11Device*        g_gpuD3d;
+static ID3D11DeviceContext* g_gpuD3dCtx; /* immediate context: flushed before ResizeBuffers */
+static ID2D1Device*          g_gpuD2d;
+static IDCompositionDevice* g_gpuDcomp;
+static IDXGIFactory2*       g_gpuFactory;
+static D2dOverlayState      g_gpuPaint;   /* shared device context, fonts, brushes, fsBmp */
+static UINT64               g_gpuPanelBytes;
+static UINT                 g_gpuFailureStage;
+static HRESULT              g_gpuFailureHr;
+enum { GPU_PANEL_MAX_BYTES = 64 * 1024 * 1024 };
+
+/* FMM composition stack — may AddRef the panel's devices when already warm. */
+static ID3D11Device*        g_fmmD3d;
+static ID2D1Device*         g_fmmDev;
+static IDCompositionDevice* g_fmmDcomp;
+static HMODULE              g_hD3d11, g_hDcomp;
+static BYTE                 g_fmmSharesGpu;
+
+extern "C" void D2dGpuPanelSetFailure(UINT stage, HRESULT hr)
+{
+    g_gpuFailureStage = stage;
+    g_gpuFailureHr = hr;
+}
+
+extern "C" void D2dGpuPanelGetFailure(UINT* stage, HRESULT* hr)
+{
+    if (stage) *stage = g_gpuFailureStage;
+    if (hr) *hr = g_gpuFailureHr;
+}
+
+extern "C" LPCWSTR D2dGpuPanelFailureName(UINT stage)
+{
+    switch (stage) {
+    case D2D_GPU_FAIL_NONE: return L"none";
+    case D2D_GPU_FAIL_ARGUMENT: return L"args";
+    case D2D_GPU_FAIL_D2D_WARM: return L"D2D warm";
+    case D2D_GPU_FAIL_D3D_LIBRARY: return L"d3d11.dll";
+    case D2D_GPU_FAIL_D3D_CREATE: return L"D3D device";
+    case D2D_GPU_FAIL_DXGI_DEVICE: return L"DXGI device";
+    case D2D_GPU_FAIL_D2D_DEVICE: return L"D2D device";
+    case D2D_GPU_FAIL_DCOMP_LIBRARY: return L"dcomp.dll";
+    case D2D_GPU_FAIL_DCOMP_DEVICE: return L"DComp device";
+    case D2D_GPU_FAIL_DXGI_FACTORY: return L"DXGI factory";
+    case D2D_GPU_FAIL_SWAPCHAIN: return L"swapchain";
+    case D2D_GPU_FAIL_DCOMP_TARGET: return L"DComp target";
+    case D2D_GPU_FAIL_DCOMP_VISUAL: return L"DComp visual";
+    case D2D_GPU_FAIL_DCOMP_ATTACH: return L"DComp attach";
+    case D2D_GPU_FAIL_DCOMP_COMMIT: return L"DComp commit";
+    case D2D_GPU_FAIL_D2D_CONTEXT: return L"D2D context";
+    case D2D_GPU_FAIL_SWAPCHAIN_BUFFER: return L"GetBuffer";
+    case D2D_GPU_FAIL_D2D_BITMAP: return L"D2D bitmap";
+    case D2D_GPU_FAIL_RESIZE: return L"ResizeBuffers";
+    case D2D_GPU_FAIL_FONTS: return L"DirectWrite";
+    case D2D_GPU_FAIL_DRAW: return L"EndDraw";
+    case D2D_GPU_FAIL_PRESENT: return L"Present1";
+    case D2D_GPU_FAIL_MEMORY: return L"GPU memory";
+    case D2D_GPU_FAIL_WINDOW_STYLE: return L"HWND style";
+    case D2D_GPU_FAIL_WINDOW_SIZE: return L"client size";
+    case D2D_GPU_FAIL_INPUT_REGION: return L"window region";
+    case D2D_GPU_FAIL_WINDOW_RECREATE: return L"HWND recreate";
+    default: return L"DComp";
+    }
+}
+
+static void GpuPanelReleaseBitmap(D2dGpuPanelState* s)
+{
+    if (g_gpuPaint.rt)
+        reinterpret_cast<ID2D1DeviceContext*>(g_gpuPaint.rt)->SetTarget(NULL);
+    if (s->bitmap) {
+        reinterpret_cast<ID2D1Bitmap1*>(s->bitmap)->Release();
+        s->bitmap = nullptr;
+    }
+}
+
+static void GpuPanelDeviceRelease(void)
+{
+    /* Paint resources (context, fonts, brushes, icons) must die before the D2D/D3D devices. */
+    D2dReleaseOverlay(&g_gpuPaint);
+    if (g_gpuFactory) { g_gpuFactory->Release(); g_gpuFactory = nullptr; }
+    if (g_gpuDcomp) { g_gpuDcomp->Release(); g_gpuDcomp = nullptr; }
+    if (g_gpuD2d) { g_gpuD2d->Release(); g_gpuD2d = nullptr; }
+    if (g_gpuD3dCtx) { g_gpuD3dCtx->Release(); g_gpuD3dCtx = nullptr; }
+    if (g_gpuD3d) { g_gpuD3d->Release(); g_gpuD3d = nullptr; }
+    if (g_gpuDcompMod) { FreeLibrary(g_gpuDcompMod); g_gpuDcompMod = nullptr; }
+    if (g_gpuD3dMod) { FreeLibrary(g_gpuD3dMod); g_gpuD3dMod = nullptr; }
+}
+
+static int GpuPanelDeviceEnsure(void)
+{
+    HRESULT hr;
+    if (g_gpuD3d && g_gpuD3dCtx && g_gpuD2d && g_gpuDcomp && g_gpuFactory) return 1;
+    if (!D2dWarm()) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_D2D_WARM, E_FAIL); return 0; }
+
+    /* FMM may already own a hardware stack (user opened the spotlight first). Borrow it. */
+    if (!g_gpuD3d && g_fmmD3d && g_fmmDev && g_fmmDcomp) {
+        g_gpuD3d = g_fmmD3d; g_gpuD3d->AddRef();
+        g_gpuD3d->GetImmediateContext(&g_gpuD3dCtx);
+        if (!g_gpuD3dCtx) {
+            g_gpuD3d->Release(); g_gpuD3d = nullptr;
+            D2dGpuPanelSetFailure(D2D_GPU_FAIL_D3D_CREATE, E_POINTER);
+            return 0;
+        }
+        g_gpuD2d = g_fmmDev; g_gpuD2d->AddRef();
+        g_gpuDcomp = g_fmmDcomp; g_gpuDcomp->AddRef();
+        {
+            IDXGIDevice1* dxgi1 = nullptr;
+            if (SUCCEEDED(g_gpuD3d->QueryInterface(__uuidof(IDXGIDevice1), (void**)&dxgi1)) && dxgi1) {
+                dxgi1->SetMaximumFrameLatency(1);
+                dxgi1->Release();
+            }
+        }
+    }
+
+    if (!g_gpuD3dMod && !g_gpuD3d) {
+        g_gpuD3dMod = LoadLibraryExW(L"d3d11.dll", NULL, 0x800 /* LOAD_LIBRARY_SEARCH_SYSTEM32 */);
+        if (!g_gpuD3dMod) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_D3D_LIBRARY, HRESULT_FROM_WIN32(GetLastError())); goto fail; }
+    }
+    if (!g_gpuD3d) {
+        PFN_D3D11CreateDevicePanel p = (PFN_D3D11CreateDevicePanel)GetProcAddress(g_gpuD3dMod, "D3D11CreateDevice");
+        /* Prefer 11_1; some older runtimes reject it with E_INVALIDARG — retry without it. */
+        static const D3D_FEATURE_LEVEL levels[] = {
+            D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0
+        };
+        static const D3D_FEATURE_LEVEL levelsCompat[] = {
+            D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0
+        };
+        if (!p) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_D3D_LIBRARY, HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND)); goto fail; }
+        hr = p(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
+               D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED,
+               levels, ARRAYSIZE(levels), D3D11_SDK_VERSION, &g_gpuD3d, NULL, &g_gpuD3dCtx);
+        if (hr == E_INVALIDARG) {
+            if (g_gpuD3d) { g_gpuD3d->Release(); g_gpuD3d = nullptr; }
+            if (g_gpuD3dCtx) { g_gpuD3dCtx->Release(); g_gpuD3dCtx = nullptr; }
+            hr = p(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
+                   D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED,
+                   levelsCompat, ARRAYSIZE(levelsCompat), D3D11_SDK_VERSION, &g_gpuD3d, NULL, &g_gpuD3dCtx);
+        }
+        if (FAILED(hr) || !g_gpuD3d || !g_gpuD3dCtx) {
+            if (g_gpuD3d) { g_gpuD3d->Release(); g_gpuD3d = nullptr; }
+            if (g_gpuD3dCtx) { g_gpuD3dCtx->Release(); g_gpuD3dCtx = nullptr; }
+            D2dGpuPanelSetFailure(D2D_GPU_FAIL_D3D_CREATE, FAILED(hr) ? hr : E_POINTER); goto fail;
+        }
+        /* The switcher is an interactive overlay, not a video player: avoid a deep queue of
+           obsolete frames. IDXGIDevice1 is optional on older runtimes; failure is harmless. */
+        {
+            IDXGIDevice1* dxgi1 = nullptr;
+            if (SUCCEEDED(g_gpuD3d->QueryInterface(__uuidof(IDXGIDevice1), (void**)&dxgi1)) && dxgi1) {
+                dxgi1->SetMaximumFrameLatency(1);
+                dxgi1->Release();
+            }
+        }
+    }
+    if (!g_gpuD2d) {
+        IDXGIDevice* dxgi = nullptr;
+        ID2D1Factory1* f1 = nullptr;
+        hr = g_gpuD3d->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgi);
+        if (FAILED(hr) || !dxgi) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_DXGI_DEVICE, FAILED(hr) ? hr : E_POINTER); if (dxgi) dxgi->Release(); goto fail; }
+        hr = g_d2d->QueryInterface(__uuidof(ID2D1Factory1), (void**)&f1);
+        if (SUCCEEDED(hr) && f1) hr = f1->CreateDevice(dxgi, &g_gpuD2d);
+        if (f1) f1->Release();
+        dxgi->Release();
+        if (FAILED(hr) || !g_gpuD2d) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_D2D_DEVICE, FAILED(hr) ? hr : E_POINTER); goto fail; }
+    }
+    if (!g_gpuDcomp) {
+        PFN_DCompCreatePanel p;
+        if (!g_gpuDcompMod) {
+            g_gpuDcompMod = LoadLibraryExW(L"dcomp.dll", NULL, 0x800);
+            if (!g_gpuDcompMod) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_DCOMP_LIBRARY, HRESULT_FROM_WIN32(GetLastError())); goto fail; }
+        }
+        p = (PFN_DCompCreatePanel)GetProcAddress(g_gpuDcompMod, "DCompositionCreateDevice2");
+        if (!p) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_DCOMP_LIBRARY, HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND)); goto fail; }
+        hr = p(g_gpuD2d, __uuidof(IDCompositionDevice), (void**)&g_gpuDcomp);
+        if (FAILED(hr) || !g_gpuDcomp) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_DCOMP_DEVICE, FAILED(hr) ? hr : E_POINTER); goto fail; }
+    }
+    if (!g_gpuFactory) {
+        /* a composition swapchain must come from the factory that owns the D3D device */
+        IDXGIDevice* dxgi = nullptr;
+        IDXGIAdapter* adapter = nullptr;
+        hr = g_gpuD3d->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgi);
+        if (SUCCEEDED(hr)) hr = dxgi->GetAdapter(&adapter);
+        if (SUCCEEDED(hr)) hr = adapter->GetParent(__uuidof(IDXGIFactory2), (void**)&g_gpuFactory);
+        if (adapter) adapter->Release();
+        if (dxgi) dxgi->Release();
+        if (FAILED(hr) || !g_gpuFactory) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_DXGI_FACTORY, FAILED(hr) ? hr : E_POINTER); goto fail; }
+    }
+    return 1;
+
+fail:
+    /* Do not keep a half-created global device chain after an unsupported driver/runtime result. */
+    GpuPanelDeviceRelease();
+    return 0;
+}
+
+extern "C" int D2dGpuPanelWarm(void)
+{
+    /* Idle warm: device chain only. Per-monitor swapchains are created at first real paint
+       with the correct size, avoiding a ResizeBuffers tax on the first Alt-Tab. */
+    D2dGpuPanelSetFailure(D2D_GPU_FAIL_NONE, S_OK);
+    return GpuPanelDeviceEnsure();
+}
+
+static int GpuPanelCreateSwapChain(D2dGpuPanelState* s, HWND hwnd, int w, int h)
+{
+    DXGI_SWAP_CHAIN_DESC1 d = {};
+    IDXGISwapChain1* chain = nullptr;
+    IDCompositionTarget* target = nullptr;
+    IDCompositionVisual* visual = nullptr;
+    HRESULT hr;
+    d.Width = (UINT)w;
+    d.Height = (UINT)h;
+    d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    d.Stereo = FALSE;
+    d.SampleDesc.Count = 1;
+    d.SampleDesc.Quality = 0;
+    d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    d.BufferCount = 2;
+    d.Scaling = DXGI_SCALING_STRETCH;
+    d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL; /* Windows 8.1 composition-compatible flip model */
+    d.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+    d.Flags = 0;
+    hr = g_gpuFactory->CreateSwapChainForComposition(g_gpuD3d, &d, NULL, &chain);
+    if (FAILED(hr) || !chain) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_SWAPCHAIN, FAILED(hr) ? hr : E_POINTER); if (chain) chain->Release(); return 0; }
+    hr = g_gpuDcomp->CreateTargetForHwnd(hwnd, TRUE, &target);
+    if (FAILED(hr) || !target) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_DCOMP_TARGET, FAILED(hr) ? hr : E_POINTER); if (target) target->Release(); chain->Release(); return 0; }
+    hr = g_gpuDcomp->CreateVisual(&visual);
+    if (FAILED(hr) || !visual) {
+        D2dGpuPanelSetFailure(D2D_GPU_FAIL_DCOMP_VISUAL, FAILED(hr) ? hr : E_POINTER);
+        if (visual) visual->Release(); target->Release(); chain->Release(); return 0;
+    }
+    hr = visual->SetContent(chain);
+    if (FAILED(hr)) D2dGpuPanelSetFailure(D2D_GPU_FAIL_DCOMP_ATTACH, hr);
+    if (SUCCEEDED(hr)) {
+        hr = target->SetRoot(visual);
+        if (FAILED(hr)) D2dGpuPanelSetFailure(D2D_GPU_FAIL_DCOMP_ATTACH, hr);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = g_gpuDcomp->Commit();
+        if (FAILED(hr)) D2dGpuPanelSetFailure(D2D_GPU_FAIL_DCOMP_COMMIT, hr);
+    }
+    if (FAILED(hr)) {
+        visual->SetContent(NULL);
+        target->SetRoot(NULL);
+        g_gpuDcomp->Commit();
+        visual->Release(); target->Release(); chain->Release();
+        return 0;
+    }
+    s->swapChain = chain;
+    s->target = target;
+    s->visual = visual;
+    s->hwnd = hwnd;
+    s->width = (UINT)w; s->height = (UINT)h;
+    s->pending = 0;
+    s->bytes = (UINT64)(UINT)w * (UINT64)(UINT)h * 4u * 2u;
+    g_gpuPanelBytes += s->bytes;
+    return 1;
+}
+
+/* D3D11 flip-model swapchains expose a single writable buffer: index 0 always aliases the
+   current back buffer (higher indices are read-only), so one target bitmap is all there is.
+   The device context is shared (g_gpuPaint); only the per-monitor target bitmap is local. */
+static int GpuPanelEnsureBitmap(D2dGpuPanelState* s)
+{
+    ID2D1DeviceContext* ctx = reinterpret_cast<ID2D1DeviceContext*>(g_gpuPaint.rt);
+    IDXGISurface* surface = nullptr;
+    ID2D1Bitmap1* bitmap = nullptr;
+    HRESULT hr;
+    if (!ctx) {
+        hr = g_gpuD2d->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &ctx);
+        if (FAILED(hr) || !ctx) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_D2D_CONTEXT, FAILED(hr) ? hr : E_POINTER); return 0; }
+        g_gpuPaint.rt = ctx;
+        ctx->SetDpi(96.f, 96.f);
+        ctx->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        /* Grayscale: composition surfaces have no opaque backdrop for ClearType. */
+        ctx->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    }
+    if (s->bitmap) return 1;
+    hr = reinterpret_cast<IDXGISwapChain1*>(s->swapChain)->GetBuffer(0, __uuidof(IDXGISurface), (void**)&surface);
+    if (FAILED(hr) || !surface) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_SWAPCHAIN_BUFFER, FAILED(hr) ? hr : E_POINTER); return 0; }
+    D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.f, 96.f);
+    hr = ctx->CreateBitmapFromDxgiSurface(surface, &bp, &bitmap);
+    surface->Release();
+    if (FAILED(hr) || !bitmap) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_D2D_BITMAP, FAILED(hr) ? hr : E_POINTER); return 0; }
+    s->bitmap = bitmap;
+    return 1;
+}
+
+extern "C" int D2dGpuPanelRender(D2dGpuPanelState* s, HWND hwnd, int bw, int bh, int dpi,
+                                  const D2dTheme* th, const D2dTileDesc* tiles, int nTiles,
+                                  const WCHAR* searchLabel, const WCHAR* emptyMsg)
+{
+    UINT64 need;
+    HRESULT hr;
+    ID2D1DeviceContext* ctx;
+    FrameBrushes* br;
+    D2dGpuPanelSetFailure(D2D_GPU_FAIL_NONE, S_OK);
+    if (!s || !hwnd || bw < 1 || bh < 1 || !th || bw > 16384 || bh > 16384 ||
+        dpi < 48 || dpi > 960 || nTiles < 0 || nTiles > 256 || (nTiles && !tiles)) {
+        D2dGpuPanelSetFailure(D2D_GPU_FAIL_ARGUMENT, E_INVALIDARG); return 0;
+    }
+
+    need = (UINT64)(UINT)bw * (UINT64)(UINT)bh * 8u;
+    if (!GpuPanelDeviceEnsure()) return 0;
+    if (s->swapChain && s->hwnd != hwnd) D2dGpuPanelFree(s);
+    if (!s->swapChain || s->width != (UINT)bw || s->height != (UINT)bh) {
+        /* aggregate budget over all monitors, this slot's current buffers excluded */
+        UINT64 others = g_gpuPanelBytes - s->bytes;
+        if (others + need > GPU_PANEL_MAX_BYTES) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_MEMORY, E_OUTOFMEMORY); return 0; }
+        if (!s->swapChain) {
+            if (!GpuPanelCreateSwapChain(s, hwnd, bw, bh)) return 0;
+        } else {
+            /* ResizeBuffers rejects outstanding back buffer references */
+            GpuPanelReleaseBitmap(s);
+            g_gpuD3dCtx->ClearState();
+            g_gpuD3dCtx->Flush();
+            hr = reinterpret_cast<IDXGISwapChain1*>(s->swapChain)->ResizeBuffers(2, (UINT)bw, (UINT)bh,
+                DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+            if (FAILED(hr)) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_RESIZE, hr); return 0; }
+            g_gpuPanelBytes = others + need;
+            s->bytes = need;
+            s->width = (UINT)bw; s->height = (UINT)bh;
+        }
+    }
+
+    if (!GpuPanelEnsureBitmap(s)) return 0;
+    ctx = reinterpret_cast<ID2D1DeviceContext*>(g_gpuPaint.rt);
+    IconCacheDrainInvalidations();
+    if (!EnsureFonts(&g_gpuPaint, dpi)) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_FONTS, E_FAIL); return 0; }
+    MetricsEnsure(dpi);
+    br = EnsureBrushes(&g_gpuPaint, ctx, th);
+    if (!br) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_DRAW, E_OUTOFMEMORY); return 0; }
+
+    ctx->SetTarget(reinterpret_cast<ID2D1Bitmap1*>(s->bitmap));
+    ctx->BeginDraw();
+    ctx->Clear(D2D1::ColorF(0.f, 0.f, 0.f, 0.f));
+    PaintScene(&g_gpuPaint, ctx, br, bw, bh, tiles, nTiles, searchLabel, emptyMsg, nullptr);
+    hr = ctx->EndDraw();
+    ctx->SetTarget(NULL);
+    if (FAILED(hr)) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_DRAW, hr); return 0; }
+
+    DXGI_PRESENT_PARAMETERS pp = {};
+    hr = reinterpret_cast<IDXGISwapChain1*>(s->swapChain)->Present1(0, 0, &pp);
+    if (FAILED(hr)) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_PRESENT, hr); return 0; }
+    /* OCCLUDED is a success code: rendering worked, but the frame must be presented again */
+    s->pending = hr == DXGI_STATUS_OCCLUDED;
+    return 1;
+}
+
+extern "C" int D2dGpuPanelIsReady(const D2dGpuPanelState* s)
+{
+    return s && s->bitmap && !s->pending;
+}
+
+extern "C" int D2dGpuPanelNeedsPresent(const D2dGpuPanelState* s)
+{
+    return s && s->bitmap && s->pending;
+}
+
+extern "C" void D2dGpuPanelDeferUntilVisible(D2dGpuPanelState* s)
+{
+    /* LayoutOverlay can paint while a newly created host is still cloaked. Force one more
+       present after reveal even when Present1 returned S_OK for the hidden HWND. */
+    if (s && s->swapChain) s->pending = 1;
+}
+
+extern "C" UINT D2dGpuPanelMemoryMiB(void)
+{
+    UINT64 mib = g_gpuPanelBytes / (1024u * 1024u);
+    return mib > 0xFFFFFFFFu ? 0xFFFFFFFFu : (UINT)mib;
+}
+
+extern "C" void D2dGpuPanelFree(D2dGpuPanelState* s)
+{
+    int treeChanged = 0;
+    if (!s) return;
+    if (s->visual) { reinterpret_cast<IDCompositionVisual*>(s->visual)->SetContent(NULL); treeChanged = 1; }
+    if (s->target) { reinterpret_cast<IDCompositionTarget*>(s->target)->SetRoot(NULL); treeChanged = 1; }
+    /* Empty slots are common after a monitor-filtered prepaint. Do not send an empty commit. */
+    if (treeChanged && g_gpuDcomp) g_gpuDcomp->Commit();
+    /* Per-monitor resources only; the shared device context / fonts / brushes stay alive. */
+    GpuPanelReleaseBitmap(s);
+    if (s->swapChain) { reinterpret_cast<IDXGISwapChain1*>(s->swapChain)->Release(); s->swapChain = nullptr; }
+    if (s->visual) { reinterpret_cast<IDCompositionVisual*>(s->visual)->Release(); s->visual = nullptr; }
+    if (s->target) { reinterpret_cast<IDCompositionTarget*>(s->target)->Release(); s->target = nullptr; }
+    if (g_gpuPanelBytes >= s->bytes) g_gpuPanelBytes -= s->bytes;
+    else g_gpuPanelBytes = 0;
+    ZeroMemory(s, sizeof(*s));
+}
+
+extern "C" void D2dGpuPanelShutdown(void)
+{
+    GpuPanelDeviceRelease();
+    g_gpuPanelBytes = 0;
+}
+
+extern "C" void D2dGpuPanelInvalidateFrameBitmap(void)
+{
+    D2dInvalidateFrameBitmap(&g_gpuPaint);
 }
 
 /* ---- Find My Mouse on the Direct2D path (Build 3.05; joined in 3.03) ----
@@ -912,10 +1364,6 @@ static HRESULT FmmCreateD3dCompat(PFN_D3D11CreateDevice p, D3D_DRIVER_TYPE type,
     return hr;
 }
 
-static ID3D11Device*        g_fmmD3d;
-static ID2D1Device*         g_fmmDev;               /* shared resource domain for all BeginDraw contexts */
-static IDCompositionDevice* g_fmmDcomp;
-static HMODULE              g_hD3d11, g_hDcomp;
 static ID2D1RadialGradientBrush*  g_fmmBr;
 static int                        g_fmmBrDim = -1;
 static ID2D1SolidColorBrush*      g_fmmDimBr;
@@ -928,6 +1376,16 @@ extern "C" int FmmD2dWarm(void)
     if (g_fmmDcomp) return 1;
     if (!D2dWarm()) return 0;
 
+    /* Prefer the panel's hardware stack: one device, one driver context, less VRAM. */
+    if (g_gpuD3d && g_gpuD2d && g_gpuDcomp) {
+        g_fmmD3d = g_gpuD3d; g_fmmD3d->AddRef();
+        g_fmmDev = g_gpuD2d; g_fmmDev->AddRef();
+        g_fmmDcomp = g_gpuDcomp; g_fmmDcomp->AddRef();
+        g_fmmSharesGpu = 1;
+        return 1;
+    }
+
+    g_fmmSharesGpu = 0;
     if (!g_fmmD3d) {
         PFN_D3D11CreateDevice p;
         if (!g_hD3d11) {
@@ -937,9 +1395,15 @@ extern "C" int FmmD2dWarm(void)
         p = (PFN_D3D11CreateDevice)GetProcAddress(g_hD3d11, "D3D11CreateDevice");
         if (!p) { FmmD2dShutdown(); return 0; }
         hr = FmmCreateD3dCompat(p, D3D_DRIVER_TYPE_HARDWARE, &g_fmmD3d);
-        /* Do not use WARP here. A CPU D2D device draws the same full-monitor surface but
-           loses the hardware advantage; the GDI implementation is leaner and faster. */
+        /* Do not use WARP: GDI is faster than a software D2D full-monitor surface. */
         if (FAILED(hr) || !g_fmmD3d) { FmmD2dShutdown(); return 0; }
+        {
+            IDXGIDevice1* dxgi1 = nullptr;
+            if (SUCCEEDED(g_fmmD3d->QueryInterface(__uuidof(IDXGIDevice1), (void**)&dxgi1)) && dxgi1) {
+                dxgi1->SetMaximumFrameLatency(1);
+                dxgi1->Release();
+            }
+        }
     }
     if (!g_fmmDev) {
         hr = g_fmmD3d->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgi);
@@ -975,12 +1439,16 @@ extern "C" void FmmD2dShutdown(void)
     g_fmmBrDim = -1;
     if (g_fmmDimBr) { g_fmmDimBr->Release(); g_fmmDimBr = nullptr; }
     g_fmmDimBrDim = -1;
-    /* Reverse creation/dependency order: composition device was created from the D2D device. */
+    /* Brushes may reference the shared device; drop them before releasing the stack. */
     if (g_fmmDcomp) { g_fmmDcomp->Release(); g_fmmDcomp = nullptr; }
     if (g_fmmDev) { g_fmmDev->Release(); g_fmmDev = nullptr; }
     if (g_fmmD3d) { g_fmmD3d->Release(); g_fmmD3d = nullptr; }
-    if (g_hDcomp) { FreeLibrary(g_hDcomp); g_hDcomp = nullptr; }
-    if (g_hD3d11) { FreeLibrary(g_hD3d11); g_hD3d11 = nullptr; }
+    /* Modules stay with the panel when we borrowed its stack. */
+    if (!g_fmmSharesGpu) {
+        if (g_hDcomp) { FreeLibrary(g_hDcomp); g_hDcomp = nullptr; }
+        if (g_hD3d11) { FreeLibrary(g_hD3d11); g_hD3d11 = nullptr; }
+    }
+    g_fmmSharesGpu = 0;
 }
 
 extern "C" int FmmD2dEnsure(FmmD2dMon* s, HWND hWnd, int w, int h)
@@ -1120,7 +1588,7 @@ extern "C" int FmmD2dRender(FmmD2dMon* s, int cx, int cy, int r, const RECT* dir
     RECT ur, spot;
     POINT off;
     HRESULT hr;
-    int fresh = 0, hasSpot, splitFill, gradientOK = 1;
+    int fresh = 0, hasSpot, splitFill, gradientOK;
     LONGLONG dirtyArea, spotArea;
     if (!s || !s->target || !s->visual || s->w < 1 || s->h < 1 || !g_fmmDev || !g_fmmDcomp) return 0;
     if (r < 1 || dim < 1 || dim > 255) return 0;
@@ -1185,63 +1653,33 @@ extern "C" int FmmD2dRender(FmmD2dMon* s, int cx, int cy, int r, const RECT* dir
 
     ctx->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
     ctx->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-    if (splitFill) {
+    /* A failed gradient still initialises the whole update rect before EndDraw: the caller
+       switches to GDI, but an undefined surface is never shown. */
+    if (hasSpot) grBr = FmmBrFor(ctx, r, dim);
+    gradientOK = !hasSpot || grBr;
+    if (splitFill || !grBr) {
         dimBr = FmmDimBrushFor(ctx, dim);
-        if (!dimBr) {
-            hr = ctx->CreateSolidColorBrush(D2D1::ColorF(0.f, 0.f, 0.f, dim / 255.0f), &dimBr);
-            if (FAILED(hr) || !dimBr) {
-                if (dimBr) dimBr->Release();
-                ctx->Release(); sf->EndDraw();
-                FmmD2dDropSurface(s);
-                return 0;
-            }
-        }
-        ctx->FillRectangle(D2D1::RectF((float)off.x, (float)off.y,
-            (float)(off.x + ur.right - ur.left), (float)(off.y + ur.bottom - ur.top)), dimBr);
-        if (dimBr != g_fmmDimBr) dimBr->Release();
-    }
-
-    if (hasSpot) {
-        grBr = FmmBrFor(ctx, r, dim);
-        if (grBr) {
-            D2D1_RECT_F dr;
-            grBr->SetTransform(D2D1::Matrix3x2F::Translation(
-                (float)(off.x + cx - ur.left), (float)(off.y + cy - ur.top)));
-            if (splitFill) {
-                dr.left = (float)(off.x + spot.left - ur.left);
-                dr.top = (float)(off.y + spot.top - ur.top);
-                dr.right = (float)(off.x + spot.right - ur.left);
-                dr.bottom = (float)(off.y + spot.bottom - ur.top);
-            } else {
-                dr.left = (float)off.x; dr.top = (float)off.y;
-                dr.right = (float)(off.x + ur.right - ur.left);
-                dr.bottom = (float)(off.y + ur.bottom - ur.top);
-            }
-            ctx->FillRectangle(dr, grBr);
-        } else {
+        if (dimBr)
+            ctx->FillRectangle(D2D1::RectF((float)off.x, (float)off.y,
+                (float)(off.x + ur.right - ur.left), (float)(off.y + ur.bottom - ur.top)), dimBr);
+        else
             gradientOK = 0;
-            /* Still initialize the update rect before ending the draw; the caller will switch
-               to GDI after observing the failed frame, but an undefined surface is never shown. */
-            if (!splitFill) {
-                dimBr = FmmDimBrushFor(ctx, dim);
-                if (dimBr) {
-                    ctx->FillRectangle(D2D1::RectF((float)off.x, (float)off.y,
-                        (float)(off.x + ur.right - ur.left), (float)(off.y + ur.bottom - ur.top)), dimBr);
-                } else {
-                    /* Resource pressure must not leave the composition update undefined. A
-                       temporary brush is the last-resort initializer; failure still triggers
-                       the caller's GDI fallback before this surface is published. */
-                    dimBr = nullptr;
-                    hr = ctx->CreateSolidColorBrush(
-                        D2D1::ColorF(0.f, 0.f, 0.f, dim / 255.0f), &dimBr);
-                    if (SUCCEEDED(hr) && dimBr) {
-                        ctx->FillRectangle(D2D1::RectF((float)off.x, (float)off.y,
-                            (float)(off.x + ur.right - ur.left), (float)(off.y + ur.bottom - ur.top)), dimBr);
-                    }
-                    if (dimBr) dimBr->Release();
-                }
-            }
+    }
+    if (grBr) {
+        D2D1_RECT_F dr;
+        grBr->SetTransform(D2D1::Matrix3x2F::Translation(
+            (float)(off.x + cx - ur.left), (float)(off.y + cy - ur.top)));
+        if (splitFill) {
+            dr.left = (float)(off.x + spot.left - ur.left);
+            dr.top = (float)(off.y + spot.top - ur.top);
+            dr.right = (float)(off.x + spot.right - ur.left);
+            dr.bottom = (float)(off.y + spot.bottom - ur.top);
+        } else {
+            dr.left = (float)off.x; dr.top = (float)off.y;
+            dr.right = (float)(off.x + ur.right - ur.left);
+            dr.bottom = (float)(off.y + ur.bottom - ur.top);
         }
+        ctx->FillRectangle(dr, grBr);
     }
     ctx->Release();
     hr = sf->EndDraw();

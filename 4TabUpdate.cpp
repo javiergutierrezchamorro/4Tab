@@ -82,11 +82,16 @@ static int UpdPrefixEq(const char* n, const char* pre)  /* case-insensitive pref
     return 1;
 }
 
-static int UpdIsIniMember(const char* n)                /* "4Tab-xx.ini", never "4Tab.ini" */
+static int UpdIsIniMember(const char* n)                /* only the two-letter catalogues; never paths */
 {
-    int len = 0;
-    while (n[len]) len++;
-    return len > 10 && UpdPrefixEq(n, "4Tab-") && UpdNameEq(n + len - 4, ".ini");
+    int len = 0, a, b;
+    if (!n) return 0;
+    while (len <= 11 && n[len]) len++;
+    if (len != 11 || !UpdPrefixEq(n, "4Tab-") || !UpdNameEq(n + 7, ".ini")) return 0;
+    a = (unsigned char)n[5]; b = (unsigned char)n[6];
+    return n[7] == '.' &&
+           ((a >= 'A' && a <= 'Z') || (a >= 'a' && a <= 'z')) &&
+           ((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z'));
 }
 
 static void UpdVerCopy(WCHAR* dst, const WCHAR* src, int cch)
@@ -169,7 +174,13 @@ static int InfDecode(Inf* s, const Huff* h)
         if (b < 0) return b;
         code |= b;
         count = h->count[len];
-        if (code - count < first) return h->symbol[index + (code - first)];
+        /* An incomplete Huffman tree has bit patterns with no symbol. Reject those instead
+           of letting a negative (code - first) index walk before the symbol table. */
+        if (code >= first && code - first < count) {
+            int slot = index + (code - first);
+            if (slot < 0 || slot >= (int)(sizeof(h->symbol) / sizeof(h->symbol[0]))) return -10;
+            return h->symbol[slot];
+        }
         index += count; first += count; first <<= 1; code <<= 1;
     }
     return -10;                                         /* ran out of codes */
@@ -213,12 +224,12 @@ static int InfStored(Inf* s)
 {
     unsigned len;
     s->bitbuf = 0; s->bitcnt = 0;                       /* stored blocks start on a byte edge */
-    if (s->inpos + 4 > s->inlen) return -2;
+    if (s->inpos > s->inlen || s->inlen - s->inpos < 4) return -2;
     len = (unsigned)s->in[s->inpos] | ((unsigned)s->in[s->inpos + 1] << 8);
     if (len != (~UpdRd16(s->in + s->inpos + 2) & 0xFFFFu)) return -3;
     s->inpos += 4;
-    if (s->inpos + len > s->inlen) return -2;
-    if (len > s->outlen - s->outpos) return -5;
+    if ((size_t)len > s->inlen - s->inpos) return -2;
+    if (s->outpos > s->outlen || (size_t)len > s->outlen - s->outpos) return -5;
     memcpy(s->out + s->outpos, s->in + s->inpos, len);
     s->outpos += len; s->inpos += len;
     return 0;
@@ -232,10 +243,10 @@ static int InfFixed(Inf* s)
     for (symbol = 0; symbol < 144; symbol++) lengths[symbol] = 8;
     for (; symbol < 256; symbol++) lengths[symbol] = 9;
     for (; symbol < 280; symbol++) lengths[symbol] = 7;
-    for (; symbol < 288; symbol++) lengths[symbol] = 5;
-    InfConstruct(&lit, lengths, 288);
+    for (; symbol < 288; symbol++) lengths[symbol] = 8;  /* RFC 1951 fixed codes 280–287 are 8 bits */
+    if (InfConstruct(&lit, lengths, 288)) return -7;     /* the fixed literal tree is complete */
     for (symbol = 0; symbol < 30; symbol++) lengths[symbol] = 5;
-    InfConstruct(&dist, lengths, 30);
+    if (InfConstruct(&dist, lengths, 30) != 2048) return -7; /* 30 five-bit codes; 2 codes are reserved */
     return InfCodes(s, &lit, &dist);
 }
 
@@ -264,14 +275,22 @@ static int InfDynamic(Inf* s)
         if (symbol < 0) return symbol;
         if (symbol < 16) lengths[index++] = (short)symbol;
         else {
-            int len = 0, rep;
+            int len = 0, rep, extra;
             if (symbol == 16) {
                 if (index == 0) return -5;
                 len = lengths[index - 1];
-                rep = 3 + InfBits(s, 2);
-            } else if (symbol == 17) rep = 3 + InfBits(s, 3);
-            else rep = 11 + InfBits(s, 7);
-            if (rep < 0) return rep;
+                extra = InfBits(s, 2);
+                if (extra < 0) return extra;
+                rep = 3 + extra;
+            } else if (symbol == 17) {
+                extra = InfBits(s, 3);
+                if (extra < 0) return extra;
+                rep = 3 + extra;
+            } else {
+                extra = InfBits(s, 7);
+                if (extra < 0) return extra;
+                rep = 11 + extra;
+            }
             if (index + rep > nlen + ndist) return -5;
             while (rep--) lengths[index++] = (short)len;
         }
@@ -300,29 +319,35 @@ static int ZipInflate(const BYTE* src, size_t srclen, BYTE* dst, size_t dstlen)
         if (err) return err;
         if (last) break;
     }
-    return s.outpos == dstlen ? 0 : -6;
+    return s.outpos == dstlen && s.inpos == srclen ? 0 : -6;
 }
 
 /* ---- ZIP central-directory walk ---- */
-typedef struct { char name[64]; U32 method, csize, usize, lho; } ZipEnt;
+typedef struct { char name[64]; U32 flags, method, crc, csize, usize, lho; } ZipEnt;
 typedef struct { const BYTE* p; size_t cb; U32 n, i, left; const BYTE* cd; } ZipWalk;
 
 /* locate the end-of-central-directory record (comments can be up to 64 KB) */
 static int ZipOpen(ZipWalk* z, const BYTE* p, size_t cb)
 {
     long e, floor;
+    size_t off;
     U32 n, cdOff, cdSize;
-    if (cb < 22) return 0;
+    if (!z || !p || cb < 22) return 0;
     floor = cb > 66000 ? (long)(cb - 66000) : 0;
     for (e = (long)cb - 22; e >= floor; e--)
         if (p[e] == 0x50 && p[e + 1] == 0x4B && p[e + 2] == 0x05 && p[e + 3] == 0x06) break;
     if (e < floor) return 0;
-    n = UpdRd16(p + e + 10);                            /* total entries */
-    if (!n || UpdRd16(p + e + 8) != n || UpdRd16(p + e + 6)) return 0;   /* no multi-disk */
-    cdOff = UpdRd32(p + e + 16);
-    cdSize = UpdRd32(p + e + 12);
-    if ((size_t)cdOff + cdSize > cb) return 0;
-    z->p = p; z->cb = cb; z->n = n; z->i = 0; z->left = cdSize; z->cd = p + cdOff;
+    off = (size_t)e;
+    /* EOCD must end exactly at EOF; reject false signatures inside the comment/body. */
+    if ((size_t)UpdRd16(p + off + 20) != cb - off - 22) return 0;
+    n = UpdRd16(p + off + 10);                      /* total entries */
+    if (!n || UpdRd16(p + off + 8) != n ||
+        UpdRd16(p + off + 4) || UpdRd16(p + off + 6)) return 0; /* no multi-disk */
+    cdOff = UpdRd32(p + off + 16);
+    cdSize = UpdRd32(p + off + 12);
+    /* subtraction-based bounds checks do not wrap on 32-bit x86. */
+    if ((size_t)cdOff > off || (size_t)cdSize > off - (size_t)cdOff) return 0;
+    z->p = p; z->cb = cb; z->n = n; z->i = 0; z->left = cdSize; z->cd = p + (size_t)cdOff;
     return 1;
 }
 
@@ -330,62 +355,102 @@ static int ZipOpen(ZipWalk* z, const BYTE* p, size_t cb)
 static int ZipNext(ZipWalk* z, ZipEnt* ent)
 {
     const BYTE* c;
-    unsigned nlen, elen, clen;
-    if (z->i >= z->n || z->left < 46) return 0;
+    unsigned nlen, elen, clen, i;
+    size_t step;
+    if (!z || !ent || z->i >= z->n || z->left < 46) return 0;
     c = z->cd;
     if (!(c[0] == 0x50 && c[1] == 0x4B && c[2] == 0x01 && c[3] == 0x02)) return 0;
     nlen = UpdRd16(c + 28); elen = UpdRd16(c + 30); clen = UpdRd16(c + 32);
-    if (46u + nlen + elen + clen > z->left) return 0;
-    if (nlen >= sizeof(ent->name)) return 0;
+    step = 46u + (size_t)nlen + elen + clen;
+    if (step > z->left || nlen >= sizeof(ent->name)) return 0;
+    /* The updater accepts ASCII member names only. Embedded NULs must not alias a trusted name. */
+    for (i = 0; i < nlen; i++) if (!c[46 + i]) return 0;
     memcpy(ent->name, c + 46, nlen);
     ent->name[nlen] = 0;
+    ent->flags  = UpdRd16(c + 8);
     ent->method = UpdRd16(c + 10);
+    ent->crc    = UpdRd32(c + 16);
     ent->csize  = UpdRd32(c + 20);
     ent->usize  = UpdRd32(c + 24);
     ent->lho    = UpdRd32(c + 42);
-    z->cd += 46 + nlen + elen + clen;
-    z->left -= 46 + nlen + elen + clen;
+    if (ent->flags & (0x0001u | 0x0040u)) return 0;    /* encrypted / strong-encryption ZIPs unsupported */
+    z->cd += step;
+    z->left -= (U32)step;
     z->i++;
     return 1;
+}
+
+/* CRC-32 (ZIP/IEEE): one 256-entry table, rebuilt cheaply and kept local to this worker. */
+static U32 ZipCrc32(const BYTE* p, size_t cb)
+{
+    U32 table[256], crc = 0xFFFFFFFFu;
+    unsigned i, bit;
+    size_t j;
+    for (i = 0; i < 256; i++) {
+        U32 c = i;
+        for (bit = 0; bit < 8; bit++) c = (c & 1u) ? (c >> 1) ^ 0xEDB88320u : c >> 1;
+        table[i] = c;
+    }
+    for (j = 0; j < cb; j++) crc = table[(crc ^ p[j]) & 0xFFu] ^ (crc >> 8);
+    return crc ^ 0xFFFFFFFFu;
 }
 
 /* extract one member into a malloc'ed buffer; returns the byte count or 0 */
 static U32 ZipExtract(const ZipWalk* z, const ZipEnt* ent, BYTE** out)
 {
-    const BYTE* c = z->p + ent->lho;
+    const BYTE* c;
     const BYTE* data;
+    size_t off, dataOff, nameLen;
     unsigned nlen, elen;
     BYTE* buf;
+    if (!out) return 0;
     *out = NULL;
-    if ((size_t)ent->lho + 30 > z->cb) return 0;
+    if (!z || !ent || !z->p) return 0;
+    off = (size_t)ent->lho;
+    if (off > z->cb || z->cb - off < 30) return 0;
+    c = z->p + off;
     if (!(c[0] == 0x50 && c[1] == 0x4B && c[2] == 0x03 && c[3] == 0x04)) return 0;
     nlen = UpdRd16(c + 26); elen = UpdRd16(c + 28);
-    if ((size_t)ent->lho + 30u + nlen + elen > z->cb) return 0;
-    data = c + 30 + nlen + elen;
-    if ((size_t)ent->csize > z->cb - (size_t)(data - z->p)) return 0;
-    if (ent->usize > UPD_CAP * 16u) return 0;           /* a release EXE/INI is ~100 KB: refuse absurd sizes */
-    buf = (BYTE*)malloc(ent->usize ? ent->usize : 1);
+    if ((size_t)nlen > z->cb - off - 30 ||
+        (size_t)elen > z->cb - off - 30 - (size_t)nlen) return 0;
+    nameLen = strlen(ent->name);
+    if (nameLen != nlen || memcmp(c + 30, ent->name, nameLen) != 0) return 0;
+    if (UpdRd16(c + 6) != ent->flags || UpdRd16(c + 8) != ent->method) return 0;
+    dataOff = off + 30u + (size_t)nlen + (size_t)elen;
+    if ((size_t)ent->csize > z->cb - dataOff) return 0;
+    if (!ent->usize || ent->usize > UPD_CAP * 16u) return 0; /* all accepted members must be non-empty */
+    buf = (BYTE*)malloc((size_t)ent->usize);
     if (!buf) return 0;
+    data = z->p + dataOff;
     if (ent->method == 0) {                             /* stored */
         if (ent->csize != ent->usize) { free(buf); return 0; }
         memcpy(buf, data, ent->usize);
     } else if (ent->method == 8) {                      /* deflate */
         if (ZipInflate(data, ent->csize, buf, ent->usize)) { free(buf); return 0; }
     } else { free(buf); return 0; }
+    if (ZipCrc32(buf, ent->usize) != ent->crc) { free(buf); return 0; }
     *out = buf;
     return ent->usize;
 }
 
 /* ---- VERSIONINFO straight from the PE (file layout, not the resource table) ---- */
 
-/* RVA -> file offset through the section table (raw bytes only); -1 = unmapped */
-static long UpdRvaToOff(const BYTE* pSec, WORD nSec, U32 rva)
+/* RVA -> file offset through the section table (raw bytes only); -1 = unmapped.
+   The raw-pointer + RVA delta is checked before addition, including on 32-bit x86. */
+static long UpdRvaToOff(const BYTE* pSec, WORD nSec, U32 rva, size_t cb)
 {
     WORD i;
     for (i = 0; i < nSec; i++) {
         const BYTE* s = pSec + (size_t)i * 40;
-        U32 va = UpdRd32(s + 12), rsz = UpdRd32(s + 16);
-        if (rsz && rva >= va && rva - va < rsz) return (long)(rva - va + UpdRd32(s + 20));
+        U32 va = UpdRd32(s + 12), rawSize = UpdRd32(s + 16);
+        if (rawSize && rva >= va && rva - va < rawSize) {
+            U32 delta = rva - va, rawOff = UpdRd32(s + 20);
+            U32 off;
+            if (delta > 0xFFFFFFFFu - rawOff) return -1;
+            off = rawOff + delta;
+            if ((size_t)off > cb || off > 0x7FFFFFFFu) return -1;
+            return (long)off;
+        }
     }
     return -1;
 }
@@ -423,83 +488,103 @@ static int UpdWcsEq(const WCHAR* a, const WCHAR* b, int n)
 static int UpdVerFromMem(const BYTE* p, size_t cb, ULONGLONG* pqVer, WCHAR* pszText, int cchText)
 {
     static const WCHAR prodKey[] = L"ProductVersion";
-    U32 lfanew, rvaRsrc, rva, offEnt;
+    U32 lfanew, rvaRsrc, rva, offEnt, dataSize;
     const BYTE *pe, *dd, *sec, *v;
     WORD nSec, sizeOpt, magic, wLen, wValLen;
-    size_t offDD;
-    long o, oPick, oLeaf, oData, oSig;
-    int lvl, i;
+    size_t peOff, secOff, ddOff, o, oPick, oLeaf, oData;
+    size_t i;
+    int havePick, lvl, oSig, j, k;
     *pqVer = 0;
     if (pszText && cchText > 0) pszText[0] = 0;
     if (!p || cb < 0x40 || p[0] != 0x4D || p[1] != 0x5A) return 0;       /* MZ */
     lfanew = UpdRd32(p + 0x3C);
-    if (lfanew < 0x40 || (size_t)lfanew + 24 > cb) return 0;
-    pe = p + lfanew;
+    if ((size_t)lfanew > cb || cb - (size_t)lfanew < 24 || lfanew < 0x40) return 0;
+    peOff = (size_t)lfanew;
+    pe = p + peOff;
     if (pe[0] != 0x50 || pe[1] != 0x45 || pe[2] || pe[3]) return 0;      /* PE\0\0 */
     nSec = (WORD)UpdRd16(pe + 6);
     sizeOpt = (WORD)UpdRd16(pe + 20);
-    if (!nSec || sizeOpt < 70 || (size_t)(pe - p) + 24 + sizeOpt + (size_t)nSec * 40 > cb) return 0;
+    if (!nSec || cb - peOff < 24 || (size_t)sizeOpt > cb - peOff - 24) return 0;
     magic = (WORD)UpdRd16(pe + 24);
-    offDD = magic == 0x20B ? 112 : 96;                  /* DataDirectory: PE32+ vs PE32 */
-    dd = pe + 24 + offDD + 16;                          /* entry [2] = .rsrc */
-    if ((size_t)(dd - p) + 8 > cb) return 0;
+    if (magic == 0x20B) {                              /* PE32+ */
+        if (sizeOpt < 136 || UpdRd32(pe + 24 + 108) < 3) return 0;
+        ddOff = 112;
+    } else if (magic == 0x10B) {                       /* PE32 */
+        if (sizeOpt < 120 || UpdRd32(pe + 24 + 92) < 3) return 0;
+        ddOff = 96;
+    } else return 0;
+    secOff = peOff + 24 + (size_t)sizeOpt;
+    if ((size_t)nSec > (cb - secOff) / 40) return 0;  /* complete section table */
+    dd = pe + 24 + ddOff + 16;                         /* DataDirectory[2] = .rsrc */
     rvaRsrc = UpdRd32(dd);
     if (!rvaRsrc) return 0;
-    sec = pe + 24 + sizeOpt;
+    sec = p + secOff;
 
     /* resource tree: type RT_VERSION (16) -> first id -> first language */
     rva = rvaRsrc;
     for (lvl = 0; lvl < 3; lvl++) {
         WORD nNamed, nId;
-        o = UpdRvaToOff(sec, nSec, rva);
-        if (o < 0 || (size_t)o + 16 > cb) return 0;
+        long mapped = UpdRvaToOff(sec, nSec, rva, cb);
+        if (mapped < 0) return 0;
+        o = (size_t)mapped;
+        if (o > cb || cb - o < 16) return 0;
         nNamed = (WORD)UpdRd16(p + o + 12);
         nId = (WORD)UpdRd16(p + o + 14);
         if (nNamed) return 0;                           /* strict: ids only */
-        oPick = -1;
-        for (i = 0; i < (int)nId; i++) {
-            long oEnt = o + 16 + (long)i * 8;
-            if ((size_t)oEnt + 8 > cb) return 0;
+        oPick = 0; havePick = 0;
+        for (i = 0; i < nId; i++) {
+            size_t oEnt = o + 16 + i * 8;
+            if (oEnt > cb || cb - oEnt < 8) return 0;
             if (lvl == 0 && UpdRd32(p + oEnt) != 16) continue;
             oPick = oEnt;
+            havePick = 1;
             break;
         }
-        if (oPick < 0) return 0;
+        if (!havePick) return 0;
         offEnt = UpdRd32(p + oPick + 4);
         if (lvl < 2) {
-            if (!(offEnt & 0x80000000u)) return 0;      /* must be a subdirectory */
-            rva = rvaRsrc + (offEnt & 0x7FFFFFFFu);
-        } else {
-            if (offEnt & 0x80000000u) return 0;         /* must be a leaf */
-            rva = rvaRsrc + offEnt;
-        }
+            if (!(offEnt & 0x80000000u)) return 0;     /* must be a subdirectory */
+            offEnt &= 0x7FFFFFFFu;
+        } else if (offEnt & 0x80000000u) return 0;      /* must be a leaf */
+        if (offEnt > 0xFFFFFFFFu - rvaRsrc) return 0;  /* resource-relative RVA addition */
+        rva = rvaRsrc + offEnt;
     }
 
     /* leaf: IMAGE_RESOURCE_DATA_ENTRY (OffsetToData, Size) */
-    oLeaf = UpdRvaToOff(sec, nSec, rva);
-    if (oLeaf < 0 || (size_t)oLeaf + 8 > cb) return 0;
-    oData = UpdRvaToOff(sec, nSec, UpdRd32(p + oLeaf));
-    if (oData < 0 || UpdRd32(p + oLeaf + 4) < 40 || (size_t)oData + UpdRd32(p + oLeaf + 4) > cb) return 0;
+    {
+        long mapped = UpdRvaToOff(sec, nSec, rva, cb);
+        if (mapped < 0) return 0;
+        oLeaf = (size_t)mapped;
+    }
+    if (oLeaf > cb || cb - oLeaf < 8) return 0;
+    dataSize = UpdRd32(p + oLeaf + 4);
+    {
+        long mapped = UpdRvaToOff(sec, nSec, UpdRd32(p + oLeaf), cb);
+        if (mapped < 0) return 0;
+        oData = (size_t)mapped;
+    }
+    if (dataSize < 40 || oData > cb || (size_t)dataSize > cb - oData || (oData & 1u)) return 0;
 
     /* VS_VERSIONINFO: wLength, wValueLength, wType, L"VS_VERSION_INFO", value aligned to 4 */
     v = p + oData;
     wLen = (WORD)UpdRd16(v);
     wValLen = (WORD)UpdRd16(v + 2);
-    if (wValLen < 52 || wLen < wValLen || (U32)wLen > UpdRd32(p + oLeaf + 4)) return 0;
+    if (wValLen < 52 || wLen < wValLen || (U32)wLen > dataSize) return 0;
     oSig = -1;
-    for (o = 38; o + 4 <= wLen && o <= 56; o += 2)      /* tolerate a non-canonical pad */
-        if (UpdRd32(v + o) == 0xFEEF04BDu) { oSig = o; break; }
-    if (oSig < 0 || oSig + 16 > (long)wLen) return 0;   /* demand the full FIXEDFILEINFO */
+    for (o = 38; o + 4 <= wLen && o <= 56; o += 2) /* tolerate a non-canonical pad */
+        if (UpdRd32(v + o) == 0xFEEF04BDu) { oSig = (int)o; break; }
+    if (oSig < 0 || oSig + 16 > (int)wLen) return 0; /* demand the full FIXEDFILEINFO */
     *pqVer = ((ULONGLONG)UpdRd32(v + oSig + 8) << 32) | UpdRd32(v + oSig + 12);
 
-    /* the ProductVersion string lives in the StringFileInfo that follows */
+    /* The ProductVersion string lives in the StringFileInfo that follows. */
     if (pszText && cchText > 0) {
-        const WCHAR* blob = (const WCHAR*)v;
-        int cchBlob = (int)(wLen / 2), j = 0, k;
-        while (j + 14 < cchBlob && !UpdWcsEq(blob + j, prodKey, 14)) j++;
-        if (j + 14 < cchBlob) {
+        const WCHAR* blob = (const WCHAR*)v;           /* v is two-byte aligned above */
+        int cchBlob = (int)(wLen / 2);
+        j = 0;
+        while (j + 14 <= cchBlob && !UpdWcsEq(blob + j, prodKey, 14)) j++;
+        if (j + 14 <= cchBlob) {
             j += 14;
-            while (j < cchBlob && !blob[j]) j++;        /* key NUL + 32-bit pad */
+            while (j < cchBlob && !blob[j]) j++;       /* key NUL + 32-bit pad */
             k = 0;
             while (j + k < cchBlob && k < cchText - 1 && blob[j + k]) k++;
             if (k > 0) UpdVerCopy(pszText, blob + j, k + 1);
@@ -513,8 +598,8 @@ static int UpdVerFromMem(const BYTE* p, size_t cb, ULONGLONG* pqVer, WCHAR* pszT
    Win32 plumbing: state, paths, WinHTTP fetch, staging and the startup swap.
    ============================================================================================ */
 struct UpdState {
-    HWND  hNotify;
-    int   bRunning;
+    HWND  hNotify;                 /* read/written atomically across UI and worker threads */
+    volatile LONG bRunning;       /* one worker at a time; shared with the UI thread */
     int   bSwapped;
     WCHAR szExe[MAX_PATH], szDir[MAX_PATH], szTmp[MAX_PATH], szNew[MAX_PATH], szOld[MAX_PATH];
 };
@@ -523,7 +608,7 @@ static struct UpdState s_upd;
 WCHAR g_szUpdResult[512] = L"";
 WCHAR g_szUpdVer[32] = L"";
 
-void UpdSetNotifyWindow(HWND hWnd) { s_upd.hNotify = hWnd; }
+void UpdSetNotifyWindow(HWND hWnd) { InterlockedExchangePointer((PVOID volatile*)&s_upd.hNotify, (PVOID)hWnd); }
 int  UpdSwappedThisStart(void) { return s_upd.bSwapped; }
 
 static long UpdNow(void)
@@ -612,17 +697,20 @@ static BOOL UpdFetch(BYTE** ppBody, DWORD* pcbBody)
     if (!body) goto fail;
     for (;;) {
         DWORD avail, got;
+        if (!WinHttpQueryDataAvailable(hReq, &avail)) goto fail;
+        if (!avail) break;                              /* clean end of response body */
         if (used == cap) {
             BYTE* bigger;
-            if (cap >= UPD_CAP) break;
-            bigger = (BYTE*)realloc(body, cap < UPD_CAP / 2 ? cap * 2 : UPD_CAP);
-            if (!bigger) break;
+            DWORD next;
+            if (cap >= UPD_CAP) goto fail;              /* refuse a response beyond the hard cap */
+            next = cap < UPD_CAP / 2 ? cap * 2 : UPD_CAP;
+            bigger = (BYTE*)realloc(body, next);
+            if (!bigger) goto fail;
             body = bigger;
-            cap = cap < UPD_CAP / 2 ? cap * 2 : UPD_CAP;
+            cap = next;
         }
-        if (!WinHttpQueryDataAvailable(hReq, &avail) || !avail) break;
         if (avail > cap - used) avail = cap - used;
-        if (!WinHttpReadData(hReq, body + used, avail, &got) || !got) break;
+        if (!WinHttpReadData(hReq, body + used, avail, &got) || !got) goto fail;
         used += got;
     }
     if (!used) goto fail;
@@ -698,7 +786,8 @@ static int UpdStageBytes(const BYTE* p, DWORD cb, LPCWSTR dstNew, int bVerifyPe)
     WCHAR tmp[MAX_PATH];
     DWORD wrote = 0;
     int ok, n = lstrlenW(dstNew);
-    if (n < 5 || !UpdNameEqW(dstNew + n - 4, L".new")) return 0;    /* contract: a .new target */
+    if (n < 5 || n >= ARRAYSIZE(tmp) || !UpdNameEqW(dstNew + n - 4, L".new"))
+        return 0;                                        /* contract: a bounded .new target */
     lstrcpynW(tmp, dstNew, MAX_PATH);
     lstrcpynW(tmp + n - 4, L".tmp", 5);
     h = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -766,7 +855,8 @@ static DWORD WINAPI UpdThreadProc(LPVOID pv)
                     }
                 }
             }
-            lstrcpynW(g_szUpdResult, L"New version %s downloaded. It is applied the next time 4Tab starts.", 512);
+            wnsprintfW(g_szUpdResult, ARRAYSIZE(g_szUpdResult),
+                       L"New version %s downloaded. It is applied the next time 4Tab starts.", szVer);
             lstrcpynW(g_szUpdVer, szVer, 32);
         }
         free(pExe);
@@ -775,9 +865,12 @@ static DWORD WINAPI UpdThreadProc(LPVOID pv)
 
     /* Hand the verdict to the UI thread. If the notify window is gone (or PostMessage fails),
        clear bRunning here — otherwise a dead handoff leaves UpdateCheck permanently stuck. */
-    if (!s_upd.hNotify ||
-        !PostMessageW(s_upd.hNotify, WM_APP_UPDATEDONE, (WPARAM)(bManual ? 2 : 1), (LPARAM)(answered ? 1 : 0)))
-        s_upd.bRunning = 0;
+    {
+        HWND hNotify = (HWND)InterlockedCompareExchangePointer((PVOID volatile*)&s_upd.hNotify, NULL, NULL);
+        if (!hNotify || !PostMessageW(hNotify, WM_APP_UPDATEDONE,
+                (WPARAM)(bManual ? 2 : 1), (LPARAM)(answered ? 1 : 0)))
+            InterlockedExchange(&s_upd.bRunning, 0);
+    }
     return 0;
 }
 
@@ -786,10 +879,10 @@ static DWORD WINAPI UpdThreadProc(LPVOID pv)
 int UpdStart(int bManual)
 {
     HANDLE h;
-    if (s_upd.bRunning || !UpdInitPaths()) return 0;
-    s_upd.bRunning = 1;
+    if (!UpdInitPaths()) return 0;
+    if (InterlockedCompareExchange(&s_upd.bRunning, 1, 0) != 0) return 0;
     h = CreateThread(NULL, 0, UpdThreadProc, (LPVOID)(INT_PTR)(bManual ? 1 : 0), 0, NULL);
-    if (!h) { s_upd.bRunning = 0; return 0; }
+    if (!h) { InterlockedExchange(&s_upd.bRunning, 0); return 0; }
     CloseHandle(h);
     return 1;
 }
@@ -815,7 +908,7 @@ void UpdNoteCheckDone(int bServerAnswered)
 {
     LPCWSTR ini;
     WCHAR b[16];
-    s_upd.bRunning = 0;
+    InterlockedExchange(&s_upd.bRunning, 0);
     if (!bServerAnswered) return;
     ini = UpdIniPath();
     if (!ini) return;

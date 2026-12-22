@@ -21,6 +21,7 @@
 #define IDC_ABOUT_SYS           1006
 #define IDC_ABOUT_CC            1008
 #define IDC_ABOUT_HINT          1009
+#define IDC_ABOUT_RENDERER      1010
 
 #define IDC_PREF_SHOWALL        1101
 #define IDC_PREF_SHOWACTIVE     1102

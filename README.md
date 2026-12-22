@@ -76,7 +76,7 @@ Most window switchers force a choice: good-looking *or* fast. 4Tab refuses the t
 - **Cycling that keeps up with you.** Every Alt+Tab repaints exactly two tiles into a
   double-buffered surface and blits them straight to the screen — no repaint round trips, no
   flicker, no perceptible delay even with dozens of windows open.
-- **Experimental Direct2D chrome.** Optional in Preferences → *Use Direct2D (Experimental)*. When enabled, the switcher panel is painted with Direct2D and DirectWrite for sharper text and icons than classic GDI — image and text quality Windows' own Alt+Tab does not match. The Find My Mouse spotlight rides the same path: its dim and radial hole are composed by Direct2D/DirectComposition on the GPU, with no CPU texture and no per-pixel carve, and nothing resident once the spotlight hides. Live window previews still come from DWM; higher memory only while the panel is open, released when it hides.
+- **One Direct2D option for both renderers.** Preferences → *Use Direct2D (Experimental)* selects hardware Direct2D for the Alt-Tab panel and the hardware D3D11 + Direct2D/DirectComposition spotlight for Find My Mouse; disabling it puts both paths on GDI. The panel still renders into its backbuffer DIB and layered window, so this is not a direct GPU presentation path. Find My Mouse uses per-monitor composition surfaces only while visible, drops them on hide, and releases the small device chain after 15 seconds. Neither path uses WARP; unavailable hardware falls back to GDI, with a failed setup latched for the session until the option is toggled.
 - **Compact where it counts.** A single small executable in native C++23 — each binary under 150 KB.
   The whole program is three short source files you can read in an afternoon — and they replace a
   system component that ships with a desktop operating system.
@@ -158,8 +158,9 @@ Windows ever shipped — and a Windows 11 machine keeps every pixel of it.
   straight from the downloaded EXE's VERSIONINFO header, so a stale package can never roll a
   build back.
 - **Elevated (administrator) windows are listed too**, with graceful fallbacks under UIPI.
-- **Tray icon** with Open (bold, shows the same panel as Alt+Tab), Settings, About, Check for
-  updates, Pause, Exit.
+- **Tray icon** with Open (bold; double-click runs the same command), Settings, About, Check for
+  updates, Pause and Exit. A single left click opens the menu after one full double-click interval
+  from release; double-click runs Open directly, and right-click opens the menu immediately.
 - **Translations** (English, Spanish, French, German, Italian, Portuguese, Dutch, Russian,
   Japanese, Korean and Chinese) via simple INI catalogues next to the exe; the UI language of
   Windows picks the right one automatically.
@@ -253,9 +254,10 @@ user signs in or the machine sleeps. It is never written to disk and never leave
    state: if an Alt-up is swallowed by another hook or hidden by UIPI, or if Windows silently
    removes the hook, 4Tab commits or reinstalls on its own. Releasing Alt *always* commits.
 
-Committing a switch hides the panel first — instant visual feedback — and then repairs the
-system Alt state with a synthetic Alt-up, so the keyboard of the app you land on is never left
-thinking Alt is held.
+Committing a switch hides the panel first — instant visual feedback — and repairs the system
+Alt state only when the hook swallowed the final physical release. The repair sends a key-up for
+the exact left/right Alt key intercepted; foreground activation never injects a synthetic Alt tap,
+so a still-held Shift/Ctrl cannot accidentally form a Windows language-switch shortcut.
 
 A fourth worker wakes up at most once a week: the **updater** fetches the continuous release,
 compares the embedded VERSIONINFO against the running build and stages a newer one. It uses

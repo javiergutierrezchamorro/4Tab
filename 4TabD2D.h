@@ -1,4 +1,4 @@
-/* 4TabD2D.h — Direct2D chrome into the panel DIB (COLORKEY present) + the Find My Mouse
+﻿/* 4TabD2D.h — Direct2D chrome into the panel DIB (COLORKEY present) + the Find My Mouse
    spotlight drawn on DirectComposition when the D2D option is on */
 #ifndef _4TAB_D2D_H_
 #define _4TAB_D2D_H_
@@ -41,7 +41,7 @@ typedef struct D2dTheme {
 
 typedef struct D2dTileDesc {
     RECT  tr;
-    WCHAR title[256];
+    const WCHAR* title;       /* borrowed from the window cache, valid under g_csWin */
     HICON icon;
     BYTE  sel, hot, hotX, noThumb;
     BYTE  titleLen, vdLabelLen, fsLabelLen;
@@ -68,10 +68,9 @@ typedef struct D2dOverlayState {
     void* fsBmp;              /* ID2D1Bitmap of the fullscreen frame (keyed by fsGen) */
     UINT  fsGen; int fsW, fsH;
     int   fontDpi;
-    int   brushEpoch;         /* COLORREF hash / generation */
-    int   rtType;             /* D2D1_RENDER_TARGET_TYPE used by this DC target */
-    HDC   boundDc;
+    HDC   boundDc;            /* backing DIB DC associated with this target */
     int   boundW, boundH;
+    int   boundFull;          /* last BindDC covered the full panel, not a dirty sub-rect */
 } D2dOverlayState;
 
 /* ---- Find My Mouse on the Direct2D path (Build 3.03) ----

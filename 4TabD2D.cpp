@@ -1,4 +1,13 @@
-/* 4TabD2D.cpp — Direct2D renderers (product release 3.51).
+﻿/* 4TabD2D.cpp — Direct2D renderers (product release 3.51).
+   Panel 4.08: the UseScrollbar strip is Windows 11's overlay scrollbar — the theme carries the
+   DRAW rects (a thin capsule, no track at rest, full width only while hot) and the scrollbar's
+   colour pair; ScrollbarDrawRects in 4Tab.cpp is the one geometry source for the GDI paint, the
+   D2D paint and the click hit-test. Full paints draw it, dirty passes carry sbOn = 0 and never
+   cross the strip; ScrollbarRepaint sends strip-only passes with it set.
+   Panel 4.06: the UseScrollbar strip joins PaintScene — the D2dTheme carries the track and
+   thumb rects (ScrollbarRects in 4Tab.cpp is the one geometry source for the GDI paint, the
+   D2D paint and the click hit-test); full paints draw it, dirty passes carry sbOn = 0 and
+   never cross the strip.
    3.51: GPU-resident DirectComposition panel is the default whenever UseDirect2D is on
    (DirectCompositionPanel INI key removed). D2D-DC is the automatic fallback. Idle warm
    only brings up the shared D3D/D2D/DComp device chain; per-monitor swapchains are created
@@ -26,244 +35,12 @@ static IDWriteFactory* g_dwrite;
 static void TitleLayoutCacheClear(void);
 
 
-/* One UI-thread staging DIB is reused for every D2D icon cache miss. Previously every miss
-   created/deleted a memory DC and DIB before copying its pixels into an RT bitmap. Icon sizes
-   are stable for a panel session, so keeping one tiny (usually 20–48 px) staging surface removes
-   handle churn and allocator work from the cold-icon path without adding a per-monitor surface. */
-static HDC     g_iconStageDc;
-static HBITMAP g_iconStageDib;
-static HGDIOBJ g_iconStageOld;
-static BYTE*   g_iconStageBits;
-static int     g_iconStagePx;
 
-/* ---- icon LRU (bitmaps tied to their owning RT) ----
-   64 entries covers a typical multi-mon Alt+Tab set; overflow is true LRU, not a hard fail.
-   Each entry holds a GPU bitmap — smaller cache = less VRAM when the panel is closed and the
-   next show warms only the icons still on screen. */
-enum { ICON_CACHE_N = 64, ICON_MAP_N = 128 };
-struct IconEnt { HICON h; int px; ID2D1Bitmap* bmp; void* rt; ULONGLONG stamp; };
-static IconEnt g_icons[ICON_CACHE_N];
-static BYTE    g_iconMap[ICON_MAP_N];   /* slot -> compact cache index + 1; rebuilt after removals */
-static int     g_iconN;
-static ULONGLONG g_iconStamp;
-/* Icon handles are retired by the collector thread, but their D2D bitmaps belong to the UI
-   thread's single-threaded factory/render targets. Queue handle invalidations here and release
-   the COM bitmaps at the start of the next UI render instead of calling Release cross-thread. */
-/* The queue only needs to cover the cache: more than ICON_CACHE_N distinct retirements cannot
-   all be represented by the LRU, so overflow safely becomes one full cache flush. */
-enum { ICON_INVALIDATE_N = ICON_CACHE_N };
-static SRWLOCK g_iconInvalidateLock = SRWLOCK_INIT;
-static HICON g_iconInvalidate[ICON_INVALIDATE_N];
-static unsigned g_iconInvalidateN;
-static BYTE g_iconInvalidateAll;
-static volatile LONG g_iconInvalidatePending; /* lock-free render-path check; queue fields remain SRW-locked */
-
-static void IconStageFree(void)
-{
-    if (g_iconStageDc && g_iconStageOld) SelectObject(g_iconStageDc, g_iconStageOld);
-    if (g_iconStageDib) DeleteObject(g_iconStageDib);
-    if (g_iconStageDc) DeleteDC(g_iconStageDc);
-    g_iconStageDc = nullptr;
-    g_iconStageDib = nullptr;
-    g_iconStageOld = nullptr;
-    g_iconStageBits = nullptr;
-    g_iconStagePx = 0;
-}
-
-static int IconStageEnsure(int px)
-{
-    BITMAPINFO bi = {};
-    HDC dc;
-    HBITMAP dib;
-    HGDIOBJ old;
-    BYTE* bits = nullptr;
-    int cap;
-    if (px < 1 || px > 256) return 0;
-    /* One max-capacity DIB serves both the thumbnail icon and the smaller header icon. The
-       old exact-size cache alternated between those two sizes on every cold tile, recreating
-       a DC+DIB pair twice per window. Grow only; keep the prior stage alive if growth fails. */
-    if (g_iconStageDc && g_iconStageDib && g_iconStageBits && g_iconStagePx >= px) return 1;
-    cap = px > g_iconStagePx ? px : g_iconStagePx;
-    dc = CreateCompatibleDC(NULL);
-    if (!dc) return 0;
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = cap;
-    bi.bmiHeader.biHeight = -cap * 2;                 /* lower half: scratch for icon masks */
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
-    dib = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void**)&bits, NULL, 0);
-    if (!dib || !bits) {
-        if (dib) DeleteObject(dib);
-        DeleteDC(dc);
-        return 0;
-    }
-    old = SelectObject(dc, dib);
-    if (!old || old == HGDI_ERROR) {
-        DeleteObject(dib);
-        DeleteDC(dc);
-        return 0;
-    }
-    IconStageFree();
-    g_iconStageDc = dc;
-    g_iconStageDib = dib;
-    g_iconStageOld = old;
-    g_iconStageBits = bits;
-    g_iconStagePx = cap;
-    return 1;
-}
-
-static unsigned IconHash(HICON h, int px, void* rt)
-{
-    UINT_PTR v = ((UINT_PTR)h >> 4) ^ ((UINT_PTR)rt >> 4);
-    v ^= (UINT_PTR)(unsigned)px * (UINT_PTR)0x9E3779B1u;
-    v ^= v >> 16;
-#if defined(_WIN64)
-    v ^= v >> 32;
-#endif
-    v ^= v >> 7;
-    return (unsigned)v & (ICON_MAP_N - 1);
-}
-
-static void IconMapInsert(int index)
-{
-    unsigned slot = IconHash(g_icons[index].h, g_icons[index].px, g_icons[index].rt);
-    while (g_iconMap[slot]) slot = (slot + 1) & (ICON_MAP_N - 1);
-    g_iconMap[slot] = (BYTE)(index + 1);
-}
-
-static void IconMapRebuild(void)
-{
-    ZeroMemory(g_iconMap, sizeof(g_iconMap));
-    for (int i = 0; i < g_iconN; i++)
-        if (g_icons[i].bmp) IconMapInsert(i);
-}
-
-static int IconCacheFind(HICON h, int px, void* rt)
-{
-    unsigned slot = IconHash(h, px, rt);
-    for (int probe = 0; probe < ICON_MAP_N; probe++) {
-        BYTE item = g_iconMap[slot];
-        if (!item) return -1;
-        int i = (int)item - 1;
-        if (i < g_iconN && g_icons[i].h == h && g_icons[i].px == px &&
-            g_icons[i].rt == rt && g_icons[i].bmp) return i;
-        slot = (slot + 1) & (ICON_MAP_N - 1);
-    }
-    return -1;
-}
-
-static void IconCacheClearEntries(void)
-{
-    for (int i = 0; i < g_iconN; i++) {
-        if (g_icons[i].bmp) g_icons[i].bmp->Release();
-        g_icons[i] = {};
-    }
-    g_iconN = 0;
-    g_iconStamp = 0;
-    ZeroMemory(g_iconMap, sizeof(g_iconMap));
-}
-
-static void IconCacheClear(void)
-{
-    AcquireSRWLockExclusive(&g_iconInvalidateLock);
-    g_iconInvalidateN = 0;
-    g_iconInvalidateAll = 0;
-    InterlockedExchange(&g_iconInvalidatePending, 0);
-    ReleaseSRWLockExclusive(&g_iconInvalidateLock);
-    IconCacheClearEntries();
-}
-
-/* A render target owns its bitmaps. Releasing one monitor must not evict the other monitor's
-   still-live icon set: that used to turn every monitor rebuild into DrawIconEx + DIB + bitmap
-   creation for all windows on the surviving monitor. */
-static void IconCacheClearForRt(void* rt)
-{
-    int i = 0, changed = 0;
-    if (!rt) return;
-    while (i < g_iconN) {
-        if (g_icons[i].rt == rt) {
-            if (g_icons[i].bmp) g_icons[i].bmp->Release();
-            if (i < g_iconN - 1)
-                memmove(&g_icons[i], &g_icons[i + 1], sizeof(IconEnt) * (size_t)(g_iconN - i - 1));
-            g_icons[--g_iconN] = {};
-            changed = 1;
-        } else ++i;
-    }
-    if (changed) IconMapRebuild();
-}
-
-/* HICON handles are borrowed from windows or owned by the window cache. In either case the
-   owner may destroy/replace one while the D2D LRU still holds a bitmap keyed by its numeric
-   handle value; Windows can reuse that value for a different icon. Queue the invalidation:
-   CollectStep may call this while running on the collector thread, but D2D COM objects belong
-   to the UI thread and must only be released there. */
-extern "C" void D2dInvalidateIcon(HICON icon)
-{
-    if (!icon) return;
-    AcquireSRWLockExclusive(&g_iconInvalidateLock);
-    if (!g_iconInvalidateAll) {
-        for (unsigned i = 0; i < g_iconInvalidateN; i++)
-            if (g_iconInvalidate[i] == icon) {
-                ReleaseSRWLockExclusive(&g_iconInvalidateLock);
-                return;
-            }
-        if (g_iconInvalidateN < ICON_INVALIDATE_N)
-            g_iconInvalidate[g_iconInvalidateN++] = icon;
-        else {
-            /* Overflow is still safe: the cache is tiny and bounded, so flush it all on the UI. */
-            g_iconInvalidateN = 0;
-            g_iconInvalidateAll = 1;
-        }
-        InterlockedExchange(&g_iconInvalidatePending, 1);
-    }
-    ReleaseSRWLockExclusive(&g_iconInvalidateLock);
-}
-
-/* Apply a collector's whole retirement batch in one stable compaction. Rebuilding the
-   open-addressed index after every retired HICON made a burst of window closes do many
-   separate cache scans and map rebuilds on the next paint. */
-static void IconCacheInvalidateHandles(const HICON* icons, unsigned n)
-{
-    int i, out = 0, oldN = g_iconN;
-    for (i = 0; i < oldN; i++) {
-        unsigned k;
-        int drop = 0;
-        for (k = 0; k < n; k++)
-            if (g_icons[i].h == icons[k]) { drop = 1; break; }
-        if (drop) {
-            if (g_icons[i].bmp) g_icons[i].bmp->Release();
-            continue;
-        }
-        if (out != i) g_icons[out] = g_icons[i];
-        out++;
-    }
-    if (out != oldN) {
-        for (i = out; i < oldN; i++) g_icons[i] = {};
-        g_iconN = out;
-        IconMapRebuild();
-    }
-}
-
-static void IconCacheDrainInvalidations(void)
-{
-    HICON pending[ICON_INVALIDATE_N];
-    unsigned n;
-    BYTE all;
-    /* Most frames have no retired icons. Avoid taking the producer lock at all in that
-       common case; the queue contents themselves remain protected by the SRW lock. */
-    if (!InterlockedCompareExchange(&g_iconInvalidatePending, 0, 0)) return;
-    AcquireSRWLockExclusive(&g_iconInvalidateLock);
-    n = g_iconInvalidateN;
-    all = g_iconInvalidateAll;
-    if (n) memcpy(pending, g_iconInvalidate, sizeof(HICON) * n);
-    g_iconInvalidateN = 0;
-    g_iconInvalidateAll = 0;
-    InterlockedExchange(&g_iconInvalidatePending, 0);
-    ReleaseSRWLockExclusive(&g_iconInvalidateLock);
-    if (all) { IconCacheClearEntries(); return; }
-    if (n) IconCacheInvalidateHandles(pending, n);
-}
+/* icon pixel layout made by the collector (4Tab.cpp IconPixelsMake): one heap block per
+   window holding a 32 px header icon followed by a 64 px fallback icon, top-down BGRA
+   premultiplied, stride = px * 4. Sizes are fixed, not dpi-scaled: DrawIconEx already
+   picked the best source frame at conversion time, and D2D scales the rest. */
+enum { ICON_PX_SMALL = 32, ICON_PX_BIG = 64 };
 
 static __forceinline D2D1_COLOR_F Rgb(COLORREF c, float a)
 {
@@ -339,7 +116,9 @@ extern "C" int D2dWarm(void)
 struct FrameBrushes {
     ID2D1SolidColorBrush *fillSel, *fillUnsel, *text, *textDim, *ring, *stroke, *close, *thumb, *white;
     ID2D1SolidColorBrush* black;    /* exclusive-fullscreen labelled fallback tile */
+    ID2D1SolidColorBrush *sbThumb, *sbTrack;   /* Build 4.08: the Windows 11 overlay scrollbar */
     COLORREF cSel, cUnsel, cText, cDim, cRing, cStroke, cThumb;
+    COLORREF cSbThumb, cSbTrack;               /* the scrollbar brush pair's cache key */
 };
 
 static void FreeBrushes(FrameBrushes* b)
@@ -355,6 +134,8 @@ static void FreeBrushes(FrameBrushes* b)
     if (b->thumb) b->thumb->Release();
     if (b->white) b->white->Release();
     if (b->black) b->black->Release();
+    if (b->sbThumb) b->sbThumb->Release();
+    if (b->sbTrack) b->sbTrack->Release();
     ZeroMemory(b, sizeof(*b));
 }
 
@@ -363,8 +144,6 @@ extern "C" void D2dShutdown(void)
     TitleLayoutCacheClear();
     /* Callers must D2dGpuPanelShutdown / FmmD2dShutdown first so no device still
        references this factory. */
-    IconCacheClear();
-    IconStageFree();
     if (g_dwrite) { g_dwrite->Release(); g_dwrite = nullptr; }
     if (g_d2d) { g_d2d->Release(); g_d2d = nullptr; }
     g_m.dpi = 0;
@@ -377,11 +156,25 @@ extern "C" void D2dInvalidateFrameBitmap(D2dOverlayState* s)
     s->fsGen = 0; s->fsW = s->fsH = 0;
 }
 
+/* the icon upload cache dies with its RT: bitmaps created by a dead target must not
+   outlive it, and a fresh RT must never serve the old device's bitmaps (Build 4.05) */
+static void IconCacheClear(D2dOverlayState* s)
+{
+    int i;
+    for (i = 0; i < 96; i++) {
+        if (s->iconCache[i].bmp)
+            reinterpret_cast<ID2D1Bitmap*>(s->iconCache[i].bmp)->Release();
+        s->iconCache[i].px = nullptr; s->iconCache[i].ser = 0;
+        s->iconCache[i].bmp = nullptr;
+    }
+    s->iconClock = 0;
+}
+
 extern "C" void D2dReleaseOverlay(D2dOverlayState* s)
 {
     if (!s) return;
-    IconCacheClearForRt(s->rt);
     D2dInvalidateFrameBitmap(s);
+    IconCacheClear(s);
     if (s->brushes) {
         FreeBrushes(reinterpret_cast<FrameBrushes*>(s->brushes));
         HeapFree(GetProcessHeap(), 0, s->brushes);
@@ -478,7 +271,7 @@ static ID2D1DCRenderTarget* EnsureRt(D2dOverlayState* s, HDC hdc, int bw, int bh
             HeapFree(GetProcessHeap(), 0, s->brushes);
             s->brushes = nullptr;
         }
-        IconCacheClearForRt(rt);
+        IconCacheClear(s);
         rt->Release();
         s->rt = nullptr;
         D2dInvalidateFrameBitmap(s);
@@ -512,72 +305,42 @@ static ID2D1DCRenderTarget* EnsureRt(D2dOverlayState* s, HDC hdc, int bw, int bh
     }
 }
 
-static ID2D1Bitmap* BitmapFromIcon(ID2D1RenderTarget* rt, HICON icon, int px)
+/* Build 4.04, revised 4.05: the collector delivers premultiplied BGRA pixels (a
+   [32 px][64 px] block per window); the renderer uploads them straight into an RT bitmap —
+   no DrawIconEx, no staging DIB, no handle-reuse invalidation queue. Uploads are cached
+   per RT keyed by (block pointer, commit serial): a hover move, a selection step or an
+   audio tick reuses the bitmaps instead of re-uploading every icon on every repaint. */
+/* Upload (and cache) one half of a collector pixel block as a D2D bitmap, at its NATIVE
+   size (32 px header icon / 64 px fallback). Keyed by the block pointer + its commit serial
+   (4Tab.cpp bumps the serial on every conversion), so a heap-recycled address can never
+   serve a stale bitmap, and the two halves cache independently. Build 4.05 fixes two 4.04
+   defects on the way: the callers used to pass the DRAW size (m.ic / m.fb) as the bitmap
+   size, which cropped the block's top-left corner instead of scaling it — and at high dpi
+   (draw size > source size) it also read past the end of the block.
+   Cache life: bitmaps belong to the RT that created them; D2dReleaseOverlay drops the whole
+   array together with the RT. */
+static ID2D1Bitmap* BitmapFromPixels(D2dOverlayState* s, ID2D1RenderTarget* rt,
+                                     const void* bits, UINT32 ser, UINT32 size)
 {
-    if (!rt || !icon || px < 1 || px > 256) return nullptr;
-    /* The cache key includes the owning render target; the compact hash index avoids a
-       linear scan of the whole LRU for each of the two icons drawn per tile. */
-    {
-        int i = IconCacheFind(icon, px, rt);
-        if (i >= 0) {
-            g_icons[i].stamp = ++g_iconStamp;
-            return g_icons[i].bmp;
-        }
-    }
-    /* Grow-only staging keeps both thumbnail and header icon sizes in one reusable DIB. */
-    if (!IconStageEnsure(px)) return nullptr;
-
-    const SIZE_T stride = (SIZE_T)g_iconStagePx * 4;
-    /* Top px rows are contiguous in the staging DIB (stride = stage width). */
-    memset(g_iconStageBits, 0, (SIZE_T)px * stride);
-    if (!DrawIconEx(g_iconStageDc, 0, 0, icon, px, px, 0, nullptr, DI_NORMAL)) return nullptr;
-    /* DIBSection bits are read directly by D2D; flush the GDI writes before the CPU copy. */
-    GdiFlush();
-
-    /* A mask-only (no alpha channel) icon leaves every alpha byte at 0, which premultiplied
-       D2D would show as invisible: rebuild the alpha from the AND mask. Early-out as soon
-       as any non-zero alpha is seen (the common case for modern icons). */
-    DWORD alpha = 0;
-    for (int y = 0; y < px && !(alpha & 0xFF000000u); y++) {
-        const DWORD* row = reinterpret_cast<const DWORD*>(g_iconStageBits + (SIZE_T)y * stride);
-        for (int x = 0; x < px; x++) {
-            alpha |= row[x];
-            if (alpha & 0xFF000000u) break;
-        }
-    }
-    if (!(alpha & 0xFF000000u)) {
-        memset(g_iconStageBits + (SIZE_T)g_iconStagePx * stride, 0, (SIZE_T)px * stride);
-        if (!DrawIconEx(g_iconStageDc, 0, g_iconStagePx, icon, px, px, 0, nullptr, DI_MASK)) return nullptr;
-        GdiFlush();
-        for (int y = 0; y < px; y++) {
-            DWORD* row = reinterpret_cast<DWORD*>(g_iconStageBits + (SIZE_T)y * stride);
-            const DWORD* mask = reinterpret_cast<const DWORD*>(g_iconStageBits + (SIZE_T)(y + g_iconStagePx) * stride);
-            for (int x = 0; x < px; x++)
-                row[x] = (mask[x] & 0x00FFFFFFu) ? 0 : (row[x] | 0xFF000000u);
-        }
-    }
-
     ID2D1Bitmap* bmp = nullptr;
     D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-    HRESULT hr = rt->CreateBitmap(D2D1::SizeU((UINT32)px, (UINT32)px),
-                                  g_iconStageBits, (UINT32)(g_iconStagePx * 4), bp, &bmp);
-    if (FAILED(hr) || !bmp) { if (bmp) bmp->Release(); return nullptr; }
-
-    if (g_iconN >= ICON_CACHE_N) {
-        int victim = 0;
-        for (int i = 1; i < g_iconN; i++)
-            if (g_icons[i].stamp < g_icons[victim].stamp) victim = i;
-        if (g_icons[victim].bmp) g_icons[victim].bmp->Release();
-        if (victim < g_iconN - 1)
-            memmove(&g_icons[victim], &g_icons[victim + 1], sizeof(IconEnt) * (size_t)(g_iconN - victim - 1));
-        g_icons[g_iconN - 1] = { icon, px, bmp, rt, ++g_iconStamp };
-        IconMapRebuild();
-    } else {
-        g_icons[g_iconN] = { icon, px, bmp, rt, ++g_iconStamp };
-        IconMapInsert(g_iconN);
-        g_iconN++;
-    }
+    int i, slot = -1;
+    if (!s || !rt || !bits || size < 1 || size > 256) return nullptr;
+    for (i = 0; i < 96; i++)
+        if (s->iconCache[i].px == bits && s->iconCache[i].ser == ser)
+            return reinterpret_cast<ID2D1Bitmap*>(s->iconCache[i].bmp);
+    if (FAILED(rt->CreateBitmap(D2D1::SizeU(size, size), bits, size * 4u, bp, &bmp)))
+        return nullptr;
+    for (i = 0; i < 96 && slot < 0; i++)                 /* prefer a stale entry of this block */
+        if (s->iconCache[i].px == bits) slot = i;
+    for (i = 0; i < 96 && slot < 0; i++)                 /* else a free slot */
+        if (!s->iconCache[i].bmp) slot = i;
+    if (slot < 0) slot = (int)(s->iconClock++ % 96u);    /* full: the clock's victim */
+    if (s->iconCache[slot].bmp)                          /* whatever leaves the slot is released */
+        reinterpret_cast<ID2D1Bitmap*>(s->iconCache[slot].bmp)->Release();
+    s->iconCache[slot].px = bits; s->iconCache[slot].ser = ser;
+    s->iconCache[slot].bmp = bmp;
     return bmp;
 }
 
@@ -586,7 +349,8 @@ static FrameBrushes* EnsureBrushes(D2dOverlayState* s, ID2D1RenderTarget* rt, co
     FrameBrushes* b = reinterpret_cast<FrameBrushes*>(s->brushes);
     if (b && b->cSel == th->tileSel && b->cUnsel == th->tileUnsel &&
         b->cText == th->text && b->cDim == th->textDim &&
-        b->cRing == th->ring && b->cStroke == th->stroke && b->cThumb == th->thumbStroke)
+        b->cRing == th->ring && b->cStroke == th->stroke && b->cThumb == th->thumbStroke &&
+        b->cSbThumb == th->sbThumbC && b->cSbTrack == th->sbTrackC)
         return b;
 
     if (b) {
@@ -612,9 +376,12 @@ static FrameBrushes* EnsureBrushes(D2dOverlayState* s, ID2D1RenderTarget* rt, co
     if (!mk(th->thumbStroke, 1.f, &b->thumb)) return nullptr;
     if (!mk(RGB(255, 255, 255), 1.f, &b->white)) return nullptr;
     if (!mk(RGB(0, 0, 0), 1.f, &b->black)) return nullptr;
+    if (!mk(th->sbThumbC, 1.f, &b->sbThumb)) return nullptr;   /* Build 4.08: pre-blended solids, */
+    if (!mk(th->sbTrackC, 1.f, &b->sbTrack)) return nullptr;   /* exactly the GDI pair's colours */
     b->cSel = th->tileSel; b->cUnsel = th->tileUnsel;
     b->cText = th->text; b->cDim = th->textDim;
     b->cRing = th->ring; b->cStroke = th->stroke; b->cThumb = th->thumbStroke;
+    b->cSbThumb = th->sbThumbC; b->cSbTrack = th->sbTrackC;
     return b;
 }
 
@@ -753,8 +520,8 @@ static void PaintTile(ID2D1RenderTarget* rt, D2dOverlayState* s, const D2dTileDe
                 rt->DrawBitmap(fsb, brc, 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
             } else {
                 if (td->fsBits || td->fsLabel[0]) rt->FillRectangle(brc, br->black);
-                if (td->icon) {
-                    if (ID2D1Bitmap* ib = BitmapFromIcon(rt, td->icon, m.fb)) {
+                if (td->iconPxF) {
+                    if (ID2D1Bitmap* ib = BitmapFromPixels(s, rt, td->iconPxF, td->iconSer, ICON_PX_BIG)) {
                         float x = (brc.left + brc.right - m.fb) * 0.5f;
                         float y = (brc.top + brc.bottom - m.fb) * 0.5f;
                         rt->DrawBitmap(ib, D2D1::RectF(x, y, x + m.fb, y + m.fb), 1.f,
@@ -779,6 +546,25 @@ static void PaintTile(ID2D1RenderTarget* rt, D2dOverlayState* s, const D2dTileDe
         }
     }
 
+    if (td->audio && s->tfGlyph) {
+        /* Speaker badge left of the close box (Win11 puts the audio glyph there too); the
+           title rect already shrank by the same width in 4Tab.cpp's D2dFillTiles caller.
+           Build 4.05: the badge is the mute toggle — muted tiles draw the MDL2 mute glyph
+           or strike through the note fallback, exactly like the GDI paint. */
+        RECT ar;
+        AudioBadgeRect(&t, m.hdr, m.numW, &ar);
+        WCHAR aglyph[2] = { (WCHAR)(s->glyphMdl ? (td->audioMuted ? 0xE74F : 0xE768) : 0x266A), 0 };
+        rt->DrawText(aglyph, 1, reinterpret_cast<IDWriteTextFormat*>(s->tfGlyph),
+                     D2D1::RectF((float)ar.left, (float)ar.top, (float)ar.right, (float)ar.bottom),
+                     br->textDim);
+        if (td->audioMuted && !s->glyphMdl)               /* pre-Win10: strike the note */
+            rt->DrawLine(D2D1::Point2F((float)ar.left + (ar.right - ar.left) * 0.25f,
+                                       (float)ar.bottom - 2.f),
+                         D2D1::Point2F((float)ar.right - (ar.right - ar.left) * 0.25f,
+                                       (float)ar.top + 2.f),
+                         br->textDim, 1.f);
+    }
+
     {
         float xl = (float)(t.right - m.hdr), xt = (float)t.top;
         float xr = (float)t.right, xb = (float)(t.top + m.hdr);
@@ -793,8 +579,8 @@ static void PaintTile(ID2D1RenderTarget* rt, D2dOverlayState* s, const D2dTileDe
         }
     }
 
-    if (td->icon) {
-        if (ID2D1Bitmap* sm = BitmapFromIcon(rt, td->icon, m.ic)) {
+    if (td->iconPxS) {
+        if (ID2D1Bitmap* sm = BitmapFromPixels(s, rt, td->iconPxS, td->iconSer, ICON_PX_SMALL)) {
             float x = (float)(t.left + m.iconX);
             float y = (float)(t.top + (m.hdr - m.ic) / 2);
             rt->DrawBitmap(sm, D2D1::RectF(x, y, x + m.ic, y + m.ic), 1.f,
@@ -807,6 +593,10 @@ static void PaintTile(ID2D1RenderTarget* rt, D2dOverlayState* s, const D2dTileDe
         float titleR = (float)(t.right - m.hdr);
         float top = (float)t.top, bot = (float)(t.top + m.hdr);
 
+        if (td->audio) {
+            /* the speaker badge hugs the close box: everything textual shifts left of it */
+            titleR -= (float)(m.numW + m.numGap);
+        }
         if (td->tileIdx >= 0 && td->tileIdx < 10 && s->tfSmall) {
             WCHAR num[2] = { (WCHAR)(td->tileIdx < 9 ? L'1' + td->tileIdx : L'0'), 0 };
             float nrL = titleR - (float)m.numW;
@@ -882,10 +672,12 @@ static int BuildDirtyPasses(int bw, int bh, const RECT* dirty, int nDirty, RECT 
 }
 
 /* One scene painter for both backends. clip == NULL draws everything (and the empty-state
-   message); otherwise only what touches clip is redrawn. */
+   message); otherwise only what touches clip is redrawn. th carries the Build 4.06
+   scrollbar strip (sbOn zeroed by FillD2dTheme on every path without an Overlay). */
 static void PaintScene(D2dOverlayState* s, ID2D1RenderTarget* rt, FrameBrushes* br, int bw, int bh,
                        const D2dTileDesc* tiles, int nTiles,
-                       const WCHAR* searchLabel, const WCHAR* emptyMsg, const RECT* clip)
+                       const WCHAR* searchLabel, const WCHAR* emptyMsg, const RECT* clip,
+                       const D2dTheme* th)
 {
     auto* tf = reinterpret_cast<IDWriteTextFormat*>(s->tfSearch);
     const bool search = tf && searchLabel && searchLabel[0];
@@ -897,6 +689,26 @@ static void PaintScene(D2dOverlayState* s, ID2D1RenderTarget* rt, FrameBrushes* 
                 continue;
         }
         PaintTile(rt, s, &tiles[i], br);
+    }
+    /* Build 4.08: the UseScrollbar strip, Windows 11 style — a thin capsule, no track at rest,
+       both drawn only when the theme carries them (full paints set sbOn; a dirty pass's theme
+       has it zeroed and never crosses the strip; ScrollbarRepaint sends a strip-only pass). */
+    if (th && th->sbOn) {
+        D2D1_ROUNDED_RECT rr;
+        if (th->sbHot && th->sbTrack.right > th->sbTrack.left) {
+            const float r = (float)(th->sbTrack.right - th->sbTrack.left) / 2;
+            rr.radiusX = rr.radiusY = r;
+            rr.rect = D2D1::RectF((float)th->sbTrack.left, (float)th->sbTrack.top,
+                                  (float)th->sbTrack.right, (float)th->sbTrack.bottom);
+            rt->FillRoundedRectangle(&rr, br->sbTrack);
+        }
+        if (th->sbThumb.right > th->sbThumb.left) {
+            const float r = (float)(th->sbThumb.right - th->sbThumb.left) / 2;
+            rr.radiusX = rr.radiusY = r;
+            rr.rect = D2D1::RectF((float)th->sbThumb.left, (float)th->sbThumb.top,
+                                  (float)th->sbThumb.right, (float)th->sbThumb.bottom);
+            rt->FillRoundedRectangle(&rr, br->sbThumb);
+        }
     }
     if (search && (!clip || (clip->top < g_m.strip && clip->bottom > 0))) {
         rt->DrawText(searchLabel, (UINT32)wcslen(searchLabel), tf,
@@ -934,7 +746,6 @@ static int RenderCore(D2dOverlayState* s, HDC hdc, int bw, int bh, int dpi,
         if (!passCount) return 1;
     }
 
-    IconCacheDrainInvalidations();
     if (!D2dWarm() || !EnsureFonts(s, dpi)) return 0;
     MetricsEnsure(dpi);
     rt = EnsureRt(s, hdc, bw, bh);
@@ -956,7 +767,7 @@ static int RenderCore(D2dOverlayState* s, HDC hdc, int bw, int bh, int dpi,
         rt->SetTransform(clip ? D2D1::Matrix3x2F::Translation((float)-clip->left, (float)-clip->top)
                               : D2D1::Matrix3x2F::Identity());
         rt->Clear(D2D1::ColorF(1.f, 0.f, 1.f, 1.f));
-        PaintScene(s, rt, br, bw, bh, tiles, nTiles, searchLabel, emptyMsg, clip);
+        PaintScene(s, rt, br, bw, bh, tiles, nTiles, searchLabel, emptyMsg, clip, th);
         ok = SUCCEEDED(rt->EndDraw());
     }
     if (!ok) D2dReleaseOverlay(s);
@@ -997,7 +808,13 @@ static D2dOverlayState      g_gpuPaint;   /* shared device context, fonts, brush
 static UINT64               g_gpuPanelBytes;
 static UINT                 g_gpuFailureStage;
 static HRESULT              g_gpuFailureHr;
-enum { GPU_PANEL_MAX_BYTES = 64 * 1024 * 1024 };
+/* Build 4.08: the composed buffers' aggregate budget rises 64 → 256 MiB. The old cap could not
+   even hold two 4K monitors (each flip-sequential chain costs width×height×4 B×2 ≈ 66 MB), so
+   a perfectly healthy multi-monitor session silently failed D2D_GPU_FAIL_MEMORY and fell back
+   to the CPU-side renderer — exactly the "4Tab feels slower than it should" this renderer is
+   here to prevent. The budget still guards against runaway allocations; every idle surface is
+   handed back by the watchdog (PanelGpuAge) after 15 s. */
+enum { GPU_PANEL_MAX_BYTES = 256 * 1024 * 1024 };
 
 /* FMM composition stack — may AddRef the panel's devices when already warm. */
 static ID3D11Device*        g_fmmD3d;
@@ -1204,36 +1021,6 @@ extern "C" int D2dGpuPanelWarm(void)
    message-free (DrawIconEx never sends a message), no render target, no present. The LRU
    keys include the owning context, and this warms g_gpuPaint.rt — the same context every
    panel paint uses — so the show's PaintTile lookups hit. */
-extern "C" int D2dGpuPanelPrefetchIcons(const HICON* icons, int n, int pxSmall, int pxFallback)
-{
-    ID2D1DeviceContext* ctx;
-    int i;
-    if (!icons || n < 1 || pxSmall < 1 || pxSmall > 256 || pxFallback < 1 || pxFallback > 256) return 0;
-    if (!GpuPanelDeviceEnsure()) return 0;
-    ctx = reinterpret_cast<ID2D1DeviceContext*>(g_gpuPaint.rt);
-    if (!ctx) {
-        /* Same lazy create as GpuPanelEnsureBitmap, minus the swapchain dependency: the
-           context and its bitmap resources are device objects, valid with no target bound.
-           GpuPanelEnsureBitmap later finds this context and reuses it as-is. */
-        HRESULT hr = g_gpuD2d->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &ctx);
-        if (FAILED(hr) || !ctx) return 0;
-        g_gpuPaint.rt = ctx;
-        ctx->SetDpi(96.f, 96.f);
-        ctx->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        /* Grayscale: composition surfaces have no opaque backdrop for ClearType. */
-        ctx->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-    }
-    IconCacheDrainInvalidations();
-    /* A miss here is the full DrawIconEx + CreateBitmap conversion; a hit is one hash probe.
-       Both panel sizes per icon: the header icon and the no-thumbnail centred fallback. */
-    for (i = 0; i < n; i++) {
-        if (!icons[i]) continue;
-        BitmapFromIcon(ctx, icons[i], pxSmall);
-        BitmapFromIcon(ctx, icons[i], pxFallback);
-    }
-    return 1;
-}
-
 static int GpuPanelCreateSwapChain(D2dGpuPanelState* s, HWND hwnd, int w, int h)
 {
     DXGI_SWAP_CHAIN_DESC1 d = {};
@@ -1260,7 +1047,8 @@ static int GpuPanelCreateSwapChain(D2dGpuPanelState* s, HWND hwnd, int w, int h)
     hr = g_gpuDcomp->CreateVisual(&visual);
     if (FAILED(hr) || !visual) {
         D2dGpuPanelSetFailure(D2D_GPU_FAIL_DCOMP_VISUAL, FAILED(hr) ? hr : E_POINTER);
-        if (visual) visual->Release(); target->Release(); chain->Release(); return 0;
+        if (visual) visual->Release();
+        target->Release(); chain->Release(); return 0;
     }
     hr = visual->SetContent(chain);
     if (FAILED(hr)) D2dGpuPanelSetFailure(D2D_GPU_FAIL_DCOMP_ATTACH, hr);
@@ -1361,7 +1149,6 @@ extern "C" int D2dGpuPanelRender(D2dGpuPanelState* s, HWND hwnd, int bw, int bh,
 
     if (!GpuPanelEnsureBitmap(s)) return 0;
     ctx = reinterpret_cast<ID2D1DeviceContext*>(g_gpuPaint.rt);
-    IconCacheDrainInvalidations();
     if (!EnsureFonts(&g_gpuPaint, dpi)) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_FONTS, E_FAIL); return 0; }
     MetricsEnsure(dpi);
     br = EnsureBrushes(&g_gpuPaint, ctx, th);
@@ -1370,7 +1157,7 @@ extern "C" int D2dGpuPanelRender(D2dGpuPanelState* s, HWND hwnd, int bw, int bh,
     ctx->SetTarget(reinterpret_cast<ID2D1Bitmap1*>(s->bitmap));
     ctx->BeginDraw();
     ctx->Clear(D2D1::ColorF(0.f, 0.f, 0.f, 0.f));
-    PaintScene(&g_gpuPaint, ctx, br, bw, bh, tiles, nTiles, searchLabel, emptyMsg, nullptr);
+    PaintScene(&g_gpuPaint, ctx, br, bw, bh, tiles, nTiles, searchLabel, emptyMsg, nullptr, th);
     hr = ctx->EndDraw();
     ctx->SetTarget(NULL);
     if (FAILED(hr)) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_DRAW, hr); return 0; }
@@ -1389,7 +1176,6 @@ extern "C" int D2dGpuPanelRenderDirty(D2dGpuPanelState* s, HWND hwnd, int bw, in
                                       const WCHAR* searchLabel, const WCHAR* emptyMsg,
                                       const RECT* dirty, int nDirty)
 {
-    UINT64 need;
     HRESULT hr;
     ID2D1DeviceContext* ctx;
     FrameBrushes* br;
@@ -1408,7 +1194,6 @@ extern "C" int D2dGpuPanelRenderDirty(D2dGpuPanelState* s, HWND hwnd, int bw, in
     if (passCount <= 0)
         return D2dGpuPanelRender(s, hwnd, bw, bh, dpi, th, tiles, nTiles, searchLabel, emptyMsg);
 
-    need = (UINT64)(UINT)bw * (UINT64)(UINT)bh * 8u;
     if (!GpuPanelDeviceEnsure()) return 0;
     if (s->swapChain && s->hwnd != hwnd) D2dGpuPanelFree(s);
     if (!s->swapChain || s->width != (UINT)bw || s->height != (UINT)bh) {
@@ -1417,7 +1202,6 @@ extern "C" int D2dGpuPanelRenderDirty(D2dGpuPanelState* s, HWND hwnd, int bw, in
     }
     if (!GpuPanelEnsureBitmap(s)) return 0;
     ctx = reinterpret_cast<ID2D1DeviceContext*>(g_gpuPaint.rt);
-    IconCacheDrainInvalidations();
     if (!EnsureFonts(&g_gpuPaint, dpi)) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_FONTS, E_FAIL); return 0; }
     MetricsEnsure(dpi);
     br = EnsureBrushes(&g_gpuPaint, ctx, th);
@@ -1430,7 +1214,7 @@ extern "C" int D2dGpuPanelRenderDirty(D2dGpuPanelState* s, HWND hwnd, int bw, in
                                        (float)passes[i].right, (float)passes[i].bottom);
         ctx->PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_ALIASED);
         ctx->Clear(D2D1::ColorF(0.f, 0.f, 0.f, 0.f));
-        PaintScene(&g_gpuPaint, ctx, br, bw, bh, tiles, nTiles, searchLabel, emptyMsg, &passes[i]);
+        PaintScene(&g_gpuPaint, ctx, br, bw, bh, tiles, nTiles, searchLabel, emptyMsg, &passes[i], th);
         ctx->PopAxisAlignedClip();
         presentRects[i] = passes[i];
     }
@@ -1461,12 +1245,6 @@ extern "C" void D2dGpuPanelDeferUntilVisible(D2dGpuPanelState* s)
     /* LayoutOverlay can paint while a newly created host is still cloaked. Force one more
        present after reveal even when Present1 returned S_OK for the hidden HWND. */
     if (s && s->swapChain) s->pending = 1;
-}
-
-extern "C" UINT D2dGpuPanelMemoryMiB(void)
-{
-    UINT64 mib = g_gpuPanelBytes / (1024u * 1024u);
-    return mib > 0xFFFFFFFFu ? 0xFFFFFFFFu : (UINT)mib;
 }
 
 extern "C" void D2dGpuPanelFree(D2dGpuPanelState* s)

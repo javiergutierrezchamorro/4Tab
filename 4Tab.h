@@ -1,4 +1,4 @@
-﻿/* 4Tab.h — Build 4.03 (C++23) */
+﻿/* 4Tab.h — Build 4.06 (C++23) */
 #ifndef _4TAB_H_
 #define _4TAB_H_
 
@@ -25,7 +25,7 @@
 #include "resource.h"
 
 #define APP_NAME        L"4Tab"
-#define APP_VERSION     L"4.03"
+#define APP_VERSION     L"4.11"
 #define APP_AUTHOR      L"Javier Gutierrez Chamorro"
 #define APP_YEAR        L"2026"
 #define APP_CLASS       L"4TabMsgWnd"
@@ -38,6 +38,7 @@
 #undef MAX_MONITORS                     /* ddeml.h owns the same name (= 4): ours must win */
 #define MAX_MONITORS    16
 #define MAX_TITLE       256
+#define AUD_SESS_PER_WIN 8                /* Build 4.07: session pids a single window can carry */
 #define MAX_SEARCH      128
 #define MAX_TR          256
 #define MAX_LANGS       32
@@ -46,7 +47,7 @@
    4TabD2D.h, the shared Win11 geometry header used by the GDI panel renderer */
 
 #define WM_APP_TRAY     (WM_APP + 1)
-#define WM_APP_HOTKEY   (WM_APP + 2)   /* wParam: direction (0 next, 1 prev, 2 down, 3 up); lParam: chord owner (0 Alt+Tab, 1 tray open, 2 Ctrl+Alt+Tab sticky, 3 Win+Tab sticky) */
+#define WM_APP_HOTKEY   (WM_APP + 2)   /* wParam: direction (0 next, 1 prev, 2 down, 3 up, 4 page up, 5 page down, 6 first, 7 last); lParam: chord owner (0 Alt+Tab, 1 tray open, 2 Ctrl+Alt+Tab sticky, 3 Win+Tab sticky) */
 #define WM_APP_WARM     (WM_APP + 3)   /* startup: build the theme, overlay windows and fonts while idle */
 #define WM_APP_HIDE     (WM_APP + 4)   /* wParam: 1 = switch to the selection */
 #define WM_APP_SEARCH   (WM_APP + 5)   /* wParam: character, or VK_BACK */
@@ -58,6 +59,10 @@
 #define WM_APP_RECONCILE (WM_APP + 11) /* a watched session window died or retitled: reconcile the visible session */
 #define WM_APP_RENDERERFALLBACK (WM_APP + 12) /* GPU panel failed: rebuild every visible monitor on D2D-DC/GDI */
 #define WM_APP_PREPAINT (WM_APP + 13)  /* coalesced: the collector's burst updated fields while hidden — refresh the pre-painted frame */
+#define WM_APP_REFRESH  (WM_APP + 14)  /* Build 4.05: F5 — force a full interface repaint; deliberately in no menu */
+#define WM_APP_DRAGUP   (WM_APP + 15)  /* Build 4.10: the LL mouse hook saw the drag's physical release
+                                          (wParam/lParam: packed UINT screen x/y) — the drop runs from the
+                                          pump even when a layered host never delivers the captured mouse */
 #define WM_APP_PREFS    (WM_APP + 20)  /* deferred from the tray menu: Settings dialog */
 #define WM_APP_ABOUT    (WM_APP + 21)  /* deferred from the tray menu: About dialog */
 #define WM_APP_FORCEFG  (WM_APP + 40) /* activate a tray dialog after it is shown (optional) */
@@ -67,6 +72,7 @@
 #define ACT_MAX         3
 #define ACT_ENDTASK     4
 #define ACT_MOVE_MON    5   /* move the window onto the panel's monitor (all-windows mode) */
+#define ACT_MUTE        6   /* Build 4.05: toggle every audio session of the window (badge click, F8, menu) */
 
 /* The defaults ride the struct as C++23 default member initializers: LoadSettings() overrides
    them from the INI, and the old 17-field positional aggregate at the definition of g_cfg —
@@ -75,16 +81,19 @@
    typedef name, while the same initializers are fine once it has a tag. */
 typedef struct Settings {
     int   showOnAllMonitors = 0;
-    int   activeIsCursor = 1;
-    int   onlyOnThisMonitor = 1;
+    int   activeIsCursor = 0;  /* Build 4.07: the panel answers to the foreground window's monitor,
+                                  like the native Windows 11 Alt+Tab (1 = the cursor's monitor) */
+    int   onlyOnThisMonitor = 0; /* Build 4.07: the one panel lists every window, like Windows 11;
+                                  1 = each monitor shows only its own windows */
     int   startWithWindows = 0;
     int   paused = 0;
-    int   background = 0;   /* 0 see-through, 1 blurred (acrylic), 2 solid */
+    int   background = 1;   /* Build 4.07: 1 blurred (acrylic) = the Windows 11 backdrop; 0 see-through, 2 solid */
     int   colours = 0;      /* 0 follow Windows, 1 dark, 2 light */
     int   updates = 1;      /* check GitHub for a newer build in the background */
-    int   findMouse = 0;    /* Find My Mouse: double left-Ctrl spotlight (off by default) */
-    int   selectOnHover = 1;/* select the tile under the pointer (Windows 11 behaviour, on by default) */
-    int   replaceWinTab = 1;/* intercept Win+Tab and show 4Tab instead of Task View (on by default) */
+    int   findMouse = 0;    /* Find My Mouse: double-Ctrl (either side) spotlight (off by default) */
+    int   selectOnHover = 0;/* Build 4.08: OFF like Windows 11 — hovering only moves the close-button
+                               highlight, it never moves the selection ring (1 = the old 4Tab hover-select) */
+    int   replaceWinTab = 0;/* Build 4.07: Win+Tab keeps the Windows 11 Task View; 1 shows 4Tab instead */
     int   fullFrames = 0;   /* opt-in: keep one small in-memory frame of a fullscreen-mode foreground
                                so its tile can show a real preview (off by default; memory only) */
     int   findShake = 1;    /* Find My Mouse also fires on a mouse shake, PowerToys' other activation
@@ -94,6 +103,9 @@ typedef struct Settings {
     int   panelAnchor = 0;  /* 0 centre the panel in the work area (default), 1 pin it to the edge
                                opposite the taskbar */
     int   fmmD2D = 1;       /* Direct2D (GPU DComp panel + FMM) is the default; GDI is emergency fallback only */
+    int   useScrollbar = 1; /* Build 4.07: 1 keep every tile at the Windows 11 size and scroll the list
+                               vertically (a real scrollbar, Windows 11 style); 0 shrink the tiles to
+                               fit (classic 4Tab) */
     WCHAR lang[16] = L"";
 } Settings;
 
@@ -117,8 +129,6 @@ typedef struct {
     BYTE   fsClass;                   /* 0 windowed, 1 covers a monitor (borderless: thumbnail ok),
                                          2 covers a monitor whose mode changed (exclusive: thumbnail
                                          would be black — frame cache or fallback tile) */
-    HTHUMBNAIL thumbs[MAX_MONITORS];  /* one DWM thumbnail per overlay slot */
-    RECT   thumbRc[MAX_MONITORS];     /* destination last given to each thumbnail: unchanged = no DWM call */
     GUID   vdId;                      /* virtual desktop the window sits on (shell, collector thread) */
     BYTE   vdCur;                     /* 0 unknown, 1 on the current desktop, 2 on another one */
     BYTE   vdOk;                      /* vdId is valid (the shell answered GetWindowDesktopId) */
@@ -128,6 +138,32 @@ typedef struct {
     int    srcW, srcH;                /* last DwmQueryThumbnailSourceSize answer */
     int    srcRcW, srcRcH;            /* the window rect the answer was taken under */
     BYTE   srcOk;                     /* srcW/srcH are valid */
+    /* Build 4.04: the DWM thumbnails left WinInfo — they live in a shared pool sized by the
+       REAL overlay count (s_thumbs/s_thumbRc, indexed WinThumbs(wi)[slot]) instead of sixteen
+       HTHUMBNAIL+RECT pairs per window, most of which no session ever uses. */
+    void*  iconPx;                    /* premultiplied BGRA icon pixels made ONCE by the collector
+                                         ([32 px small][64 px fallback] in one heap block); the D2D
+                                         painters upload from here with no HICON conversion. NULL =
+                                         not converted yet (the collector's ensure pass fills it);
+                                         the GDI painter keeps drawing the HICON directly. */
+    DWORD  iconSer;                   /* Build 4.05: bumped on every conversion commit — the D2D
+                                         upload cache keys on (pointer, serial), so a heap-recycled
+                                         address can never serve a stale bitmap */
+    BYTE   audio;                     /* an audio session of this process is peaking (collector's
+                                         WASAPI meter; 750 ms silence hold against flicker) */
+    BYTE   audioMuted;                /* Build 4.05: every audio session of this process is muted
+                                         (ISimpleAudioVolume, folded like the peak); a muted window
+                                         keeps its badge so the click that unmutes it stays put */
+    /* Build 4.07: audio attribution. A WASAPI session does not always belong to the window's
+       process: Chromium (Chrome/Opera/Edge) plays in a child "Audio Service" process, and
+       packaged apps (the Windows 11 Media Player among them) own no top-level window —
+       ApplicationFrameHost.exe does. audSess lists the session pids credited to THIS window
+       on the last tick (the mute toggle sends exactly these), aumid caches the window's
+       AppUserModelID once for the packaged-app match. */
+    DWORD  audSess[AUD_SESS_PER_WIN]; /* session pids attributed to this window */
+    BYTE   audNSess;                  /* 0..AUD_SESS_PER_WIN */
+    WCHAR  aumid[130];                /* window AUMID cache; empty = not fetched / not packaged
+                                         (130 = APPLICATION_USER_MODEL_ID_MAX_LENGTH) */
 } WinInfo;
 
 /* useful identity is more than HWND: Windows reuses HWND values, so the process id rides along */

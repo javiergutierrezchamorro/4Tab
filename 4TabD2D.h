@@ -1,4 +1,4 @@
-﻿/* 4TabD2D.h — Build 4.03 — Direct2D is the default panel renderer (GPU-resident DComp, D2D-DC fallback)
+﻿/* 4TabD2D.h — Build 4.06 — Direct2D is the default panel renderer (GPU-resident DComp, D2D-DC fallback)
    plus the Find My Mouse DirectComposition spotlight. GDI is emergency fallback only. */
 #ifndef _4TAB_D2D_H_
 #define _4TAB_D2D_H_
@@ -30,6 +30,32 @@
 #define EMPTY_H_D       80
 #define PANEL_MAX_W_PCT 84
 #define PANEL_MAX_H_PCT 74
+/* Build 4.06: the UseScrollbar mode keeps every tile at the full Win11 size (TILE_W_D above)
+   and scrolls the list vertically. SB_MAX_COLS is the column cap Windows 11's own grid uses;
+   the strip rides SB_GAP_D right of the tile field — a tile's selection-ring inflation
+   (RING_GAP+RING_DARK+RING_W+3 = 12 dp) never reaches it — SB_W_D is its width and the
+   thumb is never shorter than SB_THUMB_MIN_D. */
+#define SB_MAX_COLS     4
+#define SB_GAP_D        14
+#define SB_W_D          8
+#define SB_THUMB_MIN_D  24
+/* Build 4.08: Windows 11 draws its overlay scrollbar as a thin capsule at rest that
+   widens to the strip's full width only while the pointer is on it or a drag is in flight.
+   Build 4.09: the at-rest capsule thins to 3 dp and hugs the strip's right edge (2 dp from
+   the panel's edge, measured on the native capture) — it widens leftward, never rightward. */
+#define SB_THUMB_REST_D 3
+
+/* Build 4.05: THE audio badge rect in a tile header — hugging the close box, spanning the
+   header band. The GDI paint, the Direct2D paint and the click hit-test (AudioBadgeHit in
+   4Tab.cpp) all derive it from here so the three can never drift: both renderers scale
+   their metrics with the same Sc() macro, so one client-coordinate rect serves both. */
+static __inline void AudioBadgeRect(const RECT* t, int hdr, int numW, RECT* ar)
+{
+    ar->right  = t->right - hdr;
+    ar->left   = ar->right - numW;
+    ar->top    = t->top;
+    ar->bottom = t->top + hdr;
+}
 
 #ifdef __cplusplus
 extern "C" {
@@ -37,13 +63,37 @@ extern "C" {
 
 typedef struct D2dTheme {
     COLORREF panel, tileSel, tileUnsel, stroke, text, textDim, ring, thumbStroke;
+    /* Build 4.08: the Windows 11 overlay-scrollbar colours (pre-blended solids so the GDI and
+       the Direct2D paint match exactly) plus the hot flag — the strip widens while the pointer
+       hovers it or a thumb drag is in flight. */
+    COLORREF sbThumbC, sbTrackC;
+    /* Build 4.06: the UseScrollbar strip, in panel coordinates — the renderers draw it only
+       when sbOn is set (full paints; a dirty pass never crosses the strip, because the
+       tiles' ring inflation stops SB_GAP_D short of it). FillD2dTheme zeroes it, so every
+       caller without an Overlay (warm-up, dirty passes) renders exactly as before.
+       Build 4.08: these are the DRAW rects (ScrollbarDrawRects), not the hit geometry —
+       sbTrack is empty while the strip is at rest and the thumb is the thin capsule. */
+    RECT sbTrack, sbThumb;
+    BYTE sbOn, sbHot;
 } D2dTheme;
 
 typedef struct D2dTileDesc {
     RECT  tr;
     const WCHAR* title;       /* borrowed from the window cache, valid under g_csWin */
-    HICON icon;
+    const void* iconPxS;      /* Build 4.04: premultiplied BGRA pixels made by the collector
+                                 (32 px header block), replacing the old HICON + conversion
+                                 LRU: the renderer uploads directly, no DrawIconEx and no
+                                 HICON invalidation queue (uploads cache in D2dOverlayState,
+                                 keyed by the block's commit serial — see iconSer below).
+                                 NULL = not converted yet (draw no icon). */
+    const void* iconPxF;      /* the same block's 64 px fallback icon (no-thumbnail tiles) */
+    UINT32 iconSer;           /* Build 4.05: the block's commit serial — the renderer's upload
+                                 cache keys on (pointer, serial) so a recycled heap address
+                                 can never serve a stale bitmap */
     BYTE  sel, hot, hotX, noThumb;
+    BYTE  audio;              /* Build 4.04: draw the speaker glyph in the header */
+    BYTE  audioMuted;         /* Build 4.05: the badge doubles as a mute toggle — muted tiles
+                                 draw the mute glyph (U+E74F) or a struck-through note */
     BYTE  titleLen, vdLabelLen, fsLabelLen;
     int   tileIdx;
     int   vdOrdinal;
@@ -67,6 +117,18 @@ typedef struct D2dOverlayState {
     void* brushes;            /* FrameBrushes* cached on the RT */
     void* fsBmp;              /* ID2D1Bitmap of the fullscreen frame (keyed by fsGen) */
     UINT  fsGen; int fsW, fsH;
+    /* Build 4.05: serial-keyed uploads of the collector's icon pixel blocks. The serial
+       changes every time a block is remade, so a heap-recycled pointer can never serve a
+       stale bitmap; the two halves (32 px header icon, 64 px fallback) cache independently.
+       Bitmaps are RT-owned — the cache dies with the RT in D2dReleaseOverlay. Before this
+       cache every repaint re-uploaded every visible icon (hover, selection and audio ticks
+       all paid full CreateBitmap + GPU copy). */
+    struct {
+        const void* px;
+        UINT32 ser;
+        void* bmp;
+    } iconCache[96];
+    UINT32 iconClock;         /* round-robin victim when the cache is full */
     int   fontDpi;
     BYTE  glyphMdl;           /* 1 = Segoe MDL2 U+E8BB (matches GDI CloseGlyph on Win10+) */
     HDC   boundDc;            /* backing DIB DC associated with this target */
@@ -74,10 +136,12 @@ typedef struct D2dOverlayState {
     int   boundFull;          /* last BindDC covered the full panel, not a dirty sub-rect */
 } D2dOverlayState;
 
-/* GPU-resident panel (default Direct2D path since 3.51).
-   Per monitor: composition target + flip-sequential swapchain + buffer-0 target bitmap.
-   Shared across all monitors: one ID2D1DeviceContext, fonts, brushes and icon cache (so
-   multi-monitor does not re-upload the same icons or duplicate text formats). No CPU DIB. */
+/* GPU-resident Alt-Tab panel (default when UseDirect2D is on). Per monitor: composition
+   target + flip-sequential swapchain + buffer-0 target bitmap. Shared across all monitors:
+   one ID2D1DeviceContext, fonts, brushes and the icon upload cache (so multi-monitor does
+   not re-upload the same icons or duplicate text formats). No CPU DIB. Every call repaints
+   the whole panel. Returns 0 on any unsupported API/device/present failure; caller must
+   switch the host HWND back to the layered D2D-DC/GDI path before retrying. */
 typedef struct D2dGpuPanelState {
     void* swapChain;          /* IDXGISwapChain1* */
     void* target;             /* IDCompositionTarget* */
@@ -114,7 +178,6 @@ int  D2dWarm(void);
 void D2dShutdown(void);
 void D2dReleaseOverlay(D2dOverlayState* s);
 void D2dInvalidateFrameBitmap(D2dOverlayState* s); /* release the per-overlay copy when the cache drops */
-void D2dInvalidateIcon(HICON icon);               /* release cached bitmaps before an HICON is retired */
 
 int  D2dRenderPanel(D2dOverlayState* s, HDC hdc, int bw, int bh, int dpi,
                     const D2dTheme* th, const D2dTileDesc* tiles, int nTiles,
@@ -131,15 +194,6 @@ int  D2dRenderDirty(D2dOverlayState* s, HDC hdc, int bw, int bh, int dpi,
    swapchain). Safe from idle warm-up; first real paint creates swapchains at the correct
    size. Returns 0 if hardware is unavailable. */
 int  D2dGpuPanelWarm(void);
-
-/* Convert the session's tile icons into D2D bitmaps for the shared panel context without
-   rendering or presenting (Build 4.03): the ALT-down prepaint cannot paint a hidden DComp
-   swapchain, so without this the show's first frame paid every DrawIconEx + staging-DIB +
-   CreateBitmap conversion on its critical path. Misses pay that cost here, off the show
-   path; hits are one hash lookup. No swapchain required — the icon LRU is a device
-   resource. pxSmall = header icon size, pxFallback = centred fallback size (the exact
-   values the renderer derives from dpi). Returns 0 if the device chain is unavailable. */
-int  D2dGpuPanelPrefetchIcons(const HICON* icons, int n, int pxSmall, int pxFallback);
 
 /* GPU-resident Alt-Tab panel (default when UseDirect2D is on). Every call repaints the
    whole panel. Returns 0 on any unsupported API/device/present failure; caller must switch
@@ -188,7 +242,6 @@ enum D2D_GPU_PANEL_FAILURE {
 void D2dGpuPanelSetFailure(UINT stage, HRESULT hr);
 void D2dGpuPanelGetFailure(UINT* stage, HRESULT* hr);
 LPCWSTR D2dGpuPanelFailureName(UINT stage);
-UINT D2dGpuPanelMemoryMiB(void);          /* approximate swapchain-buffer budget, not driver allocations */
 void D2dGpuPanelFree(D2dGpuPanelState* s);
 void D2dGpuPanelShutdown(void);        /* call after every per-monitor state has been freed */
 void D2dGpuPanelInvalidateFrameBitmap(void); /* drop the shared fullscreen-frame D2D bitmap */

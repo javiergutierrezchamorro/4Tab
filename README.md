@@ -25,7 +25,7 @@ One tiny native binary. **x86, x64 and ARM64.** No .NET, no runtime, no installe
 
 ## Download
 
-Current source release: **4Tab 4.03**.
+Current source release: **4Tab 4.11**.
 
 **[⬇ Download 4Tab.zip](https://raw.githubusercontent.com/javiergutierrezchamorro/4Tab/refs/heads/main/4Tab.zip)**
 — the latest packaged build for every architecture, plus `4Tab.ini` and the language
@@ -97,7 +97,7 @@ update is coming for them, and replacing the PC is not the answer.
 4Tab is that update. The same three binaries that give a Windows 11 PC its switcher run on
 those systems and put the current experience in its place: the full Windows 11 panel with
 large live thumbnails and hairline frames, the accent selection ring, dark and light themes,
-type-to-search, hover selection, mouse wheel and number-key navigation, window actions and
+type-to-search, close-button hover highlight, mouse wheel and number-key navigation, window actions and
 per-process tooltips — plus things even Windows 11's own switcher lacks, like the live
 reconciling panel and Find My Mouse.
 
@@ -124,7 +124,7 @@ Windows ever shipped — and a Windows 11 machine keeps every pixel of it.
   your selection follows the window — not the position (see *The panel stays alive* below).
 - **Tile tooltips**: hover a tile to see the owning process — exe name and PID, current memory
   usage, total CPU time and since when it has been running.
-- **Find My Mouse (optional, off by default)**: double-press left Ctrl — or just shake the mouse
+- **Find My Mouse (optional, off by default)**: double-press either Ctrl — or just shake the mouse
   after a few idle seconds, PowerToys' other activation — and every monitor dims except a
   spotlight circle around the cursor, which zooms in and follows the mouse until you press any
   key or click. The wheel resizes the circle live while it is up, and the size is remembered.
@@ -144,17 +144,48 @@ Windows ever shipped — and a Windows 11 machine keeps every pixel of it.
   press **A** (or Start) to open the panel and drive it entirely with the pad — D-pad/stick to
   navigate with auto-repeat, A to switch, B to cancel, LB/RB to jump, X/Y to close/minimize.
   No keyboard required.
-- **Number keys 1-9 and 0** (the tenth tile) jump straight to a tile; the mouse wheel cycles (roll over the tile you
-  are hovering and the selection walks from there); hover selects.
-- **Win+Tab can open 4Tab too** (optional, on by default): 4Tab intercepts the Win+Tab chord
+- **Number keys 1-9 and 0** (the tenth tile) jump straight to a tile; the mouse wheel rolls the
+  list one row per notch in scrollbar mode (classic mode: roll over the tile you are hovering and
+  the selection walks from there); hovering only lights the close button, like Windows 11.
+- **Use scrollbar (default on)**: every thumbnail keeps the full Windows 11 size in a vertical
+  scrollable list — with Windows 11's own overlay scrollbar: a thin 3 dp capsule hugging the
+  panel's right edge, no track at rest, widening only while the pointer touches it or a drag is
+  in flight. The wheel then belongs to the list: up/down only, one row per notch with a smooth
+  eased glide (rapid rolling reads as one continuous motion), never a selection walk. Turn it
+  off for the classic 4Tab behaviour of shrinking the tiles to fit.
+- **A click is a button**: pressing a tile shrinks the whole card — thumbnail, frame, header and
+  name — by the same ~4.6 % the native switcher uses (measured on a Windows 11 capture) until you
+  release; the live DWM thumbnail shrinks with it.
+- **Win+Tab can open 4Tab too** (optional, off by default since 4.07 — Win+Tab keeps the
+  Windows 11 Task View unless you tick "Replace Win+Tab"): 4Tab intercepts the Win+Tab chord
   and shows its own panel instead of Task View — the full-screen window grid Windows ships for
   touch and handhelds. That is what "replacing Task View" means: the gesture stays Windows'
   (the hook even passes it through when the real Task View is already open), but the panel it
   opens is 4Tab's, and unlike the built-in one it is fast, mouse-first and — with the gamepad
   support above — fully navigable from a controller. Handy on handhelds, where Task View is
   the de-facto home screen and the slowest part of Windows.
-- **Window actions without leaving the keyboard**: close (Delete), minimize (F5), maximize
-  (F6), end task (F9). Middle-click closes, right-click opens a context menu.
+- **Window actions without leaving the keyboard**: close (Delete), maximize (F6), mute /
+  unmute (F8 — grayed when the window is silent and has nothing to unmute), end task (F9).
+  Minimize lives in the context menu; F5 is an unpublished force-refresh of the whole panel
+  (see below). Middle-click closes, right-click opens a context menu.
+- **Audio badge with click-to-mute**: tiles of apps that are playing sound carry a small
+  speaker glyph next to the close button — where Windows 11 puts its own audio indicator.
+  Click the glyph to mute the app, click again to unmute; muted tiles show the mute glyph,
+  and the badge only lights while the app is actually audible (750 ms of grace so it does
+  not flicker between tracks). The same toggle sits in the context menu (F8), grayed while
+  the window is silent. A quick silence without opening any volume mixer. Since 4.07 the
+  badge also hears processes that own no window: Chromium browsers (Chrome, Opera, Edge)
+  render through a child Audio Service process, and Store apps like the Windows 11 Media
+  Player have their windows hosted by ApplicationFrameHost — both are credited to the right
+  tile, by walking the process tree and matching AppUserModelIDs, and the Mute toggle mutes
+  exactly the sessions the clicked tile owns.
+- **F5 forces a refresh** (unpublished, deliberately in no menu): every paint stamp, the
+  fullscreen frame cache and every tile's collector fields are dropped and all panels
+  repaint from scratch — the escape hatch if anything on screen ever looks stale.
+- **Drag a tile onto another monitor's panel** to move that window there: minimized or
+  maximized state is restored and re-maximized on the destination. A live preview of the dragged
+  window — its real DWM thumbnail, rounded corners and all — follows the pointer across monitors,
+  and the cursor tells you where a drop lands (hand = droppable, barred = not).
 - **Built-in updater**: 4Tab checks the GitHub continuous release in the background (at most
   one small fetch per week), downloads a newer build together with the language catalogues,
   stages them safely beside the running files and applies everything at the next start — which
@@ -188,13 +219,15 @@ Windows ever shipped — and a Windows 11 machine keeps every pixel of it.
 | release Alt | Switch to the selected task (Alt+Tab panel only — always, even mid-search; the sticky panels stay up) |
 | 1-9, 0 | Jump to a tile (0 = the tenth) |
 | Esc | Cancel |
-| Double left Ctrl | Find My Mouse spotlight (when enabled in Settings) |
+| Double Ctrl (left or right) | Find My Mouse spotlight (when enabled in Settings) |
 | shake the mouse | Find My Mouse spotlight, after a few idle seconds (when enabled) |
-| Mouse wheel | Cycle the selection — starts from the hovered tile. Over the Find My Mouse dim: resize the spotlight live |
+| Mouse wheel | Scrollbar mode: scroll the list one row per notch (up/down only). Classic mode: cycle the selection, starting from the hovered tile. Over the Find My Mouse dim: resize the spotlight live |
 | Gamepad | A open/switch · B/Start cancel · D-pad or left stick navigate (auto-repeat) · LB/RB jump 8 tiles · X close · Y minimize |
 | Delete | Close the selected window |
-| F5 / F6 / F9 | Minimize / maximize / end task |
-| Mouse | Hover selects; click switches; ✕ closes; middle-click closes; right-click menu |
+| F6 / F9 | Maximize / end task |
+| F8 | Mute / unmute the selected window (menu entry too; grayed while silent) |
+| F5 | Force-refresh the panel — full repaint, stamps and caches dropped (unpublished) |
+| Mouse | Hover lights the ✕; click switches (the card presses in like a button); drag moves the window to another monitor; ✕ closes; middle-click closes; right-click menu |
 
 ## The panel stays alive
 
@@ -309,13 +342,16 @@ updater downloads.
 - Panel opposite the taskbar: pin the panel to the edge away from the taskbar (`PanelAnchor`)
 - Show windows from all desktops: virtual-desktop listing with "Desktop N" labels (`VirtualDesktops`)
 - Background: see-through / blurred (acrylic) / solid
-- Select a tile when the pointer moves over it (on by default)
-- Replace Win+Tab: show 4Tab instead of Task View (on by default)
+- Select a tile when the pointer moves over it (off by default since 4.08 — Windows 11 never
+  selects on hover; it only lights the close button)
+- Use scrollbar: full-size Windows 11 tiles with a vertical overlay scrollbar (on by default
+  since 4.07); off = tiles shrink to fit, classic 4Tab
+- Replace Win+Tab: show 4Tab instead of Task View (off by default since 4.07)
 - Colours: follow Windows / dark / light
 - Fullscreen frames ("Frame cache" in Settings): real previews for exclusive-fullscreen games
   (opt-in, off by default, memory-only — never written to disk)
 - Check for updates (background, weekly throttle)
-- Find My Mouse: double left-Ctrl spotlight around the cursor (off by default)
+- Find My Mouse: double-Ctrl spotlight around the cursor (off by default)
 - Shake mouse to spot the cursor: PowerToys' other FMM activation (`FindShake`, on by default);
   the circle size set with the wheel persists (`FmmRadius`)
 - Language: Auto / English / any catalogue beside the exe

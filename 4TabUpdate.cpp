@@ -797,7 +797,7 @@ static int UpdStageBytes(const BYTE* p, DWORD cb, LPCWSTR dstNew, int bVerifyPe)
     WCHAR tmp[MAX_PATH];
     DWORD wrote = 0;
     int ok, n = lstrlenW(dstNew);
-    if (n < 5 || n >= ARRAYSIZE(tmp) || !UpdNameEqW(dstNew + n - 4, L".new"))
+    if (n < 5 || n >= (int)ARRAYSIZE(tmp) || !UpdNameEqW(dstNew + n - 4, L".new"))
         return 0;                                        /* contract: a bounded .new target */
     lstrcpynW(tmp, dstNew, MAX_PATH);
     lstrcpynW(tmp + n - 4, L".tmp", 5);

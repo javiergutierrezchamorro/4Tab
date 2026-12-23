@@ -28,6 +28,7 @@
 #define IDC_PREF_CURSOR         1103
 #define IDC_PREF_FOREGROUND     1104
 #define IDC_PREF_ONLYTHIS       1105
+#define IDC_PREF_SB             1107
 #define IDC_PREF_STARTUP        1106
 #define IDC_PREF_BG_SEETHRU     1110
 #define IDC_PREF_BG_BLUR        1111

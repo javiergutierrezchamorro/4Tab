@@ -1,4 +1,4 @@
-/* 4TabUpdate.cpp — background self-update (Build 1.58)
+﻿/* 4TabUpdate.cpp — background self-update (Build 1.58)
    ---------------------------------------------------------------------------------------
    4More's tested update mechanics, ported to 4Tab (built as C++23 like the rest):
 
@@ -49,6 +49,8 @@
 #define UPD_UA          L"4Tab"
 #define UPD_TIMEOUT_MS  10000                        /* connect/send/receive; fail fast when offline */
 #define UPD_CAP         (4u * 1024u * 1024u)         /* whole-ZIP cap: release zips are ~100 KB */
+#define UPD_EXE_CAP     (32u * 1024u * 1024u)        /* bounded executable member */
+#define UPD_INI_CAP     (256u * 1024u)               /* catalogues are tiny; cap ZIP bombs early */
 #define UPD_THROTTLE    (7LL * 86400LL)              /* one real fetch per week at most */
 
 /* ============================================================================================
@@ -329,7 +331,7 @@ static int ZipInflate(const BYTE* src, size_t srclen, BYTE* dst, size_t dstlen)
 
 /* ---- ZIP central-directory walk ---- */
 typedef struct { char name[64]; U32 flags, method, crc, csize, usize, lho; } ZipEnt;
-typedef struct { const BYTE* p; size_t cb; U32 n, i, left; const BYTE* cd; } ZipWalk;
+typedef struct { const BYTE* p; size_t cdOff; U32 n, i, left; const BYTE* cd; } ZipWalk;
 
 /* locate the end-of-central-directory record (comments can be up to 64 KB) */
 static int ZipOpen(ZipWalk* z, const BYTE* p, size_t cb)
@@ -346,13 +348,14 @@ static int ZipOpen(ZipWalk* z, const BYTE* p, size_t cb)
     /* EOCD must end exactly at EOF; reject false signatures inside the comment/body. */
     if ((size_t)UpdRd16(p + off + 20) != cb - off - 22) return 0;
     n = UpdRd16(p + off + 10);                      /* total entries */
-    if (!n || UpdRd16(p + off + 8) != n ||
-        UpdRd16(p + off + 4) || UpdRd16(p + off + 6)) return 0; /* no multi-disk */
+    if (!n || n > 64 || UpdRd16(p + off + 8) != n ||
+        UpdRd16(p + off + 4) || UpdRd16(p + off + 6)) return 0; /* no multi-disk; small known package */
     cdOff = UpdRd32(p + off + 16);
     cdSize = UpdRd32(p + off + 12);
     /* subtraction-based bounds checks do not wrap on 32-bit x86. */
     if ((size_t)cdOff > off || (size_t)cdSize > off - (size_t)cdOff) return 0;
-    z->p = p; z->cb = cb; z->n = n; z->i = 0; z->left = cdSize; z->cd = p + (size_t)cdOff;
+    z->p = p; z->cdOff = (size_t)cdOff;
+    z->n = n; z->i = 0; z->left = cdSize; z->cd = p + (size_t)cdOff;
     return 1;
 }
 
@@ -368,8 +371,10 @@ static int ZipNext(ZipWalk* z, ZipEnt* ent)
     nlen = UpdRd16(c + 28); elen = UpdRd16(c + 30); clen = UpdRd16(c + 32);
     step = 46u + (size_t)nlen + elen + clen;
     if (step > z->left || nlen >= sizeof(ent->name)) return 0;
-    /* The updater accepts ASCII member names only. Embedded NULs must not alias a trusted name. */
-    for (i = 0; i < nlen; i++) if (!c[46 + i]) return 0;
+    /* Names are strict printable ASCII. Embedded NULs, controls and Unicode aliases
+       must not alias one of the allow-listed member names or reach path construction. */
+    if (!nlen) return 0;
+    for (i = 0; i < nlen; i++) if (c[46 + i] < 0x20 || c[46 + i] > 0x7E) return 0;
     memcpy(ent->name, c + 46, nlen);
     ent->name[nlen] = 0;
     ent->flags  = UpdRd16(c + 8);
@@ -383,6 +388,12 @@ static int ZipNext(ZipWalk* z, ZipEnt* ent)
     z->left -= (U32)step;
     z->i++;
     return 1;
+}
+
+/* A central directory is valid only when exactly its declared entries consume all bytes. */
+static int ZipWalkComplete(const ZipWalk* z)
+{
+    return z && z->i == z->n && z->left == 0;
 }
 
 /* CRC-32 (ZIP/IEEE): one 256-entry table, rebuilt cheaply and kept local to this worker. */
@@ -406,24 +417,28 @@ static U32 ZipExtract(const ZipWalk* z, const ZipEnt* ent, BYTE** out)
     const BYTE* c;
     const BYTE* data;
     size_t off, dataOff, nameLen;
+    U32 memberCap;
     unsigned nlen, elen;
     BYTE* buf;
     if (!out) return 0;
     *out = NULL;
     if (!z || !ent || !z->p) return 0;
+    if (UpdNameEq(ent->name, UPD_MEMBER)) memberCap = UPD_EXE_CAP;
+    else if (UpdIsIniMember(ent->name)) memberCap = UPD_INI_CAP;
+    else return 0;                                  /* never extract an unconsumed ZIP member */
     off = (size_t)ent->lho;
-    if (off > z->cb || z->cb - off < 30) return 0;
+    if (off > z->cdOff || z->cdOff - off < 30) return 0;
     c = z->p + off;
     if (!(c[0] == 0x50 && c[1] == 0x4B && c[2] == 0x03 && c[3] == 0x04)) return 0;
     nlen = UpdRd16(c + 26); elen = UpdRd16(c + 28);
-    if ((size_t)nlen > z->cb - off - 30 ||
-        (size_t)elen > z->cb - off - 30 - (size_t)nlen) return 0;
+    if ((size_t)nlen > z->cdOff - off - 30 ||
+        (size_t)elen > z->cdOff - off - 30 - (size_t)nlen) return 0;
     nameLen = strlen(ent->name);
     if (nameLen != nlen || memcmp(c + 30, ent->name, nameLen) != 0) return 0;
     if (UpdRd16(c + 6) != ent->flags || UpdRd16(c + 8) != ent->method) return 0;
     dataOff = off + 30u + (size_t)nlen + (size_t)elen;
-    if ((size_t)ent->csize > z->cb - dataOff) return 0;
-    if (!ent->usize || ent->usize > UPD_CAP * 16u) return 0; /* all accepted members must be non-empty */
+    if (dataOff > z->cdOff || (size_t)ent->csize > z->cdOff - dataOff) return 0;
+    if (!ent->usize || ent->usize > memberCap) return 0; /* per-type cap prevents oversized expansion */
     buf = (BYTE*)malloc((size_t)ent->usize);
     if (!buf) return 0;
     data = z->p + dataOff;
@@ -688,12 +703,20 @@ static BOOL UpdFetch(BYTE** ppBody, DWORD* pcbBody)
 {
     DWORD status = 0, used = 0, cap = 256 * 1024;      /* release zips land well under this */
     BYTE* body = NULL;
-    HINTERNET hSess, hConn, hReq = NULL;
+    HINTERNET hSess, hConn = NULL, hReq = NULL;
     *ppBody = NULL; *pcbBody = 0;
     hSess = WinHttpOpen(UPD_UA, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSess) return FALSE;
     /* resolve 3s / connect 5s / send+recv 10s: offline machines return in a few seconds */
     WinHttpSetTimeouts(hSess, 3000, 5000, UPD_TIMEOUT_MS, UPD_TIMEOUT_MS);
+    /* Keep GitHub's HTTPS asset redirects, but explicitly forbid an HTTPS→HTTP downgrade.
+       WinHTTP currently defaults to this policy; set it here so a future default change or
+       per-session policy cannot silently weaken the updater's transport. */
+    {
+        DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+        if (!WinHttpSetOption(hSess, WINHTTP_OPTION_REDIRECT_POLICY,
+                              &redirectPolicy, sizeof(redirectPolicy))) goto fail;
+    }
     hConn = WinHttpConnect(hSess, UPD_HOST, INTERNET_DEFAULT_HTTPS_PORT, 0);
     if (hConn) hReq = WinHttpOpenRequest(hConn, L"GET", UPD_ZIPPATH, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
     if (!hReq || !WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
@@ -831,44 +854,76 @@ static DWORD WINAPI UpdThreadProc(LPVOID pv)
         ZipWalk z;
         ZipEnt ent;
         answered = 1;
-        /* pass 1: find this architecture's EXE member and read its version */
+        /* pass 1: validate the entire central directory before trusting any member. */
         if (ZipOpen(&z, pZip, cbZip)) {
+            ZipEnt selected;
+            int duplicateExe = 0;
             while (ZipNext(&z, &ent)) {
                 if (UpdNameEq(ent.name, UPD_MEMBER)) {
-                    haveMember = 1;
-                    cbExe = ZipExtract(&z, &ent, &pExe);
-                    break;
+                    if (haveMember) duplicateExe = 1;
+                    else { selected = ent; haveMember = 1; }
                 }
             }
+            if (!ZipWalkComplete(&z) || duplicateExe) haveMember = 0;
+            else if (haveMember) cbExe = ZipExtract(&z, &selected, &pExe);
         }
         if (pExe) exeOk = UpdVerFromMem(pExe, cbExe, &qRem, szVer, 32);
 
-        if (!haveMember) lstrcpynW(g_szUpdResult, L"The update package does not include this architecture.", 512);
+        if (!haveMember || !pExe) lstrcpynW(g_szUpdResult, L"The update package is malformed or does not include this architecture.", 512);
         else if (!exeOk) lstrcpynW(g_szUpdResult, L"Could not read the update's version.", 512);
         else if (!haveLoc) lstrcpynW(g_szUpdResult, L"Could not read the running version.", 512);
         else if (qRem <= qLoc) lstrcpynW(g_szUpdResult, L"Your 4Tab is up to date.", 512);
         else if (!UpdStageBytes(pExe, cbExe, s_upd.szNew, 1))
             lstrcpynW(g_szUpdResult, L"Could not stage the update (read-only directory?).", 512);
         else {
-            /* pass 2: the language catalogues ship with the EXE — stage them alongside */
+            /* Collect and validate all catalogues before staging any of them. A corrupt or
+               duplicate late member must not leave the new EXE paired with a partial locale set. */
+            struct IniMember { char name[64]; BYTE* data; DWORD cb; } ini[64] = {};
+            int iniCount = 0, iniOk = 1, stagedCount = 0, i;
             if (ZipOpen(&z, pZip, cbZip)) {
                 while (ZipNext(&z, &ent)) {
                     if (UpdIsIniMember(ent.name)) {
+                        int j;
                         BYTE* pIni = NULL;
-                        DWORD cbIni = ZipExtract(&z, &ent, &pIni);
-                        if (pIni) {
-                            WCHAR dst[MAX_PATH], nm[MAX_PATH];
-                            UpdAtoW(nm, ent.name, MAX_PATH);
-                            wnsprintfW(dst, MAX_PATH, L"%s\\%s.new", s_upd.szDir, nm);
-                            UpdStageBytes(pIni, cbIni, dst, 0);
-                            free(pIni);
-                        }
+                        DWORD cbIni;
+                        for (j = 0; j < iniCount; j++)
+                            if (UpdNameEq(ini[j].name, ent.name)) break;
+                        if (j != iniCount || iniCount >= (int)ARRAYSIZE(ini)) { iniOk = 0; break; }
+                        cbIni = ZipExtract(&z, &ent, &pIni);
+                        if (!pIni || !cbIni) { if (pIni) free(pIni); iniOk = 0; break; }
+                        lstrcpynA(ini[iniCount].name, ent.name, ARRAYSIZE(ini[iniCount].name));
+                        ini[iniCount].data = pIni;
+                        ini[iniCount].cb = cbIni;
+                        iniCount++;
                     }
                 }
+                if (!ZipWalkComplete(&z)) iniOk = 0;
+            } else iniOk = 0;
+            if (!iniCount) iniOk = 0;                 /* a release must ship its UI catalogues */
+
+            for (i = 0; iniOk && i < iniCount; i++) {
+                WCHAR dst[MAX_PATH], nm[MAX_PATH];
+                UpdAtoW(nm, ini[i].name, MAX_PATH);
+                wnsprintfW(dst, MAX_PATH, L"%s\\%s.new", s_upd.szDir, nm);
+                if (!UpdStageBytes(ini[i].data, ini[i].cb, dst, 0)) iniOk = 0;
+                else stagedCount++;
             }
-            wnsprintfW(g_szUpdResult, ARRAYSIZE(g_szUpdResult),
-                       L"New version %s downloaded. It is applied the next time 4Tab starts.", szVer);
-            lstrcpynW(g_szUpdVer, szVer, 32);
+            if (!iniOk) {
+                /* Roll back only the staged names from this package, then discard its EXE. */
+                for (i = 0; i < stagedCount; i++) {
+                    WCHAR dst[MAX_PATH], nm[MAX_PATH];
+                    UpdAtoW(nm, ini[i].name, MAX_PATH);
+                    wnsprintfW(dst, MAX_PATH, L"%s\\%s.new", s_upd.szDir, nm);
+                    DeleteFileW(dst);
+                }
+                DeleteFileW(s_upd.szNew);
+                lstrcpynW(g_szUpdResult, L"The update's language catalogues are missing, duplicated or invalid.", 512);
+            } else {
+                wnsprintfW(g_szUpdResult, ARRAYSIZE(g_szUpdResult),
+                           L"New version %s downloaded. It is applied the next time 4Tab starts.", szVer);
+                lstrcpynW(g_szUpdVer, szVer, 32);
+            }
+            for (i = 0; i < iniCount; i++) free(ini[i].data);
         }
         free(pExe);
         free(pZip);

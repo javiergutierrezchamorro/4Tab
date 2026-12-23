@@ -1,4 +1,7 @@
-﻿/* 4TabD2D.cpp — Direct2D renderers (product release 3.51).
+/* 4TabD2D.cpp — Direct2D renderers (product release 3.51).
+   Build 4.20: icon and snapshot bitmap lookups check the last-hit slot before scanning the
+   bounded upload caches; cache ownership and eviction limits are unchanged. No device,
+   render-target or composition protocol is altered.
    Panel 4.08: the UseScrollbar strip is Windows 11's overlay scrollbar — the theme carries the
    DRAW rects (a thin capsule, no track at rest, full width only while hot) and the scrollbar's
    colour pair; ScrollbarDrawRects in 4Tab.cpp is the one geometry source for the GDI paint, the
@@ -179,6 +182,7 @@ static void IconCacheClear(D2dOverlayState* s)
         s->iconCache[i].bmp = nullptr;
     }
     s->iconClock = 0;
+    s->iconMru = -1;
 }
 
 /* Build 4.12: the foreign-desktop snapshot upload cache dies with its RT too */
@@ -193,14 +197,15 @@ static void SnapCacheClear(D2dOverlayState* s)
         s->snapCache[i].bmp = nullptr;
     }
     s->snapClock = 0;
+    s->snapMru = -1;
 }
 
 extern "C" void D2dReleaseOverlay(D2dOverlayState* s)
 {
     if (!s) return;
+    /* D2dInvalidateFrameBitmap also releases the snapshot upload cache. */
     D2dInvalidateFrameBitmap(s);
     IconCacheClear(s);
-    SnapCacheClear(s);
     if (s->brushes) {
         FreeBrushes(reinterpret_cast<FrameBrushes*>(s->brushes));
         HeapFree(GetProcessHeap(), 0, s->brushes);
@@ -374,9 +379,17 @@ static ID2D1Bitmap* BitmapFromPixels(D2dOverlayState* s, ID2D1RenderTarget* rt,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
     int i, slot = -1;
     if (!s || !rt || !bits || size < 1 || size > 256) return nullptr;
-    for (i = 0; i < 96; i++)
-        if (s->iconCache[i].px == bits && s->iconCache[i].ser == ser)
+    if (s->iconMru >= 0 && s->iconMru < 96) {
+        const int mru = s->iconMru;
+        if (s->iconCache[mru].bmp && s->iconCache[mru].px == bits && s->iconCache[mru].ser == ser)
+            return reinterpret_cast<ID2D1Bitmap*>(s->iconCache[mru].bmp);
+    }
+    for (i = 0; i < 96; i++) {
+        if (s->iconCache[i].bmp && s->iconCache[i].px == bits && s->iconCache[i].ser == ser) {
+            s->iconMru = i;
             return reinterpret_cast<ID2D1Bitmap*>(s->iconCache[i].bmp);
+        }
+    }
     if (FAILED(rt->CreateBitmap(D2D1::SizeU(size, size), bits, size * 4u, bp, &bmp)))
         return nullptr;
     for (i = 0; i < 96 && slot < 0; i++)                 /* prefer a stale entry of this block */
@@ -388,6 +401,7 @@ static ID2D1Bitmap* BitmapFromPixels(D2dOverlayState* s, ID2D1RenderTarget* rt,
         reinterpret_cast<ID2D1Bitmap*>(s->iconCache[slot].bmp)->Release();
     s->iconCache[slot].px = bits; s->iconCache[slot].ser = ser;
     s->iconCache[slot].bmp = bmp;
+    s->iconMru = slot;
     return bmp;
 }
 
@@ -450,10 +464,21 @@ static ID2D1Bitmap* SnapBitmapFor(ID2D1RenderTarget* rt, D2dOverlayState* s, con
     int uh = dh < td->snapH ? dh : td->snapH;
     if (!td->snapBits || td->snapW < 1 || td->snapH < 1 || td->snapW > 4096 || td->snapH > 4096 || uw < 1 || uh < 1 || !rt || !s)
         return nullptr;
-    for (i = 0; i < SNAP_BMP_N; i++)
-        if (s->snapCache[i].px == td->snapBits && s->snapCache[i].ser == td->snapSer &&
-            s->snapCache[i].w == uw && s->snapCache[i].h == uh)
+    if (s->snapMru >= 0 && s->snapMru < SNAP_BMP_N) {
+        const int mru = s->snapMru;
+        if (s->snapCache[mru].bmp && s->snapCache[mru].px == td->snapBits &&
+            s->snapCache[mru].ser == td->snapSer && s->snapCache[mru].w == uw &&
+            s->snapCache[mru].h == uh)
+            return reinterpret_cast<ID2D1Bitmap*>(s->snapCache[mru].bmp);
+    }
+    for (i = 0; i < SNAP_BMP_N; i++) {
+        if (s->snapCache[i].bmp && s->snapCache[i].px == td->snapBits &&
+            s->snapCache[i].ser == td->snapSer && s->snapCache[i].w == uw &&
+            s->snapCache[i].h == uh) {
+            s->snapMru = i;
             return reinterpret_cast<ID2D1Bitmap*>(s->snapCache[i].bmp);
+        }
+    }
     if (FAILED(rt->CreateBitmap(D2D1::SizeU((UINT32)td->snapW, (UINT32)td->snapH),
         td->snapBits, (UINT32)(td->snapW * 4), bp, &bmp)))
         return nullptr;
@@ -484,6 +509,7 @@ static ID2D1Bitmap* SnapBitmapFor(ID2D1RenderTarget* rt, D2dOverlayState* s, con
     s->snapCache[slot].px = td->snapBits; s->snapCache[slot].ser = td->snapSer;
     s->snapCache[slot].w = uw; s->snapCache[slot].h = uh;
     s->snapCache[slot].bmp = bmp;
+    s->snapMru = slot;
     return bmp;
 }
 
@@ -1136,14 +1162,21 @@ static int GpuPanelDeviceEnsure(void)
     if (g_gpuD3d && g_gpuD3dCtx && g_gpuD2d && g_gpuDcomp && g_gpuFactory) return 1;
     if (!D2dWarm()) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_D2D_WARM, E_FAIL); return 0; }
 
-    /* FMM may already own a hardware stack (user opened the spotlight first). Borrow it. */
+    /* FMM may already own a hardware stack (user opened the spotlight first). Borrow it.
+       COM AddRef keeps the objects alive, but not the DLLs implementing their vtables. Hold
+       our own system32 module references as well: FmmD2dShutdown may otherwise FreeLibrary
+       its modules while this panel still uses the borrowed interfaces. */
     if (!g_gpuD3d && g_fmmD3d && g_fmmDev && g_fmmDcomp) {
+        if (!g_gpuD3dMod) g_gpuD3dMod = LoadLibraryExW(L"d3d11.dll", NULL, 0x800 /* SYSTEM32 */);
+        if (!g_gpuD3dMod) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_D3D_LIBRARY, HRESULT_FROM_WIN32(GetLastError())); goto fail; }
+        if (!g_gpuDcompMod) g_gpuDcompMod = LoadLibraryExW(L"dcomp.dll", NULL, 0x800 /* SYSTEM32 */);
+        if (!g_gpuDcompMod) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_DCOMP_LIBRARY, HRESULT_FROM_WIN32(GetLastError())); goto fail; }
         g_gpuD3d = g_fmmD3d; g_gpuD3d->AddRef();
         g_gpuD3d->GetImmediateContext(&g_gpuD3dCtx);
         if (!g_gpuD3dCtx) {
             g_gpuD3d->Release(); g_gpuD3d = nullptr;
             D2dGpuPanelSetFailure(D2D_GPU_FAIL_D3D_CREATE, E_POINTER);
-            return 0;
+            goto fail; /* release the module pins acquired above as well */
         }
         g_gpuD2d = g_fmmDev; g_gpuD2d->AddRef();
         g_gpuDcomp = g_fmmDcomp; g_gpuDcomp->AddRef();

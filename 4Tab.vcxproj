@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <!-- 4Tab Build 3.36 — renderer reporting, translation and rendering refinements; codegen policy
      The sources are C-style Win32 code built as C++23: CompileAsCpp + LanguageStandard=stdcpp23
      on every configuration/platform, so the COM call sites use the native C++ syntax while the
@@ -181,7 +181,7 @@
        /GL + /LTCG       — whole-program / link-time codegen
        /Zc:inline        — drop unreferenced COMDAT even without /Gy edge cases
        /arch:SSE2        — safe floor on x86 (Vista+); enables SSE2 CRT/math paths
-       /GS- /guard:cf-   — no stack cookies / CFG (a viewer, not a network service)
+       /GS- /guard:cf-   — preserve the original no-cookie / no-CFG Release codegen policy
        /fp:fast          — no FP in the hot paths; keeps the few sites cheap
        Static CRT        — zero redistributable; slightly larger EXE, faster startup
        Delay-load        — winhttp only paid when the updater first runs
@@ -218,6 +218,9 @@
       <AdditionalOptions>/utf-8 /Gw /Ob3 /Zc:inline %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link>
+      <EnableControlFlowGuard>false</EnableControlFlowGuard>
+      <RandomizedBaseAddress>true</RandomizedBaseAddress>
+      <DataExecutionPrevention>true</DataExecutionPrevention>
       <SubSystem>Windows</SubSystem>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
@@ -267,6 +270,10 @@
       <AdditionalOptions>/utf-8 /Gw /Ob3 /Zc:inline %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link>
+      <EnableControlFlowGuard>false</EnableControlFlowGuard>
+      <RandomizedBaseAddress>true</RandomizedBaseAddress>
+      <DataExecutionPrevention>true</DataExecutionPrevention>
+      <HighEntropyVA>true</HighEntropyVA>
       <SubSystem>Windows</SubSystem>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
@@ -338,6 +345,10 @@
       <AdditionalOptions>/utf-8 /Gw /Ob3 /Zc:inline %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link>
+      <EnableControlFlowGuard>false</EnableControlFlowGuard>
+      <RandomizedBaseAddress>true</RandomizedBaseAddress>
+      <DataExecutionPrevention>true</DataExecutionPrevention>
+      <HighEntropyVA>true</HighEntropyVA>
       <SubSystem>Windows</SubSystem>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>

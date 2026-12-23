@@ -1,4 +1,15 @@
-﻿/* 4Tab.cpp — Build 4.18
+/* 4Tab.cpp — Build 4.20
+   Build 4.20: hot-path tuning. Mouse tile hit-testing derives grid row/column in O(1), including
+   scroll and the centred last row; GDI tile clipping avoids zero-distance region moves and the
+   scrollbar reuses rounded HRGNs across animation frames; pressed-tile lookup takes an
+   identity-verified O(1) fast path; Direct2D icon and snapshot uploads use a last-hit cache
+   before the bounded fallback scan. Rendering, input and collector invariants
+   are unchanged. Release preserves the original /GS- and /guard:cf- codegen policy.
+   Build 4.19: security and lifecycle maintenance. The updater validates ZIP directory bounds,
+   member names, duplicates, expanded-size limits and CRC before publishing files; language IDs
+   and translated format markers are checked; icon conversion uses an owned HICON copy and
+   revalidates HWND/PID/handle identity; shared D3D/DComp module references and failed-startup
+   cleanup are balanced. Release preserves the original /GS- and /guard:cf- codegen policy.
    Build 4.18: VirtualDesktops=1 after a desktop switch (tentative OTHER). Gamepad Menu/Start
    (HID usage 8) cancels/opens. Paint path: one TilePressedIndex per pass; shared Desktop-N
    label cache (GDI+D2D); D2dTileDesc borrows pointers instead of WCHAR[48]×2; glyph font
@@ -1388,6 +1399,11 @@ typedef struct {
     int  rgnW, rgnH, rgnR, rgnX, rgnY;
     HRGN rgnP;                          /* the press-shrunk tile's own rounded region */
     int  rgnPW, rgnPH, rgnPR, rgnPX, rgnPY;
+    /* Scrollbar capsules are painted on every animation step. Keep their two HRGNs alive
+       per overlay and move them instead of creating/deleting GDI regions every frame. */
+    HRGN rgnSbTrack, rgnSbThumb;
+    int  rgnSbTrackW, rgnSbTrackH, rgnSbTrackX, rgnSbTrackY;
+    int  rgnSbThumbW, rgnSbThumbH, rgnSbThumbX, rgnSbThumbY;
     ULONGLONG gpuRegionHash;         /* region used by the non-layered DComp host for click-through gaps */
     BYTE noRegionUpdate;             /* Build 4.10: a scroll glide owns the region — one wide region at
                                         glide start, the per-tile region rebuilt at land; per-step
@@ -1830,6 +1846,8 @@ static SC_INLINE int Sc(int v, int dpi) { return (v * dpi + 48) / 96; }
 
 static LARGE_INTEGER g_perfQpf;                    /* QPC frequency (Find My Mouse timing), read once */
 /* ---- i18n ---- */
+static int LangCodeValid(LPCWSTR code);
+
 static void LangListCatalogs(WCHAR codes[][8], int* pCount)
 {
     *pCount = 0;
@@ -1844,11 +1862,49 @@ static void LangListCatalogs(WCHAR codes[][8], int* pCount)
         WCHAR* dot = wcsrchr(p, L'.');
         if (!dot || lstrcmpiW(dot, L".ini")) continue;
         int n = (int)(dot - (p + 5));
+        WCHAR code[8];
         if (n < 2 || n > 6 || *pCount >= MAX_LANGS) continue;
-        lstrcpynW(codes[*pCount], p + 5, n + 1);
+        lstrcpynW(code, p + 5, n + 1);
+        if (!LangCodeValid(code)) continue;
+        lstrcpynW(codes[*pCount], code, ARRAYSIZE(codes[*pCount]));
         (*pCount)++;
     } while (FindNextFileW(h, &fd));
     FindClose(h);
+}
+
+/* Catalogue identifiers are filename fragments, not paths. Keep the accepted alphabet
+   deliberately small so a malformed Settings\Language value cannot escape the executable
+   directory when LangReload builds the catalogue path. The current catalogues use two-letter
+   codes; 2–6 ASCII letters with internal hyphens keeps room for regional codes. */
+static int LangCodeValid(LPCWSTR code)
+{
+    int i, n;
+    if (!code || (n = lstrlenW(code)) < 2 || n > 6 || code[0] == L'-' || code[n - 1] == L'-') return 0;
+    for (i = 0; i < n; i++) {
+        WCHAR c = code[i];
+        if (!((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+              (c == L'-' && i > 0 && code[i - 1] != L'-' && i + 1 < n))) return 0;
+    }
+    return 1;
+}
+
+/* Tr() results are also used as wnsprintfW format strings at four call sites. Catalogue
+   content is editable and must never be allowed to introduce a new conversion (notably %n),
+   remove an expected argument, or change its type. The shipped templates use only %s and %d.
+   Reject the whole translation entry on any mismatch; the English key is the safe fallback. */
+static int LangFormatMatches(LPCWSTR eng, LPCWSTR tr)
+{
+    const WCHAR* e = eng;
+    const WCHAR* t = tr;
+    for (;;) {
+        e = wcschr(e, L'%');
+        if (!e) return wcschr(t, L'%') == NULL;
+        if (e[1] != L's' && e[1] != L'd') return 0;
+        t = wcschr(t, L'%');
+        if (!t || t[1] != e[1]) return 0;
+        e += 2;
+        t += 2;
+    }
 }
 
 static void LangReload(void)
@@ -1875,7 +1931,7 @@ static void LangReload(void)
         case LANG_CHINESE:    lstrcpyW(lang, L"zh"); break;
         }
     }
-    if (!lang[0]) return;
+    if (!LangCodeValid(lang)) return;
     /* Fixed format: never lstrcatW onto a PathCombineW result near MAX_PATH. */
     if (wnsprintfW(path, MAX_PATH, L"%s\\4Tab-%s.ini", g_szExeDir, lang) < 0) return;
     if (!GetPrivateProfileSectionW(L"UI", buf, 16384, path)) return;
@@ -1885,9 +1941,15 @@ static void LangReload(void)
         *eq = 0;
         /* the sizes ride the struct (3.08b): a hardcoded 128 here used to truncate the four
            160-191-char tooltip keys at load, and Tr() then never matched them again */
-        lstrcpynW(g_tr[g_cTr].eng, p, (int)(sizeof g_tr[g_cTr].eng / sizeof(WCHAR)));
-        lstrcpynW(g_tr[g_cTr].tr, eq + 1, (int)(sizeof g_tr[g_cTr].tr / sizeof(WCHAR)));
-        g_cTr++;
+        {
+            WCHAR eng[ARRAYSIZE(g_tr[0].eng)], tr[ARRAYSIZE(g_tr[0].tr)];
+            lstrcpynW(eng, p, ARRAYSIZE(eng));
+            lstrcpynW(tr, eq + 1, ARRAYSIZE(tr));
+            if (!LangFormatMatches(eng, tr)) continue;
+            lstrcpynW(g_tr[g_cTr].eng, eng, ARRAYSIZE(g_tr[g_cTr].eng));
+            lstrcpynW(g_tr[g_cTr].tr, tr, ARRAYSIZE(g_tr[g_cTr].tr));
+            g_cTr++;
+        }
     }
 }
 
@@ -2033,8 +2095,9 @@ static void ClearStartupApproved(void)
 static int IsAutostart(void)
 {
     BYTE buf[16];
-    DWORD cb = 0, cbBuf = sizeof(buf);
-    if (RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, APP_NAME, RRF_RT_REG_SZ, NULL, NULL, &cb) != ERROR_SUCCESS)
+    DWORD cbValue = 0, cbBuf = sizeof(buf);
+    /* RegGetValueW requires pcbData when pvData is NULL, even though only existence matters. */
+    if (RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, APP_NAME, RRF_RT_REG_SZ, NULL, NULL, &cbValue) != ERROR_SUCCESS)
         return 0;
     if (RegGetValueW(HKEY_CURRENT_USER, STARTUP_APPROVED_KEY, APP_NAME, RRF_RT_REG_BINARY, NULL, buf, &cbBuf) == ERROR_SUCCESS
         && cbBuf >= 1 && (buf[0] & 1))
@@ -3148,7 +3211,9 @@ static void StockPixelsMake(void)
    sooner; windows only in the cache (other desktops, other monitors) wait for later passes. */
 static int IconPixelsEnsure(void)
 {
-    struct { int wi; HICON h; void* px; } work[4];
+    /* CopyIcon pins an independent GDI object while conversion runs without g_csWin.
+       HWND+PID and the original handle are revalidated before publishing the pixels. */
+    struct { int wi; HWND hwnd; DWORD pid; HICON source, copy; void* px; } work[4];
     int nWork = 0, i, changed = 0;
     BYTE seen[MAX_WINDOWS];
     if (!g_win || !PanelUseD2D()) return 0;       /* the GDI painter draws the HICON itself */
@@ -3157,7 +3222,7 @@ static int IconPixelsEnsure(void)
     /* Pass 1: windows currently listed on a panel — these are what the user sees. */
     for (i = 0; i < g_cTile && nWork < 4; i++) {
         int wi = g_tile[i];
-        HICON shown;
+        HICON shown, copy;
         if (wi < 0 || wi >= g_cWin || seen[wi] || g_win[wi].iconPx) continue;
         seen[wi] = 1;
         shown = TileIcon(&g_win[wi]);
@@ -3165,29 +3230,42 @@ static int IconPixelsEnsure(void)
             StockPixelsMake();
             continue;
         }
+        copy = shown ? CopyIcon(shown) : NULL;
+        if (!copy) continue;
         work[nWork].wi = wi;
-        work[nWork].h = shown;
+        work[nWork].hwnd = g_win[wi].hwnd;
+        work[nWork].pid = g_win[wi].pid;
+        work[nWork].source = shown;
+        work[nWork].copy = copy;
         work[nWork].px = NULL;
         nWork++;
     }
     /* Pass 2: fill remaining budget from the rest of the cache (other desktops, etc.). */
     for (i = 0; i < g_cWin && nWork < 4; i++) {
-        HICON shown;
+        HICON shown, copy;
         if (seen[i] || g_win[i].iconPx) continue;
         shown = TileIcon(&g_win[i]);
         if (shown == StockAppIcon()) {
             StockPixelsMake();
             continue;
         }
+        copy = shown ? CopyIcon(shown) : NULL;
+        if (!copy) continue;
         work[nWork].wi = i;
-        work[nWork].h = shown;
+        work[nWork].hwnd = g_win[i].hwnd;
+        work[nWork].pid = g_win[i].pid;
+        work[nWork].source = shown;
+        work[nWork].copy = copy;
         work[nWork].px = NULL;
         nWork++;
     }
     LeaveCriticalSection(&g_csWin);
     if (!nWork) return 0;
-    for (i = 0; i < nWork; i++)
-        work[i].px = IconPixelsMake(work[i].h);
+    for (i = 0; i < nWork; i++) {
+        work[i].px = IconPixelsMake(work[i].copy);
+        DestroyIcon(work[i].copy);
+        work[i].copy = NULL;
+    }
     EnterCriticalSection(&g_csWin);
     if (!g_win) {                                 /* shutdown won the race */
         for (i = 0; i < nWork; i++) IconPixelsFree(work[i].px);
@@ -3195,9 +3273,11 @@ static int IconPixelsEnsure(void)
         return 0;
     }
     for (i = 0; i < nWork; i++) {
-        WinInfo* w = &g_win[work[i].wi];
-        if (!work[i].px) continue;
-        if (work[i].wi < g_cWin && !w->iconPx && TileIcon(w) == work[i].h) {
+        WinInfo* w;
+        if (work[i].wi >= g_cWin) { IconPixelsFree(work[i].px); continue; }
+        w = &g_win[work[i].wi];
+        if (work[i].px && w->hwnd == work[i].hwnd && w->pid == work[i].pid &&
+            !w->iconPx && TileIcon(w) == work[i].source) {
             w->iconPx = work[i].px;
             w->iconSer = ++s_iconPxSerial;
             w->dirty = 1; changed = 1;
@@ -6553,6 +6633,12 @@ static int TilePressedIndex(void)
 {
     int i, hit = -1;
     if (g_pressP < 0 || s_dragActive || s_sbDragO) return -1;
+    /* The common case is a steady list: verify the press-time slot by identity, not merely
+       by index. A reconcile may move/reuse the slot, in which case retain the safe scan. */
+    if (g_pressP < g_cTile) {
+        const WinInfo* w = &g_win[g_tile[g_pressP]];
+        if (w->hwnd == g_pressId.hwnd && w->pid == g_pressId.pid) return g_pressP;
+    }
     for (i = 0; i < g_cTile; i++)
         if (g_win[g_tile[i]].hwnd == g_pressId.hwnd && g_win[g_tile[i]].pid == g_pressId.pid) { hit = i; break; }
     return hit;
@@ -6693,6 +6779,10 @@ static void TileRgnsFree(Overlay* o)
 {
     if (o->rgn) { DeleteObject(o->rgn); o->rgn = NULL; }
     if (o->rgnP) { DeleteObject(o->rgnP); o->rgnP = NULL; }   /* Build 4.08: the pressed tile's */
+    if (o->rgnSbTrack) { DeleteObject(o->rgnSbTrack); o->rgnSbTrack = NULL; }
+    if (o->rgnSbThumb) { DeleteObject(o->rgnSbThumb); o->rgnSbThumb = NULL; }
+    o->rgnSbTrackW = o->rgnSbTrackH = o->rgnSbTrackX = o->rgnSbTrackY = 0;
+    o->rgnSbThumbW = o->rgnSbThumbH = o->rgnSbThumbX = o->rgnSbThumbY = 0;
 }
 
 /* Hash only the inputs that affect tile membership and geometry. ALT-down prepaint computes
@@ -7015,12 +7105,37 @@ static void ScrollbarBand(const Overlay* o, RECT* band)
     if (band->right > o->bw) band->right = o->bw;
 }
 
+/* Move or rebuild one cached scrollbar capsule. The dimensions determine its shape; position
+   changes use OffsetRgn, while an unexpected GDI failure falls back to a fresh absolute region. */
+static void ScrollbarFillCached(HDC hdc, const RECT* r, HRGN* cache,
+                                int* cw, int* ch, int* cx, int* cy, HBRUSH brush)
+{
+    int w = r->right - r->left;
+    int h = r->bottom - r->top;
+    if (w <= 0 || h <= 0) return;
+    if (!*cache || *cw != w || *ch != h) {
+        if (*cache) DeleteObject(*cache);
+        *cache = CreateRoundRectRgn(0, 0, w + 1, h + 1, w, w);
+        *cw = w; *ch = h; *cx = *cy = 0;
+    }
+    if (!*cache) return;
+    if (*cx != r->left || *cy != r->top) {
+        if (OffsetRgn(*cache, r->left - *cx, r->top - *cy) != ERROR) {
+            *cx = r->left; *cy = r->top;
+        } else {
+            DeleteObject(*cache);
+            *cache = CreateRoundRectRgn(r->left, r->top, r->right + 1, r->bottom + 1, w, w);
+            *cw = w; *ch = h; *cx = r->left; *cy = r->top;
+        }
+    }
+    if (*cache) FillRgn(hdc, *cache, brush);
+}
+
 /* the strip's GDI painter, shared by RenderFull (a full paint just keyed the panel) and
-   ScrollbarRepaint (a partial repaint must erase the band first) */
+   ScrollbarRepaint (a partial repaint must erase the band first). */
 static void ScrollbarPaintGdi(Overlay* o, HDC hdc, int clear)
 {
     RECT trk, th, band;
-    HRGN rg;
     if (!o->L.scrollMax) return;
     ScrollbarDrawRects(o, &trk, &th);
     if (clear) {
@@ -7028,16 +7143,16 @@ static void ScrollbarPaintGdi(Overlay* o, HDC hdc, int clear)
         if (band.left < band.right && band.top < band.bottom)
             FillRect(hdc, &band, g_brKey);
     }
-    if (!IsRectEmpty(&trk)) {
-        rg = CreateRoundRectRgn(trk.left, trk.top, trk.right + 1, trk.bottom + 1,
-                                trk.right - trk.left, trk.right - trk.left);
-        if (rg) { FillRgn(hdc, rg, g_th.bSbTrack ? g_th.bSbTrack : g_th.bUnsel); DeleteObject(rg); }
-    }
-    if (!IsRectEmpty(&th)) {
-        rg = CreateRoundRectRgn(th.left, th.top, th.right + 1, th.bottom + 1,
-                                th.right - th.left, th.right - th.left);
-        if (rg) { FillRgn(hdc, rg, g_th.bSbThumb ? g_th.bSbThumb : g_th.bThumb); DeleteObject(rg); }
-    }
+    if (!IsRectEmpty(&trk))
+        ScrollbarFillCached(hdc, &trk, &o->rgnSbTrack,
+                            &o->rgnSbTrackW, &o->rgnSbTrackH,
+                            &o->rgnSbTrackX, &o->rgnSbTrackY,
+                            g_th.bSbTrack ? g_th.bSbTrack : g_th.bUnsel);
+    if (!IsRectEmpty(&th))
+        ScrollbarFillCached(hdc, &th, &o->rgnSbThumb,
+                            &o->rgnSbThumbW, &o->rgnSbThumbH,
+                            &o->rgnSbThumbX, &o->rgnSbThumbY,
+                            g_th.bSbThumb ? g_th.bSbThumb : g_th.bThumb);
 }
 
 /* ---- Build 4.09: the wheel's eased glide ----
@@ -7320,9 +7435,13 @@ static void PaintTile(Overlay* o, int j, int clear, int pressedP)
             *cache = CreateRoundRectRgn(0, 0, rw2 + 1, rh2 + 1, 2 * R, 2 * R);
             *cw = rw2; *ch = rh2; *cr = R; *cx = *cy = 0;
         }
-        if (*cache && OffsetRgn(*cache, t.left - *cx, t.top - *cy) != ERROR) {
-            *cx = t.left; *cy = t.top;
-            regionReady = 1;
+        if (*cache) {
+            if (*cx == t.left && *cy == t.top) {
+                regionReady = 1;                 /* unchanged tile: no win32k region call */
+            } else if (OffsetRgn(*cache, t.left - *cx, t.top - *cy) != ERROR) {
+                *cx = t.left; *cy = t.top;
+                regionReady = 1;
+            }
         }
         {
             int clipInstalled = 0;
@@ -7705,17 +7824,43 @@ static int MoveSelection(int dir)
     }
 }
 
+/* Resolve a point against the same regular grid used by TilePos(). Mouse movement is the
+   highest-frequency hit-test path: derive row/column in O(1), account for the centred partial
+   last row and the live scroll offset, then verify the exact cached RECT so gaps stay inert. */
+static int TilePointPosition(const Overlay* o, int x, int y)
+{
+    const Layout* L = &o->L;
+    int stepX = L->cw + L->gap, stepY = L->ch + L->gap;
+    int row, first, rowCount, off = 0, col, j;
+    const RECT* r;
+    if (o->cnt <= 0 || L->cols <= 0 || L->rows <= 0 || stepX <= 0 || stepY <= 0 ||
+        L->cw <= 0 || L->ch <= 0) return -1;
+    if (y < L->oy - o->scrollPx) return -1;
+    row = (y - (L->oy - o->scrollPx)) / stepY;
+    if (row < 0 || row >= L->rows) return -1;
+    first = row * L->cols;
+    if (first < 0 || first >= o->cnt) return -1;
+    rowCount = o->cnt - first;
+    if (rowCount > L->cols) rowCount = L->cols;
+    if (row == L->rows - 1 && rowCount < L->cols)
+        off = (L->cols - rowCount) * stepX / 2;
+    if (x < L->ox + off) return -1;
+    col = (x - (L->ox + off)) / stepX;
+    if (col < 0 || col >= rowCount) return -1;
+    j = first + col;
+    r = &o->tr[j];
+    return (x >= r->left && x < r->right && y >= r->top && y < r->bottom) ? j : -1;
+}
+
 static int HitTest(const Overlay* o, int x, int y, int* onX)
 {
-    int j, hdr = o->mHdr;                             /* the cached per-dpi metric: this runs on every
-                                                         WM_MOUSEMOVE (OverlayMetrics filled it at layout) */
+    int j, hdr = o->mHdr;                             /* cached per-dpi metric: this runs on every WM_MOUSEMOVE */
     *onX = 0;
-    for (j = 0; j < o->cnt; j++) {
+    j = TilePointPosition(o, x, y);
+    if (j >= 0) {
         const RECT* r = &o->tr[j];
-        if (x >= r->left && x < r->right && y >= r->top && y < r->bottom) {
-            *onX = x >= r->right - hdr && y < r->top + hdr;
-            return o->list[j];
-        }
+        *onX = x >= r->right - hdr && y < r->top + hdr;
+        return o->list[j];
     }
     return -1;
 }
@@ -7727,16 +7872,14 @@ static int HitTest(const Overlay* o, int x, int y, int* onX)
    panels: one rect helper in 4TabD2D.h serves both painters and this hit-test. */
 static int AudioBadgeHit(const Overlay* o, int x, int y)
 {
-    int j, hdr = o->mHdr;
-    for (j = 0; j < o->cnt; j++) {
+    int j = TilePointPosition(o, x, y);
+    if (j >= 0) {
         const RECT* r = &o->tr[j];
-        if (x >= r->left && x < r->right && y >= r->top && y < r->bottom) {
-            const WinInfo* w = &g_win[g_tile[o->list[j]]];
-            RECT ar;
-            if (!w->audio) return 0;
-            AudioBadgeRect(r, hdr, o->mNumW, &ar);
-            return x >= ar.left && x < ar.right && y < ar.bottom;
-        }
+        const WinInfo* w = &g_win[g_tile[o->list[j]]];
+        RECT ar;
+        if (!w->audio) return 0;
+        AudioBadgeRect(r, o->mHdr, o->mNumW, &ar);
+        return x >= ar.left && x < ar.right && y < ar.bottom;
     }
     return 0;
 }
@@ -11347,7 +11490,10 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         if (g_hPrefs) PrefsShowLastCheck(g_hPrefs);   /* the Settings dialog is open: show the new stamp now */
         if (g_szUpdResult[0]) {
             WCHAR b[512];
-            wnsprintfW(b, 512, Tr(g_szUpdResult), g_szUpdVer);
+            /* The updater has already expanded any version into g_szUpdResult. Treat that
+               buffer as display data, never as a second format string: ProductVersion is
+               embedded in the downloaded PE and is not a trusted format template. */
+            wnsprintfW(b, 512, L"%s", Tr(g_szUpdResult));
             if ((int)wp == 2) TaskInfo(g_hPrefs, b);   /* g_hPrefs if Settings is open, else NULL → active monitor */
             else if (g_szUpdVer[0]) TrayBalloon(b, APP_NAME);   /* auto: only real news surfaces */
         }
@@ -11716,7 +11862,16 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmd, int show)
        is exactly why tray dialogs and the first FMM session failed until Alt+Tab. */
     g_hMsgWnd = CreateWindowExW(WS_EX_TOOLWINDOW, APP_CLASS, APP_NAME, WS_POPUP,
         -32000, -32000, 1, 1, NULL, NULL, hi, NULL);
-    if (!g_hMsgWnd) { DeleteCriticalSection(&g_csWin); if (mx) CloseHandle(mx); return 1; }
+    if (!g_hMsgWnd) {
+        /* This is the only post-initialisation early exit: release the GDI brush and the
+           optional shcore.dll reference as well as the lock and single-instance mutex. */
+        if (g_brKey) { DeleteObject(g_brKey); g_brKey = NULL; }
+        if (g_hShcore) { FreeLibrary(g_hShcore); g_hShcore = NULL; pGetDpiMon = NULL; }
+        FreeWinCache();                              /* EnsureWinCap ran before the HWND was created */
+        DeleteCriticalSection(&g_csWin);
+        if (mx) { ReleaseMutex(mx); CloseHandle(mx); }
+        return 1;
+    }
     ShowWindow(g_hMsgWnd, SW_SHOWNOACTIVATE);         /* real HWND for FG / timers; stays off-screen */
     s_wtsRegistered = (BYTE)WTSRegisterSessionNotification(g_hMsgWnd, NOTIFY_FOR_THIS_SESSION); /* lock/switch → drop the frame cache */
 

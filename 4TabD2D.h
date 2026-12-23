@@ -150,6 +150,7 @@ typedef struct D2dOverlayState {
         void* bmp;
     } snapCache[SNAP_BMP_N];
     UINT32 snapClock;
+    int   snapMru;            /* Build 4.20: repeated dirty paints hit the last snapshot directly */
     /* Build 4.05: serial-keyed uploads of the collector's icon pixel blocks. The serial
        changes every time a block is remade, so a heap-recycled pointer can never serve a
        stale bitmap; the two halves (32 px header icon, 64 px fallback) cache independently.
@@ -162,6 +163,7 @@ typedef struct D2dOverlayState {
         void* bmp;
     } iconCache[96];
     UINT32 iconClock;         /* round-robin victim when the cache is full */
+    int   iconMru;            /* Build 4.20: last-hit shortcut for repeated tile repaints */
     int   fontDpi;
     BYTE  glyphMdl;           /* 1 = Segoe MDL2 U+E8BB (matches GDI CloseGlyph on Win10+) */
     HDC   boundDc;            /* backing DIB DC associated with this target */

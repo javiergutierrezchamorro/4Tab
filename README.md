@@ -1,363 +1,223 @@
-﻿# 4Tab — The Compact, Lightning-Fast Task Switcher for Windows 11 (and 10)
+# 4Tab — The Windows 11-Style Alt+Tab, Built for Power Users
 
-**4Tab** is a feather-light **Alt-Tab task switcher** for Windows 11 and
-Windows 10, written in lean native C++23 (C-style Win32 code, no frameworks). It replicates the exact Windows 11 Alt-Tab layout — same
-tiles, same header, same spacing, same dark and light themes — and then adds everything the
-built-in window switcher is missing. It does the reverse job too: on **Windows 8, 7 and
-Vista** the same binary swaps the fossilized system switcher for this modern one, in looks
-and in features.
+**Keep the familiar Windows switcher. Get a lot more control.**
 
-One tiny native binary. **x86, x64 and ARM64.** No .NET, no runtime, no installer, no clutter.
+**4Tab** is a native Windows Alt+Tab replacement that brings the Windows 11 tile-based switcher to your desktop and extends it with the features a serious daily workflow needs: instant, hang-resistant switching, live session updates, multi-monitor control, virtual-desktop awareness, fullscreen-game handling, per-window audio mute, gamepad navigation and Find My Mouse.
 
-- **Task switching at keystroke speed**: from Alt+Tab to the full panel in a handful of
-  milliseconds — faster than you can release the key.
-- **Familiar by design**: a pixel-faithful Windows 11 ALT-Tab layout, so there is nothing new
-  to learn.
-- **It updates old Windows too**: on Windows 8, 7 or Vista the built-in switcher is still a
-  relic — 4Tab replaces it with the Windows 11 panel, an upgrade those systems never got.
-- **Powerful underneath**: type-to-search, per-monitor panels, live tiles that keep up while
-  the panel is open, fullscreen-game handling, window actions, Microsoft Store app icons,
-  elevated-window support, a built-in updater and full keyboard control.
+It is built directly on Win32 and C++23. No .NET, no browser runtime, no third-party framework and no installer are required. Each build is a standalone native executable, available for **x86, x64 and ARM64**.
 
-
-<img width="1823" height="599" alt="image" src="https://github.com/user-attachments/assets/2eaa0e2a-3dd6-455f-8a5c-243b8eaf3b89" />
-
-
-## Download
-
-Current source release: **4Tab 4.11**.
-
-**[⬇ Download 4Tab.zip](https://raw.githubusercontent.com/javiergutierrezchamorro/4Tab/refs/heads/main/4Tab.zip)**
-— the latest packaged build for every architecture, plus `4Tab.ini` and the language
-catalogues. Unzip anywhere and run the EXE that matches your Windows:
-
-| Your Windows | Run |
-|--------------|-----|
-| 64-bit Intel / AMD | `4Tab64.exe` |
-| ARM64 (Windows on ARM, e.g. Snapdragon) | `4TabA64.exe` |
-| 32-bit | `4Tab32.exe` |
-
-Prefer a single architecture? CI builds `4Tab-x86.zip`, `4Tab-x64.zip` and `4Tab-ARM64.zip` from
-every push to `main`; they are on the
-[continuous release](https://github.com/javiergutierrezchamorro/4Tab/releases/tag/continuous).
-No installer, no runtime: 4Tab then keeps itself up to date (see *Built-in updater* below).
-
-## Requirements
-
-If Windows runs, 4Tab runs — there is nothing to install first:
-
-- **Windows 8.1 or later (official).** Windows 10 or 11 is recommended, where 4Tab mirrors the
-  modern Alt-Tab look tile for tile; on 8.1 it degrades gracefully instead of demanding an
-  upgrade. The same binaries also run on **Windows 8, Windows 7 SP1 and Windows Vista SP2**
-  (experimental; see *The modern Alt+Tab, delivered to old Windows* above): nothing in the
-  load-time import set is newer than Vista, every later API is
-  bound at run time with a fallback, and DWM live previews keep working wherever Aero/DWM is
-  on. What older systems give up: per-monitor DPI (system DPI answers instead), Microsoft
-  Store app icons, the Windows 11 acrylic backdrop, and the MDL2 close glyph.
-- **Any CPU 4Tab ships for.** An x86 processor with SSE, any x64 processor (SSE2 is part of the
-  architecture itself, so every x64 CPU qualifies), or an ARM64 device — the ARM build is
-  native, no emulation.
-- **Nothing to install.** No .NET or Visual C++ redistributable. The default GDI path has no
-  3D-device dependency. The optional Direct2D/DirectComposition backends dynamically use the
-  D3D11/DXGI runtimes supplied by Windows; no graphics runtime is bundled, and unsupported
-  hardware or drivers fall back to the GDI path.
+<p align="center">
+  <img width="1823" alt="4Tab — Windows 11-style Alt+Tab switcher" src="https://github.com/user-attachments/assets/2eaa0e2a-3dd6-455f-8a5c-243b8eaf3b89" />
+</p>
 
 ## Why 4Tab?
 
-Most window switchers force a choice: good-looking *or* fast. 4Tab refuses the trade-off.
+A task switcher should do more than display a row of thumbnails. It should stay responsive when applications misbehave, keep its view accurate while your desktop changes, and let you act on a window without leaving the switcher.
 
-- **Instant by design.** The panel is fully rendered *before* it appears: a message-free
-  snapshot collects the window list without ever talking to a foreign window, so a hung or
-  busy application can never delay your Alt+Tab. Titles, icons and exe names come from a
-  persistent cache and are refreshed by a background collector that repaints only the tiles
-  that changed.
-- **It fixes the Alt+Tab freezes Windows 11 24H2/25H2 still ship.** The stock switcher asks
-  every window for data and waits — a wedged app freezes the whole Alt+Tab overlay, a
-  regression Microsoft's own forums keep filing. 4Tab's snapshot never sends a message to any
-  foreign window, so the same wedged app cannot slow the panel down by a single millisecond.
-  New Windows, old bug — solved here.
-- **Cycling that keeps up with you.** Every Alt+Tab repaints exactly two tiles into a
-  double-buffered surface and blits them straight to the screen — no repaint round trips, no
-  flicker, no perceptible delay even with dozens of windows open.
-- **Three panel renderer choices, with GDI always available.** Preferences → *Use Direct2D (Experimental)* selects the Direct2D-DC renderer for the panel and the D3D11 + Direct2D/DirectComposition spotlight for Find My Mouse. The DC renderer still paints its shared DIB and presents through the layered window. The opt-in `DirectCompositionPanel=1` entry in `4Tab.ini` enables the GPU-resident panel: a premultiplied-alpha flip-sequential swapchain is attached directly to a DirectComposition visual, so panel pixels no longer pass through a CPU DIB or `BitBlt`. If device creation, composition, drawing or presentation fails, 4Tab tears down that backend, destroys and recreates the incompatible host HWNDs with the layered style required by the fallback (rather than toggling the style in place), rebuilds tooltip/DWM thumbnail targets, and performs a full relayout through the shared painter before returning to Direct2D-DC, then GDI. The tray tooltip and About expose the failure stage and HRESULT. On its first reveal, the cloaked GPU host pair is positioned/sized TOPMOST with SWP_NOACTIVATE before the swapchain is bound and painted, then uncovered only after every monitor is ready. GDI remains the frozen compatibility/reference path. The GPU panel is off by default; neither D2D path uses WARP.
-- **Remote Desktop window handling.** 4Tab keeps top-level windows cloaked by their own application (`DWM_CLOAKED_APP`) in the switcher, which matters for apps that leave a window app-cloaked after an RDP reconnect. Windows cloaked by the shell or inherited from an owner remain excluded. The GPU panel uses DXGI flip-model dirty-region presentation, whose metadata can help DWM and terminal-server transports avoid sending unchanged pixels; however, the DirectComposition panel is still experimental and must be benchmarked on the target RDP host/client before claiming a latency advantage.
-- **Compact where it counts.** A single small executable in native C++23 — each binary under 150 KB.
-  The whole program is three short source files you can read in an afternoon — and they replace a
-  system component that ships with a desktop operating system.
-- **Windows 11 look, everywhere.** Live DWM thumbnails with the Windows 11 hairline frame,
-  real Microsoft Store app icons, accent-coloured selection ring, close button on hover,
-  acrylic or see-through backdrop, dark and light themes that follow Windows.
+4Tab brings those jobs together in one compact native app.
 
-## The modern Alt+Tab, delivered to old Windows
+### The difference is in how it works
 
-Windows 8, 7 and Vista still run — but their Alt+Tab froze in another decade: a narrow strip
-of icons without thumbnails, without search, without a mouse, without high-DPI anything. No
-update is coming for them, and replacing the PC is not the answer.
+- **The hot path does not wait for other apps.** When you press Alt+Tab, 4Tab builds its structural window snapshot using message-free system queries. It does not send window messages to other applications just to show the panel. A hung, busy or elevated app therefore cannot hold up the initial switcher display. Slower metadata work—such as retrieving titles and icons—runs separately in a low-priority collector and fills in tiles as it becomes available.
+- **A live session, not a frozen list.** While the panel is open, 4Tab reconciles the window set. Closed windows disappear, new ones join without stealing the selection, and titles update in place. Selection follows the actual window identity (HWND + process ID), not its current tile number, so changes in the list do not unexpectedly redirect your choice.
+- **Difficult windows are first-class citizens.** 4Tab accounts for exclusive-fullscreen games, windows on other virtual desktops, elevated applications and app-cloaked windows left behind by some Remote Desktop reconnects. Where Windows cannot provide a live thumbnail, 4Tab uses an appropriate fallback instead of leaving a misleading black tile.
+- **Useful actions are built into the tiles.** Close, minimize, maximize, move to another monitor, end task and mute/unmute are available from the keyboard or tile context menu. Apps playing sound can show a clickable audio badge, so muting a noisy app does not require opening Volume Mixer.
+- **It fits more than one way of working.** Use the mouse, keyboard or a standard HID game controller. Spread panels across monitors, keep a separate list on each display, or use Find My Mouse to spotlight the cursor across the desktop.
 
-4Tab is that update. The same three binaries that give a Windows 11 PC its switcher run on
-those systems and put the current experience in its place: the full Windows 11 panel with
-large live thumbnails and hairline frames, the accent selection ring, dark and light themes,
-type-to-search, close-button hover highlight, mouse wheel and number-key navigation, window actions and
-per-process tooltips — plus things even Windows 11's own switcher lacks, like the live
-reconciling panel and Find My Mouse.
+The goal is not to turn Alt+Tab into a separate task manager or compete on visual effects alone. 4Tab keeps the Windows 11 grid people already know and puts the engineering effort where it changes everyday use: a non-blocking opening path, a session that stays in sync, reliable fallbacks for difficult windows, and actions that are available directly from each tile. The strength is that combination—not a single gimmick or a different layout.
 
-Nothing newer than Vista is imported at load time: every later API is bound at run time and
-degrades gracefully (per-monitor DPI becomes system DPI, Store app icons and the acrylic
-backdrop step aside, DWM live previews keep working wherever Aero/DWM is on). One small
-executable, zero dependencies, nothing to install: the old PC gets the newest Alt+Tab
-Windows ever shipped — and a Windows 11 machine keeps every pixel of it.
+## Download
 
-## Features
+**Current source version: 4.20.** Download the latest continuous build for the architecture you use:
 
-- **Exact Windows 11 Alt-Tab layout** — tiles, header, gaps and margins measured on Windows 11
-  and scaled to every monitor's DPI.
-- **Microsoft Store apps show their real icons** — 4Tab resolves the AppUserModelID of every
-  UWP window through the shell's AppsFolder, instead of the generic ApplicationFrameHost icon
-  other switchers settle for.
-- **Live DWM thumbnails** for every window, registered once and reused between shows — DWM's
-  compositor scales and samples them on the GPU, so 4Tab never copies tile contents through the
-  CPU; if DWM cannot deliver one, the app icon is drawn centred, exactly like Windows does.
-- **Type to search**: start typing to filter by title or program name; Enter switches, Esc
-  cancels, Backspace edits.
-- **A panel that is alive**: windows that close while the panel is open vanish from it in a
-  few hundred milliseconds, new windows join at the end without stealing your selection, and
-  your selection follows the window — not the position (see *The panel stays alive* below).
-- **Tile tooltips**: hover a tile to see the owning process — exe name and PID, current memory
-  usage, total CPU time and since when it has been running.
-- **Find My Mouse (optional, off by default)**: double-press either Ctrl — or just shake the mouse
-  after a few idle seconds, PowerToys' other activation — and every monitor dims except a
-  spotlight circle around the cursor, which zooms in and follows the mouse until you press any
-  key or click. The wheel resizes the circle live while it is up, and the size is remembered.
-  The shake detector is only armed while the input has been silent for a few seconds, so the
-  idle program never pays a resident mouse hook. From one layered window that always covers
-  the whole desktop: following the mouse rewrites only the alpha of the circle's band, the 1 ms
-  timer boost is scoped to the 500 ms entry zoom (afterwards the mouse itself drives the circle
-  at native event rate), the texture is reused for instant re-shows and freed when heavy or
-  after a minute unused, and holding Ctrl, stuttering keys or Ctrl+C, Ctrl+C can never fire it.
-- **Multi-monitor**: show the panel on every monitor at once, or only on the active one — and
-  optionally list only the windows that live on that monitor.
-- **Virtual desktops, Windows 11 style**: by default 4Tab lists the current desktop's windows,
-  exactly like Windows 11's Alt+Tab. Turn on "Show windows from all desktops" and every desktop
-  joins the list in most-recently-used order, each foreign tile carrying a "Desktop N" strip —
-  the same labelling Task View uses. Switching to a window on another desktop walks you there.
-- **Gamepad-ready for handhelds**: on a ROG Xbox Ally, Legion Go or any PC with a controller,
-  press **A** (or Start) to open the panel and drive it entirely with the pad — D-pad/stick to
-  navigate with auto-repeat, A to switch, B to cancel, LB/RB to jump, X/Y to close/minimize.
-  No keyboard required.
-- **Number keys 1-9 and 0** (the tenth tile) jump straight to a tile; the mouse wheel rolls the
-  list one row per notch in scrollbar mode (classic mode: roll over the tile you are hovering and
-  the selection walks from there); hovering only lights the close button, like Windows 11.
-- **Use scrollbar (default on)**: every thumbnail keeps the full Windows 11 size in a vertical
-  scrollable list — with Windows 11's own overlay scrollbar: a thin 3 dp capsule hugging the
-  panel's right edge, no track at rest, widening only while the pointer touches it or a drag is
-  in flight. The wheel then belongs to the list: up/down only, one row per notch with a smooth
-  eased glide (rapid rolling reads as one continuous motion), never a selection walk. Turn it
-  off for the classic 4Tab behaviour of shrinking the tiles to fit.
-- **A click is a button**: pressing a tile shrinks the whole card — thumbnail, frame, header and
-  name — by the same ~4.6 % the native switcher uses (measured on a Windows 11 capture) until you
-  release; the live DWM thumbnail shrinks with it.
-- **Win+Tab can open 4Tab too** (optional, off by default since 4.07 — Win+Tab keeps the
-  Windows 11 Task View unless you tick "Replace Win+Tab"): 4Tab intercepts the Win+Tab chord
-  and shows its own panel instead of Task View — the full-screen window grid Windows ships for
-  touch and handhelds. That is what "replacing Task View" means: the gesture stays Windows'
-  (the hook even passes it through when the real Task View is already open), but the panel it
-  opens is 4Tab's, and unlike the built-in one it is fast, mouse-first and — with the gamepad
-  support above — fully navigable from a controller. Handy on handhelds, where Task View is
-  the de-facto home screen and the slowest part of Windows.
-- **Window actions without leaving the keyboard**: close (Delete), maximize (F6), mute /
-  unmute (F8 — grayed when the window is silent and has nothing to unmute), end task (F9).
-  Minimize lives in the context menu; F5 is an unpublished force-refresh of the whole panel
-  (see below). Middle-click closes, right-click opens a context menu.
-- **Audio badge with click-to-mute**: tiles of apps that are playing sound carry a small
-  speaker glyph next to the close button — where Windows 11 puts its own audio indicator.
-  Click the glyph to mute the app, click again to unmute; muted tiles show the mute glyph,
-  and the badge only lights while the app is actually audible (750 ms of grace so it does
-  not flicker between tracks). The same toggle sits in the context menu (F8), grayed while
-  the window is silent. A quick silence without opening any volume mixer. Since 4.07 the
-  badge also hears processes that own no window: Chromium browsers (Chrome, Opera, Edge)
-  render through a child Audio Service process, and Store apps like the Windows 11 Media
-  Player have their windows hosted by ApplicationFrameHost — both are credited to the right
-  tile, by walking the process tree and matching AppUserModelIDs, and the Mute toggle mutes
-  exactly the sessions the clicked tile owns.
-- **F5 forces a refresh** (unpublished, deliberately in no menu): every paint stamp, the
-  fullscreen frame cache and every tile's collector fields are dropped and all panels
-  repaint from scratch — the escape hatch if anything on screen ever looks stale.
-- **Drag a tile onto another monitor's panel** to move that window there: minimized or
-  maximized state is restored and re-maximized on the destination. A live preview of the dragged
-  window — its real DWM thumbnail, rounded corners and all — follows the pointer across monitors,
-  and the cursor tells you where a drop lands (hand = droppable, barred = not).
-- **Built-in updater**: 4Tab checks the GitHub continuous release in the background (at most
-  one small fetch per week), downloads a newer build together with the language catalogues,
-  stages them safely beside the running files and applies everything at the next start — which
-  relaunches the new build on the spot, so you never run the old image twice. The version comes
-  straight from the downloaded EXE's VERSIONINFO header, so a stale package can never roll a
-  build back.
-- **Elevated (administrator) windows are listed too**, with graceful fallbacks under UIPI.
-- **Tray icon** with Open (bold; double-click runs the same command), Settings, About, Check for
-  updates, Pause and Exit. A single left click opens the menu after one full double-click interval
-  from release; double-click runs Open directly, and right-click opens the menu immediately.
-- **Translations** (English, Spanish, French, German, Italian, Portuguese, Dutch, Russian,
-  Japanese, Korean and Chinese) via simple INI catalogues next to the exe; the UI language of
-  Windows picks the right one automatically.
-- **`4Tab.ini` persistence** for every setting.
+| Windows device | Download | Executable inside |
+|---|---|---|
+| 64-bit Intel / AMD | [4Tab-x64.zip](https://github.com/javiergutierrezchamorro/4Tab/releases/download/continuous/4Tab-x64.zip) | `4Tab64.exe` |
+| Windows on ARM | [4Tab-ARM64.zip](https://github.com/javiergutierrezchamorro/4Tab/releases/download/continuous/4Tab-ARM64.zip) | `4TabA64.exe` |
+| 32-bit Windows | [4Tab-x86.zip](https://github.com/javiergutierrezchamorro/4Tab/releases/download/continuous/4Tab-x86.zip) | `4Tab32.exe` |
 
-<img width="702" height="709" alt="image" src="https://github.com/user-attachments/assets/cad7df41-506e-4877-95c8-2e052e31ff81" />
+Each ZIP contains the matching executable, `4Tab.ini` and the language catalogues. Extract it and run the executable—no setup wizard or runtime installation is needed. Continuous builds are produced from the latest `main` branch; use a versioned GitHub Release when you need a pinned release build.
 
+## What you get
 
-## Keys
+### A familiar Windows 11 switcher
 
-| Key | Action |
-|-----|--------|
-| Alt+Tab | Open the switcher / next window |
-| Alt+Shift+Tab | Open the switcher / previous window |
-| Win+Tab | Open the switcher as a panel that stays up (when enabled in Settings) |
-| Ctrl+Alt+Tab | Open the sticky switcher panel: it stays up without Alt held, like Windows' own |
-| ← → ↑ ↓ / Tab | Navigate tiles |
-| Letters / digits / Space | Filter by title or exe name |
-| Backspace | Edit the filter |
-| Enter | Switch to the selected window |
-| release Alt | Switch to the selected task (Alt+Tab panel only — always, even mid-search; the sticky panels stay up) |
-| 1-9, 0 | Jump to a tile (0 = the tenth) |
-| Esc | Cancel |
-| Double Ctrl (left or right) | Find My Mouse spotlight (when enabled in Settings) |
-| shake the mouse | Find My Mouse spotlight, after a few idle seconds (when enabled) |
-| Mouse wheel | Scrollbar mode: scroll the list one row per notch (up/down only). Classic mode: cycle the selection, starting from the hovered tile. Over the Find My Mouse dim: resize the spotlight live |
-| Gamepad | A open/switch · B/Start cancel · D-pad or left stick navigate (auto-repeat) · LB/RB jump 8 tiles · X close · Y minimize |
-| Delete | Close the selected window |
-| F6 / F9 | Maximize / end task |
-| F8 | Mute / unmute the selected window (menu entry too; grayed while silent) |
-| F5 | Force-refresh the panel — full repaint, stamps and caches dropped (unpublished) |
-| Mouse | Hover lights the ✕; click switches (the card presses in like a button); drag moves the window to another monitor; ✕ closes; middle-click closes; right-click menu |
+- **Windows 11-style tile layout** with live window thumbnails, title, icon, number badge, selection ring and close button.
+- **Dark and light themes** that can follow Windows automatically, plus see-through, acrylic/blurred or solid panel backgrounds.
+- **Real icons for Microsoft Store apps**, resolved through their AppUserModelIDs instead of showing the generic host-process icon.
+- **Live DWM thumbnails** that Windows' compositor scales and presents. If a thumbnail is unavailable, 4Tab falls back to the app icon or a labelled tile where appropriate.
+- **Responsive tile interactions:** hover highlights the close button, click gives the tile a native-style pressed effect, and selection-on-hover is available as an option.
+- **Tooltips with process details**, including executable name, PID, memory use, accumulated CPU time and process start information.
 
-## The panel stays alive
+### Search and navigation
 
-Open the panel and watch it: it is not a photograph frozen at the instant Alt+Tab fired. While
-it is on screen, 4Tab keeps reconciling the session with a bounded poll and out-of-context
-WinEvents — no injected DLL, and not a single message sent to any foreign window:
+Start typing while the panel is open to filter windows by **title or executable name**. Search works while Alt is still held; Backspace edits the query, Enter activates the selected result and Esc cancels the session.
 
-- **Windows that close disappear from the panel** within a few hundred milliseconds — including
-  windows you close from the panel itself, so you can never select a ghost.
-- **New windows join at the end** — during a search, only if they match your query, and always
-  without moving your selection.
-- **Your selection follows the window, not the position.** Every tile is tracked by identity
-  (window handle plus process ID — Windows reuses handles, so the pair is what distinguishes
-  one window from another). Close tile 2 and the window that was tile 5 is still the same
-  window; a click-press can never release onto a window that slid under the pointer in between.
-- **Titles update in place** — a window that renames itself keeps its slot and its number.
-- **Displays can change under the panel** — resolution, DPI or a monitor unplugged: the
-  session is re-laid out where it stands, selection and search intact.
+Navigate with the keyboard, mouse wheel, mouse clicks or a gamepad. Number keys provide direct access to the first ten visible results when search is not active.
 
-## Fullscreen games, handled
+### Multi-monitor control
 
-Exclusive-fullscreen games are the blind spot of every Alt-Tab replacement — three different
-problems hiding behind one name, plus a fourth with the cursor. 4Tab reads each monitor's live
-display mode against its desktop baseline and answers each problem on its own terms:
+4Tab can show a switcher on **every monitor** or only on the active display. Choose whether the active monitor is determined by the pointer or by the foreground window, and optionally restrict each panel to windows belonging to its own monitor.
 
-- **Borderless fullscreen**: the compositor keeps running, so the live thumbnail works exactly
-  as for a maximized window.
-- **Exclusive fullscreen / independent flip**: the game bypasses the compositor and no
-  redirect surface exists — every switcher draws a black square. 4Tab parks the dead thumbnail
-  and labels the tile **"Fullscreen app"**, keeping the title, the icon, the number badge, the
-  close button and activation fully alive. With the optional **fullscreen frames** setting 4Tab
-  goes further and paints a real, freshly grabbed preview instead of the label.
-- **Mode transitions**: entering or leaving a game swaps resolutions, DPI and monitor topology
-  mid-flight. While the panel is open, 4Tab debounces the notification storm and lays the
-  session out in place — the geometry you see is never a transitional fullscreen size.
-- **The trapped cursor**: games pin the mouse with ClipCursor. When the panel is up and the
-  game no longer covers that monitor, 4Tab releases the clip for you; returning to the game
-  re-confines the cursor as games normally do.
+You can also:
 
-And the optional preview is built to be trusted: **the frame lives in memory only** — one small
-scaled copy keyed to the exact window (handle + process), grabbed only while the panel is
-visible, and wiped the moment the panel closes, the window dies, the session locks, another
-user signs in or the machine sleeps. It is never written to disk and never leaves the process.
+- Drag a tile from one monitor's panel to another to move that window to the destination display. A live thumbnail follows the pointer and the cursor indicates whether the drop is valid.
+- Use **F7** or the tile context menu to move the selected window to the monitor showing that panel, when cross-monitor windows are allowed.
+- Pin the panel to the edge opposite the taskbar instead of centring it in the work area. This works with the taskbar on different edges and across monitors.
+- Choose the Windows 11-style overlay scrollbar, which keeps thumbnails at full size and scrolls the list, or switch to the classic layout that shrinks tiles to fit.
 
-## How it stays fast
+### Virtual desktops that make sense
 
-4Tab splits the work across exactly three threads — no thread pools, no busy-waiting:
+By default, 4Tab lists windows on the current virtual desktop, matching Windows 11 Alt+Tab. Enable **Show windows from all desktops** to include windows from every virtual desktop in most-recently-used order. Tiles on another desktop receive a **Desktop N** label, and selecting one takes you to that desktop.
 
-1. **UI thread** — renders the panel, owns every window, never blocks on other apps. The
-   show-path snapshot is strictly message-free: visibility, styles, cloaked state, owner groups
-   and z-order are read with plain kernel calls. While the panel is open, the WinEvent
-   callbacks and the bounded reconcile poll ride this thread and stay equally message-free.
-2. **Collector thread** (below normal priority) — fetches titles and real icons (including the
-   Store apps' shell icons) in short budgeted passes, front windows first, and repaints the
-   affected tiles when data arrives. It also grabs the optional fullscreen preview frames — one
-   scaled blit, budgeted, so the hot key path never touches a screen DC. It sleeps while the
-   panel is closed — no idle polling — and every show refreshes the titles. Hung or elevated
-   (UIPI) applications can slow it down; they can never slow *you* down.
-3. **Hook thread** (highest priority) — owns the low-level keyboard hook, answers within the
-   system timeout, and runs a 500 ms watchdog that reconciles the hook with the physical Alt
-   state: if an Alt-up is swallowed by another hook or hidden by UIPI, or if Windows silently
-   removes the hook, 4Tab commits or reinstalls on its own. Releasing Alt *always* commits.
+Windows on another virtual desktop are not always composited by DWM on the current desktop. When a live thumbnail is unavailable, 4Tab can use a small captured snapshot; if a useful snapshot cannot be obtained, it falls back to the app icon. These snapshots are kept in memory only and are discarded when the panel session ends.
 
-Committing a switch hides the panel first — instant visual feedback — and repairs the system
-Alt state only when the hook swallowed the final physical release. The repair sends a key-up for
-the exact left/right Alt key intercepted; foreground activation never injects a synthetic Alt tap,
-so a still-held Shift/Ctrl cannot accidentally form a Windows language-switch shortcut.
+### Fullscreen games without dead tiles
 
-A fourth worker wakes up at most once a week: the **updater** fetches the continuous release,
-compares the embedded VERSIONINFO against the running build and stages a newer one. It uses
-WinHTTP delay-loaded, so a start that never checks does not even map the network stack.
+4Tab distinguishes borderless fullscreen from exclusive fullscreen instead of treating both the same:
 
-## Elevated (administrator) windows
+- **Borderless fullscreen:** DWM remains available, so the live thumbnail continues to work.
+- **Exclusive fullscreen:** when the game changes the monitor's display mode and DWM no longer supplies a usable thumbnail, 4Tab parks that thumbnail and shows a clearly labelled **Fullscreen app** tile. The title, icon and window actions remain available.
+- **Optional frame cache:** enable *Frame cache* to show a small captured preview for exclusive-fullscreen apps where capture is possible. Captured frames stay in memory only, are requested while the panel is visible and are cleared when the panel hides or the session changes. They are never written to disk.
+- **Display-mode transitions:** resolution, DPI and monitor-topology changes are debounced and the open session is laid out again without discarding the search or selection.
+- **Trapped game cursor:** when a fullscreen game has clipped the cursor, 4Tab releases that clip while the switcher needs the display and restores normal game behaviour when you return.
 
-Windows blocks a normal process from reading an elevated window's title and icon (UIPI), and it
-hides keystrokes from a normal process's hook while an elevated window is in the foreground.
+### Find My Mouse
 
-- **Without elevation**: 4Tab still lists elevated windows, showing the exe name as a fallback
-  title; switching to them works.
-- **Find My Mouse keeps working** with an elevated window (Task Manager) in front: it listens through Raw Input as a fallback, so the double Ctrl, the follow and the dismiss all work.
-- **Running 4Tab elevated** ("Run as administrator" on `4Tab.exe`): full titles and icons
-  appear, and Alt+Tab is also intercepted while an elevated window is in the foreground. An
-  elevated 4Tab stays elevated for its whole lifetime.
+Find My Mouse is an optional desktop-wide cursor spotlight, inspired by the familiar PowerToys interaction:
 
-## Build
+- Double-press **Ctrl** (left or right) to dim the monitors and spotlight and magnify the cursor area.
+- Alternatively, enable **Shake mouse to spot the cursor** and give the mouse a deliberate shake after a few seconds of inactivity.
+- Move the pointer to move the spotlight. Press a key or click to dismiss it.
+- Use the mouse wheel while the spotlight is visible to resize the circle; the chosen radius is remembered.
 
-Open `4Tab.sln` in Visual Studio 2026 (toolset v145) or Visual Studio 2022 (toolset v143) and
-build Release | Win32, x64 and ARM64. The source is C-style Win32 code built as modern
-**C++23** (`CompileAsCpp` + `stdcpp23`): every function is declared before use — a whole class
-of silent bugs classic of old C cannot hide — and one setting compiles warning-free on both
-toolsets. Optimizations (`/O2`, `/GL`, `/LTCG`) are
-enabled per
-platform; on x64 and ARM64 the hot tables are cache-line aligned, and on x86 the same code
-path stays on the SSE2 baseline. A 32-bit build, a 64-bit build and a native ARM64 build come
-out of the same source files — no per-arch source forks, no assembler.
+The shake detector is armed only after input has been idle for a while, so it does not keep a permanent mouse hook active just to watch for movement. Find My Mouse also has a Raw Input fallback for elevated foreground applications.
 
-```
-msbuild 4Tab.vcxproj /p:Configuration=Release /p:Platform=x64
+### Audio-aware tiles and window actions
+
+When an app is producing sound, its tile can display a speaker badge. Click it to mute or unmute the app; the same action is available from **F8** and the tile context menu. The badge remains available for unmuting, and is inactive when there is no audible or muted session to toggle.
+
+4Tab attributes audio sessions to the window that owns them, including common cases where the process producing the audio has no top-level window of its own—for example, Chromium-based browsers using an Audio Service process and packaged apps hosted by ApplicationFrameHost.
+
+Other built-in window actions:
+
+- **Close** the selected window.
+- **Minimize** or **maximize/restore** it.
+- **End task** when an application needs to be terminated.
+- **Move to this monitor** when the panel is showing windows from other displays.
+
+### Keyboard, mouse and controller support
+
+Use the input method that fits the moment. The switcher supports mouse hover, click, middle-click close, right-click context menus and cross-monitor drag-and-drop, alongside keyboard and gamepad control.
+
+Standard HID gamepads can open and operate the panel: the D-pad or left stick navigates with key-like repeat, **A** switches, **B/Start** cancels, **LB/RB** jump through the list, **X** closes and **Y** minimizes. When opened from a controller, the panel stays up without requiring an Alt key to be held—useful on handheld PCs and controller-first setups.
+
+### Elevated apps and Remote Desktop
+
+A normal, non-elevated 4Tab can still list elevated windows and switch to them; Windows may restrict access to their full title and icon through UIPI, so the executable name is used as a fallback. Running 4Tab as administrator allows full metadata and keyboard-hook coverage while an elevated window is in the foreground.
+
+4Tab also keeps eligible top-level windows that are cloaked by their own application in the switcher, which can help with applications left app-cloaked after an RDP reconnect. Shell-cloaked and owner-inherited windows remain excluded.
+
+## Keyboard shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `Alt` + `Tab` | Open the switcher / move to the next window |
+| `Alt` + `Shift` + `Tab` | Open the switcher / move to the previous window |
+| `Ctrl` + `Alt` + `Tab` | Open a sticky panel that stays visible without holding Alt |
+| `Win` + `Tab` | Open 4Tab instead of Windows Task View (optional; enable **Replace Win+Tab**) |
+| `Tab` / `Shift` + `Tab`, arrow keys | Navigate between tiles |
+| `Page Up` / `Page Down` | Move by a page |
+| `Home` / `End` | Select the first / last tile |
+| Type letters, digits or spaces | Search by window title or executable name |
+| `Backspace` | Edit the search query |
+| `Enter` | Activate the selected window |
+| Release `Alt` | Activate the selection in a normal Alt+Tab session |
+| `1`–`9`, `0` | Jump to tiles 1–10 (when search is not active) |
+| `Esc` | Cancel the switcher |
+| `Delete` | Close the selected window |
+| `F6` | Maximize / restore the selected window |
+| `F7` | Move the selected window to the panel's monitor, when available |
+| `F8` | Mute / unmute the selected app |
+| `F9` | End the selected app's process |
+| Double-press `Ctrl` | Show Find My Mouse (when enabled) |
+| Mouse wheel | Scroll the list in scrollbar mode; otherwise cycle selection from the hovered tile |
+
+**Mouse:** hover to highlight the close button; click a tile to switch; click **✕** or middle-click to close; right-click for window actions; drag a tile to another monitor's panel to move it.
+
+**Gamepad:** `A` switches, `B` or `Start` cancels, D-pad / left stick navigates, `LB` / `RB` jump eight tiles, `X` closes and `Y` minimizes. `A` or `Start` opens the panel when it is hidden.
+
+## Performance and rendering
+
+4Tab is designed around the Alt+Tab hot path rather than making every operation compete for it:
+
+- **Prepared display:** 4Tab warms the collector and paints the panel chrome off-screen before the switcher is requested. When the cached frame is still valid, it can be reused instead of redrawing the whole panel.
+- **Background collection:** titles, icons, process details and optional captured frames are fetched in budgeted work outside the keyboard hook. The collector sleeps when there is no useful work, rather than continuously polling at full speed.
+- **Targeted updates:** only changed tiles and dirty areas need repainting; cached DWM thumbnails, icons, text layouts and drawing resources avoid repeating expensive work.
+- **No foreign-window messaging on show:** the initial snapshot and live reconciliation avoid sending messages to other applications. A hung app may delay its own metadata, but it does not get to hold the switcher open.
+
+Choose the renderer in **Settings → Use Direct2D**:
+
+- **Direct2D / DirectComposition:** the hardware-accelerated panel path uses a D3D11 device and DirectComposition. Find My Mouse can use the same hardware graphics stack.
+- **Direct2D-DC fallback:** if the GPU composition path cannot be created or presented, 4Tab can fall back to the Direct2D device-context renderer.
+- **GDI:** disable Direct2D to force the classic GDI renderer. GDI is also the final fallback if the Direct2D path is unavailable.
+
+The GPU path is hardware-only; 4Tab does not force WARP software rendering. Live DWM thumbnails are composed by Windows independently of the panel renderer. Renderer status and diagnostic details are available in About and the tray tooltip.
+
+## Settings
+
+Open **Settings** from the tray icon. Changes can be applied live and are saved in `4Tab.ini`.
+
+| Setting | What it controls |
+|---|---|
+| Show on every monitor / active monitor only | Where the switcher panel appears |
+| Active monitor: mouse / foreground window | How 4Tab chooses the active display |
+| Each monitor shows only its own windows | Whether panels filter windows by display |
+| Panel opposite the taskbar | Anchor the panel to the edge opposite the taskbar |
+| Use scrollbar | Keep full-size Windows 11 tiles and scroll vertically |
+| Select on hover | Move selection when the pointer enters a tile |
+| Background | See-through, blurred/acrylic or solid |
+| Colours | Follow Windows, force dark or force light |
+| Show windows from all desktops | Include and label windows on other virtual desktops |
+| Frame cache | Enable temporary, memory-only previews for exclusive-fullscreen apps |
+| Find My Mouse / Shake mouse | Enable the cursor spotlight and its shake activation |
+| Replace Win+Tab | Use 4Tab instead of Windows Task View |
+| Use Direct2D | Select the Direct2D/DirectComposition renderer or force GDI |
+| Language | Auto-detect Windows UI language or choose a catalogue |
+| Start with Windows | Launch 4Tab when you sign in |
+| Check for updates | Enable background update checks or check immediately |
+
+4Tab includes **11 UI languages**: English, Spanish, French, German, Italian, Portuguese, Dutch, Russian, Japanese, Korean and Chinese. In Auto mode, the Windows UI language is used when a matching catalogue is available.
+
+The tray menu provides **Open**, **Settings**, **About**, **Check for updates**, **Pause 4Tab** and **Exit**. Pause temporarily hands Alt+Tab back to Windows without exiting 4Tab.
+
+## Built-in updater
+
+4Tab can check GitHub for a newer continuous build in the background, with automatic checks throttled to no more than once a week. You can also start a check manually from Settings or the tray menu.
+
+The updater downloads the ZIP for the current architecture, validates its expected contents and CRCs, compares the executable's embedded version information with the running build, and stages the executable and language catalogues together. A newer build is applied on the next start and 4Tab relaunches into the updated version; an older package is not used to roll the app back.
+
+## Requirements and compatibility
+
+- **Officially supported:** Windows 8.1 or later. Windows 10 and Windows 11 are recommended for the full modern experience.
+- **Legacy compatibility (best effort):** the same native binaries can also run on Windows 8, Windows 7 SP1 and Windows Vista SP2. These systems may lack newer conveniences such as per-monitor DPI handling, Microsoft Store app icons, the Windows 11 acrylic backdrop and the modern close glyph.
+- **Architectures:** x86, x64 and native ARM64. The ARM64 build runs natively on Windows on ARM.
+- **Dependencies:** no .NET or Visual C++ redistributable is required. GDI works without creating a 3D device. Direct2D uses the Windows graphics components available on the system and falls back when the required hardware or driver path is unavailable.
+
+## Build from source
+
+Open `4Tab.sln` in Visual Studio 2026 (toolset v145). Visual Studio 2022 can also be used with its v143 toolset; pass `/p:PlatformToolset=v143` to MSBuild when building with VS2022. Build Release for `x86`, `x64` or `ARM64`:
+
+```powershell
+msbuild 4Tab.sln /m /p:Configuration=Release /p:Platform=x64
+msbuild 4Tab.sln /m /p:Configuration=Release /p:Platform=x86
+msbuild 4Tab.sln /m /p:Configuration=Release /p:Platform=ARM64
 ```
 
-`_DoIt.bat` packages the three executables together with the INI
-catalogues into `4Tab.zip` — the file the **Download** link above points at, so commit it after
-every release build. The GitHub workflow builds the same three ZIPs and publishes them
-on every push to `main` as the **continuous** release — which is exactly what the built-in
-updater downloads.
+For Visual Studio 2022, append `/p:PlatformToolset=v143` to each command. The application is written as compact Win32 code and compiled as **C++23** from one source tree for all three architectures. Release builds use native compiler optimizations and link the C runtime statically. There are no per-architecture source forks or bundled third-party frameworks.
 
-## Settings (tray → Settings, or edit `4Tab.ini`)
-
-- Show the switcher on every monitor / on the active monitor only
-- Active monitor = mouse / foreground window
-- Each monitor shows only its own windows
-- Panel opposite the taskbar: pin the panel to the edge away from the taskbar (`PanelAnchor`)
-- Show windows from all desktops: virtual-desktop listing with "Desktop N" labels (`VirtualDesktops`)
-- Background: see-through / blurred (acrylic) / solid
-- Select a tile when the pointer moves over it (off by default since 4.08 — Windows 11 never
-  selects on hover; it only lights the close button)
-- Use scrollbar: full-size Windows 11 tiles with a vertical overlay scrollbar (on by default
-  since 4.07); off = tiles shrink to fit, classic 4Tab
-- Replace Win+Tab: show 4Tab instead of Task View (off by default since 4.07)
-- Colours: follow Windows / dark / light
-- Fullscreen frames ("Frame cache" in Settings): real previews for exclusive-fullscreen games
-  (opt-in, off by default, memory-only — never written to disk)
-- Check for updates (background, weekly throttle)
-- Find My Mouse: double-Ctrl spotlight around the cursor (off by default)
-- Shake mouse to spot the cursor: PowerToys' other FMM activation (`FindShake`, on by default);
-  the circle size set with the wheel persists (`FmmRadius`)
-- Language: Auto / English / any catalogue beside the exe
-- Start with Windows
-- Pause 4Tab (gives Alt+Tab back to Windows)
+The GitHub Actions workflow builds all three architectures and publishes architecture-specific ZIPs to the [continuous release](https://github.com/javiergutierrezchamorro/4Tab/releases/tag/continuous). The repository also includes the local packaging script (`_DoIt.bat`), Winget manifest templates and MSIX packaging scripts.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+4Tab is open source and released under the **MIT License**. See [LICENSE](LICENSE).

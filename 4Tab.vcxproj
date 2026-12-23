@@ -146,8 +146,8 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <LargeAddressAware>true</LargeAddressAware>
-      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;d2d1.lib;dwrite.lib;%(AdditionalDependencies)</AdditionalDependencies>
-      <DelayLoadDLLs>winhttp.dll</DelayLoadDLLs>
+      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;d2d1.lib;dwrite.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <DelayLoadDLLs>winhttp.dll;d2d1.dll;dwrite.dll;hid.dll;winmm.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
     </Link>
   </ItemDefinitionGroup>
   <!-- ==================== Debug | x64 ==================== -->
@@ -170,8 +170,8 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <LargeAddressAware>true</LargeAddressAware>
-      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;d2d1.lib;dwrite.lib;%(AdditionalDependencies)</AdditionalDependencies>
-      <DelayLoadDLLs>winhttp.dll</DelayLoadDLLs>
+      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;d2d1.lib;dwrite.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <DelayLoadDLLs>winhttp.dll;d2d1.dll;dwrite.dll;hid.dll;winmm.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
     </Link>
   </ItemDefinitionGroup>
   <!-- ==================== Release | Win32 ==================== -->
@@ -184,7 +184,7 @@
        /GS- /guard:cf-   — preserve the original no-cookie / no-CFG Release codegen policy
        /fp:fast          — no FP in the hot paths; keeps the few sites cheap
        Static CRT        — zero redistributable; slightly larger EXE, faster startup
-       Delay-load        — winhttp only paid when the updater first runs
+       Delay-load        — winhttp (updater), d2d1/dwrite (Direct2D renderer), hid (gamepad) and winmm (spotlight zoom) only paid on first use
        /FILEALIGN:512    — smallest EXE on disk (512-byte section alignment)
        NOT used on Win32: /arch:AVX (would exclude pre-Sandy Bridge CPUs)
   -->
@@ -227,7 +227,7 @@
       <GenerateDebugInformation>false</GenerateDebugInformation>
       <LargeAddressAware>true</LargeAddressAware>
       <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;d2d1.lib;dwrite.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
-      <DelayLoadDLLs>winhttp.dll</DelayLoadDLLs>
+      <DelayLoadDLLs>winhttp.dll;d2d1.dll;dwrite.dll;hid.dll;winmm.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
       <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
       <SetChecksum>true</SetChecksum>
       <AdditionalOptions>/OPT:REF /OPT:ICF=3 /FILEALIGN:512 %(AdditionalOptions)</AdditionalOptions>
@@ -280,7 +280,7 @@
       <GenerateDebugInformation>false</GenerateDebugInformation>
       <LargeAddressAware>true</LargeAddressAware>
       <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;d2d1.lib;dwrite.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
-      <DelayLoadDLLs>winhttp.dll</DelayLoadDLLs>
+      <DelayLoadDLLs>winhttp.dll;d2d1.dll;dwrite.dll;hid.dll;winmm.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
       <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
       <SetChecksum>true</SetChecksum>
       <AdditionalOptions>/OPT:REF /OPT:ICF=3 /FILEALIGN:512 %(AdditionalOptions)</AdditionalOptions>
@@ -307,8 +307,8 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <LargeAddressAware>true</LargeAddressAware>
-      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;d2d1.lib;dwrite.lib;%(AdditionalDependencies)</AdditionalDependencies>
-      <DelayLoadDLLs>winhttp.dll</DelayLoadDLLs>
+      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;d2d1.lib;dwrite.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <DelayLoadDLLs>winhttp.dll;d2d1.dll;dwrite.dll;hid.dll;winmm.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
     </Link>
   </ItemDefinitionGroup>
   <!-- ==================== Release | ARM64 ==================== -->
@@ -355,7 +355,7 @@
       <GenerateDebugInformation>false</GenerateDebugInformation>
       <LargeAddressAware>true</LargeAddressAware>
       <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;d2d1.lib;dwrite.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
-      <DelayLoadDLLs>winhttp.dll</DelayLoadDLLs>
+      <DelayLoadDLLs>winhttp.dll;d2d1.dll;dwrite.dll;hid.dll;winmm.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
       <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
       <SetChecksum>true</SetChecksum>
       <AdditionalOptions>/OPT:REF /OPT:ICF=3 /FILEALIGN:512 %(AdditionalOptions)</AdditionalOptions>

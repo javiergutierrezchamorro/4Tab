@@ -1,6 +1,6 @@
 ﻿<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="4Tab" version="4.0.20.0" processorArchitecture="*"/>
+  <assemblyIdentity type="win32" name="4Tab" version="4.0.21.0" processorArchitecture="*"/>
   <description>4Tab - compact Alt-Tab task switcher</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
     <security>
@@ -30,6 +30,8 @@
       <!-- long paths (system policy dependent): the updater's staged-swap and INI paths are
            always below MAX_PATH today, but a deep %LOCALAPPDATA% profile must not stall them -->
       <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+      <!-- Windows 10 2004+: the segment heap keeps fewer private bytes committed; older systems ignore it -->
+      <heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType>
     </asmv3:windowsSettings>
   </asmv3:application>
 </assembly>

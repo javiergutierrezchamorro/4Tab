@@ -1,4 +1,8 @@
-/* 4Tab.cpp — Build 4.20
+/* 4Tab.cpp — Build 4.21
+   Build 4.21: speed and memory. The quick tap switches before the fullscreen classification;
+   the working-set trim waits 60 s; d2d1, dwrite, hid and winmm are delay-loaded; the process
+   asks for the segment heap; Debug links delayimp.lib. Settings, About and the info dialog now
+   appear in the switcher.
    Build 4.20: hot-path tuning. Mouse tile hit-testing derives grid row/column in O(1), including
    scroll and the centred last row; GDI tile clipping avoids zero-distance region moves and the
    scrollbar reuses rounded HRGNs across animation frames; pressed-tile lookup takes an
@@ -242,7 +246,7 @@
      WinInfo (sixteen pairs per window, almost all unused) for a shared pool sized by the
      REAL overlay count, grown with the cache and with topology changes; registrations are
      released before any pool resize.
-   - Working-set trim: SetProcessWorkingSetSize(-1,-1) once, three idle seconds after the
+   - Working-set trim: SetProcessWorkingSetSize(-1,-1) once, sixty idle seconds after the
      last hide (Build 4.05).
    - Drag a tile out of the panel onto another monitor to move that window there (reuses
      MoveWindowToMonitor, the ACT_MOVE_MON engine: restore if zoomed/iconic, preserve
@@ -1439,6 +1443,8 @@ static HINSTANCE g_hInst;
 static HWND      g_hMsgWnd;
 static BYTE       s_wtsRegistered;            /* pair WTSRegisterSessionNotification with teardown */
 static DWORD     g_dwPid;               /* our own process id, read once: CanBeTile runs for every window */
+static HWND      s_hInfo;               /* the open info TaskDialog */
+static HWND      s_hTrayDlg;            /* the open Settings or About dialog */
 static int       g_fmmUser;             /* Find My Mouse spotlight radius, 96-dpi px (FmmRadius; 0 = default) */
 static Settings  g_cfg;                           /* defaults ride the struct (3.08c); the INI overrides */
 static WCHAR     g_szIniPath[MAX_PATH], g_szExeDir[MAX_PATH];
@@ -2658,7 +2664,7 @@ static int CanBeTile(HWND h, DWORD* outPid, BYTE* outCloak)
     if (!visible && !(g_cfg.vdMode && shellCloak)) return 0;
     GetWindowThreadProcessId(h, &pid);
     if (outPid) *outPid = pid;
-    if (!pid || pid == g_dwPid) return 0;
+    if (!pid || (pid == g_dwPid && h != s_hTrayDlg && h != s_hInfo)) return 0;   /* our dialogs are tiles, like in Windows' Alt-Tab */
     ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
     if (!(ex & WS_EX_APPWINDOW) && (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE))) return 0;
     return 1;
@@ -2843,7 +2849,7 @@ static BOOL CALLBACK FastEnumCb(HWND hwnd, LPARAM lp)
     BYTE cloak = 0;
     int n;
     if (c->n >= c->cap) return FALSE;
-    if (!IsTile(hwnd, &pid, &cloak)) return TRUE;  /* CanBeTile already rejected our own PID */
+    if (!IsTile(hwnd, &pid, &cloak)) return TRUE;  /* CanBeTile already rejected our own non-dialog windows */
     cls = c->cls[c->n];
     cls[0] = 0;
     n = GetClassNameW(hwnd, cls, ARRAYSIZE(c->cls[c->n]));
@@ -4471,7 +4477,7 @@ static void PanelGpuAge(void)
    every time. The watchdog now trims once, WS_TRIM_DELAY_MS after the LAST hide, so bursts
    skip it entirely and an idle 4Tab still reads small in Task Manager. The next show
    re-arms it. */
-#define WS_TRIM_DELAY_MS 3000
+#define WS_TRIM_DELAY_MS 60000                /* same keep as the warm GPU swapchains: no page-in on a show within a minute */
 static DWORD s_wsTrimTick;                    /* armed by HideSwitcher, 0 = nothing pending */
 
 static void WorkingSetAge(void)
@@ -8168,7 +8174,8 @@ static void DoWindowAction(HWND hwnd, DWORD pid, int act)
     case ACT_MIN:   ShowWindowAsync(hwnd, SW_MINIMIZE); break;
     case ACT_MAX:   ShowWindowAsync(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE); break;
     case ACT_ENDTASK:
-        if (pid) {
+        if (pid == g_dwPid) PostMessageW(hwnd, WM_SYSCOMMAND, SC_CLOSE, 0);   /* our own dialog: close it, never kill ourselves */
+        else if (pid) {
             HANDLE hp = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
             if (hp) { TerminateProcess(hp, 1); CloseHandle(hp); }
         }
@@ -8364,8 +8371,6 @@ static void ShowSwitcher(int dir, int how)
     {
         FastCollect();                                /* message-free snapshot from the persistent cache */
         RebuildTiles();
-        FsModeRefresh();                              /* fullscreen classification for this session */
-        FsClassRefresh();
         if (!g_cWin) { g_hkActive = 0; SessionEnd(); return; }        /* nothing to switch: balance the ledger */
         n = g_cTile;
         g_iSelected = n > 1 ? (dir == 1 ? n - 1 : 1) : (n ? 0 : -1);
@@ -8378,6 +8383,8 @@ static void ShowSwitcher(int dir, int how)
             SessionEnd();                             /* the quick-tap commit balances the ledger like every other */
             return;
         }
+        FsModeRefresh();                              /* fullscreen classification: only a session that paints needs it */
+        FsClassRefresh();
         if (!g_th.bPanel || g_themeDirty || SystemThemeChanged()) {
             BuildTheme();
             g_themeDirty = 0;
@@ -8515,7 +8522,7 @@ static void HideSwitcher(int doSwitch)
     DragGhostDestroy();                               /* Build 4.08: the preview dies with the session */
     SessionEnd();
     /* Build 4.05: the trim is DEFERRED, not gone — s_wsTrimTick arms it and the watchdog
-       (WorkingSetAge) fires it three idle seconds from now. A repeat burst re-shows before
+       (WorkingSetAge) fires it after WS_TRIM_DELAY_MS of idle. A repeat burst re-shows before
        that and re-arms on its own hide, so bursts never pay the page-in tax; idle 4Tab
        still trims. */
     s_wsTrimTick = GetTickCount() | 1;
@@ -10366,8 +10373,6 @@ static void UninstallHook(void)
    Settings, About and the info TaskDialog (update result, timing) are modal loops that keep pumping the
    message window, so a second tray command used to nest a second copy on top of the first. One of each
    at a time now: a repeated request raises the open one instead. */
-static HWND s_hInfo;                  /* the open info TaskDialog */
-static HWND s_hTrayDlg;               /* the open Settings or About dialog */
 static void AboutRendererRefresh(void)
 {
     HWND h = s_hTrayDlg;
@@ -10531,6 +10536,7 @@ static INT_PTR CALLBACK AboutProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                                                          from building a garbage title font */
         BOOL dark;
         s_hTrayDlg = h;
+        SendMessageW(h, WM_SETICON, ICON_BIG, (LPARAM)LoadIconW(g_hInst, MAKEINTRESOURCEW(IDI_4TAB)));   /* the tile's icon */
         LangDialog(h);
         AboutText(h);
         if (!g_th.bPanel || g_themeDirty) { BuildTheme(); g_themeDirty = 0; }
@@ -10839,6 +10845,7 @@ static INT_PTR CALLBACK PrefsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == WM_INITDIALOG) {
         g_hPrefs = h;
         s_hTrayDlg = h;
+        SendMessageW(h, WM_SETICON, ICON_BIG, (LPARAM)LoadIconW(g_hInst, MAKEINTRESOURCEW(IDI_4TAB)));   /* the tile's icon */
         s_prefsSnap = g_cfg;
         s_prefsSt0 = IsAutostart();
         s_prefsBg = g_cfg.background;

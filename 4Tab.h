@@ -25,7 +25,7 @@
 #include "resource.h"
 
 #define APP_NAME        L"4Tab"
-#define APP_VERSION     L"4.11"
+#define APP_VERSION     L"4.18"
 #define APP_AUTHOR      L"Javier Gutierrez Chamorro"
 #define APP_YEAR        L"2026"
 #define APP_CLASS       L"4TabMsgWnd"
@@ -132,12 +132,38 @@ typedef struct {
     GUID   vdId;                      /* virtual desktop the window sits on (shell, collector thread) */
     BYTE   vdCur;                     /* 0 unknown, 1 on the current desktop, 2 on another one */
     BYTE   vdOk;                      /* vdId is valid (the shell answered GetWindowDesktopId) */
+    LONG   vdGen;                     /* 4.18: generation of the last desktop answer */
     /* cached DWM thumbnail source size (Build 3.02): the per-tile-per-show round trip is gone;
        re-queried only on (re)registration or when the window resized (rcWin decides — a
        minimized window's parked (-32000) rect never invalidates the cached restore size) */
     int    srcW, srcH;                /* last DwmQueryThumbnailSourceSize answer */
     int    srcRcW, srcRcH;            /* the window rect the answer was taken under */
     BYTE   srcOk;                     /* srcW/srcH are valid */
+    /* Build 4.12: a foreign-desktop window (VirtualDesktops=1) gets NO live DWM thumbnail —
+       DWM does not compose a shell-cloaked window on the current desktop, so its registration
+       paints black (no surface yet) or freezes on the frame it had when the window was cloaked
+       (Settings' blue splash). Instead the collector captures ONE small snapshot per window
+       (PrintWindow, PW_RENDERFULLCONTENT) and the painters draw it; a near-uniform commit (a
+       splash caught while the window was still activating) keeps refreshing for real content,
+       paced and capped. Session-scoped memory only: the DIBs die with the session exactly like
+       the fullscreen frame cache — never written anywhere. */
+    HBITMAP snapHbm;           /* 32-bpp DIB of the window as last captured (NULL = none yet) */
+    void*   snapBits;          /* the DIB's bits; read by the painters under g_csWin */
+    int     snapW, snapH;
+    DWORD   snapSer;           /* bumped on every capture: keys the D2D upload cache, so a
+                                  recycled DIB address can never serve a stale bitmap */
+    BYTE    snapTries;         /* failed/black capture attempts this session (sources that
+                                  cannot be printed cap out instead of burning the budget) */
+    BYTE    snapFlat;          /* last commit was near-uniform: a splash screen the window may
+                                  still replace with real content — keep refreshing */
+    BYTE    snapFlatTries;     /* consecutive flat commits (SNAP_FLAT_MAX_TRIES then accept) */
+    DWORD   snapLastTry;       /* last flat-refresh attempt (GetTickCount): paces retries */
+    BYTE    cloakCls;          /* 0 uncloaked, 1 = DWM_CLOAKED_APP, 2 = shell cloak; set by
+                                  FastCollect from the first snapshot. An APP-cloaked window's desktop API often
+                                  still reports the current desktop, and DWM does not compose
+                                  it — its live thumbnail paints black exactly like a foreign
+                                  desktop's (the black explorer/shell tiles), so it parks and
+                                  snapshots the same way. */
     /* Build 4.04: the DWM thumbnails left WinInfo — they live in a shared pool sized by the
        REAL overlay count (s_thumbs/s_thumbRc, indexed WinThumbs(wi)[slot]) instead of sixteen
        HTHUMBNAIL+RECT pairs per window, most of which no session ever uses. */

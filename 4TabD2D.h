@@ -97,15 +97,23 @@ typedef struct D2dTileDesc {
     BYTE  titleLen, vdLabelLen, fsLabelLen;
     int   tileIdx;
     int   vdOrdinal;
-    WCHAR vdLabel[48];        /* pre-formatted translated tag — the GDI paint's own label */
+    const WCHAR* vdLabel;     /* 4.18: pointer into the shared Desktop-N cache (or NULL) */
     /* exclusive-fullscreen fallback (noThumb tiles): the cached frame's bits (read-only
        borrow, copied by the renderer into a bitmap immediately, always under g_csWin) or,
-       when no frame exists, the labelled black tile. fsLabel is only filled for these tiles
-       (48 = the same buffer the GDI paint uses — some translations run past 30 chars). */
+       when no frame exists, the labelled black tile. fsLabel points at Tr() text (stable
+       for the session language) — no per-tile copy. */
     const void* fsBits;
     int   fsW, fsH;
     UINT  fsGen;
-    WCHAR fsLabel[48];
+    const WCHAR* fsLabel;
+    /* Build 4.12: foreign-desktop fallback (noThumb tiles, fsBits empty): the collector's
+       PrintWindow snapshot, borrowed under g_csWin like fsBits and drawn aspect-fit and
+       centred (a live DWM thumbnail of this source painted black — see 4Tab.cpp). snapSer
+       keys the renderer's upload cache so a recycled DIB address never serves a stale
+       bitmap. NULL = no snapshot yet (the tile keeps the centred app icon). */
+    const void* snapBits;
+    int   snapW, snapH;
+    DWORD snapSer;
 } D2dTileDesc;
 
 typedef struct D2dOverlayState {
@@ -114,9 +122,34 @@ typedef struct D2dOverlayState {
     void* tfSmall;
     void* tfSearch;
     void* tfGlyph;
+    void* altTf[4];           /* Build 4.16: the other DPI's title/small/search/glyph formats */
+    int   altDpi;
+    BYTE  altGlyphMdl;
     void* brushes;            /* FrameBrushes* cached on the RT */
-    void* fsBmp;              /* ID2D1Bitmap of the fullscreen frame (keyed by fsGen) */
-    UINT  fsGen; int fsW, fsH;
+    /* Build 4.12 (VRAM): uploads of the exclusive-fullscreen frame, already scaled to the
+       tile's DRAW size — a fraction of the panel instead of the full monitor (33 MB → ~3 MB
+       at 2160p). Keyed by (frame generation, draw size): same-DPI monitors share one slot,
+       a mixed-DPI topology keeps one per distinct tile size. Bitmaps are RT-owned — the
+       cache dies with the RT in D2dReleaseOverlay. */
+#define FS_BMP_RING 3
+#define SNAP_BMP_N 32
+    struct {
+        void* bmp;
+        UINT  gen;
+        int   w, h;
+    } fsRing[FS_BMP_RING];
+    int fsClock;
+    /* Build 4.12: serial-keyed uploads of the foreign-desktop snapshots. The same (pointer,
+       serial) discipline as the icon cache: 4Tab.cpp bumps snapSer on every capture commit,
+       so a DIB address recycled by the pool can never serve a stale bitmap. Bitmaps are
+       RT-owned — the cache dies with the RT in D2dReleaseOverlay. */
+    struct {
+        const void* px;
+        DWORD ser;
+        int w, h;
+        void* bmp;
+    } snapCache[SNAP_BMP_N];
+    UINT32 snapClock;
     /* Build 4.05: serial-keyed uploads of the collector's icon pixel blocks. The serial
        changes every time a block is remade, so a heap-recycled pointer can never serve a
        stale bitmap; the two halves (32 px header icon, 64 px fallback) cache independently.
@@ -161,9 +194,13 @@ typedef struct D2dGpuPanelState {
    WS_EX_LAYERED (CreateTargetForHwnd refuses it). */
 typedef struct FmmD2dMon {
     void* target;             /* IDCompositionTarget*  */
-    void* visual;             /* IDCompositionVisual*  */
-    void* surface;            /* IDCompositionSurface* (created at first draw, freed at hide) */
-    int   w, h;               /* surface size, for the update-rect clamp */
+    void* visual;             /* IDCompositionVisual*: empty root of the five parts */
+    void* part[5];            /* IDCompositionVisual*: spotlight sprite, then top/bottom/left/right dim */
+    void* spot;               /* IDCompositionSurface*: the hole + feather sprite (freed at hide) */
+    void* tile;               /* IDCompositionSurface*: small solid dim, scaled over the rest */
+    int   w, h;               /* monitor size */
+    int   half;               /* half side of the sprite as rendered */
+    unsigned dim;             /* intensity both surfaces were rendered with */
 } FmmD2dMon;
 
 int  FmmD2dWarm(void);                      /* D2D 1.x device + dcomp bound; 0 = unavailable */
@@ -194,6 +231,7 @@ int  D2dRenderDirty(D2dOverlayState* s, HDC hdc, int bw, int bh, int dpi,
    swapchain). Safe from idle warm-up; first real paint creates swapchains at the correct
    size. Returns 0 if hardware is unavailable. */
 int  D2dGpuPanelWarm(void);
+void D2dGpuPanelTrim(void);                 /* hand driver caches back once idle swapchains are gone */
 
 /* GPU-resident Alt-Tab panel (default when UseDirect2D is on). Every call repaints the
    whole panel. Returns 0 on any unsupported API/device/present failure; caller must switch

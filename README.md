@@ -7,7 +7,7 @@
 It is built directly on Win32 and C++23. No .NET, no browser runtime, no third-party framework and no installer are required. Each build is a standalone native executable, available for **x86, x64 and ARM64**.
 
 <p align="center">
-  <img width="1823" alt="4Tab — Windows 11-style Alt+Tab switcher" src="https://github.com/user-attachments/assets/2eaa0e2a-3dd6-455f-8a5c-243b8eaf3b89" />
+  <img width="1475" height="272" alt="image" src="https://github.com/user-attachments/assets/c406e16c-451a-4d3b-bfca-e9f669ed7f64" />
 </p>
 
 ## Why 4Tab?
@@ -25,6 +25,10 @@ A task switcher should do more than display a row of thumbnails. It should stay 
 - **It fits more than one way of working.** Use the mouse, keyboard or a standard HID game controller. Spread panels across monitors, keep a separate list on each display, or use Find My Mouse to spotlight the cursor across the desktop.
 
 The goal is not to turn Alt+Tab into a separate task manager or compete on visual effects alone. 4Tab keeps the Windows 11 grid people already know and puts the engineering effort where it changes everyday use: a non-blocking opening path, a session that stays in sync, reliable fallbacks for difficult windows, and actions that are available directly from each tile. The strength is that combination—not a single gimmick or a different layout.
+
+<p align="center">
+  <img width="1479" height="503" alt="image" src="https://github.com/user-attachments/assets/112fc427-5914-4787-8a86-7f08f03cfde9" />
+</p>
 
 ## Download
 
@@ -55,6 +59,10 @@ Start typing while the panel is open to filter windows by **title or executable 
 
 Navigate with the keyboard, mouse wheel, mouse clicks or a gamepad. Number keys provide direct access to the first ten visible results when search is not active.
 
+<p align="center">
+  <img width="1478" height="560" alt="image" src="https://github.com/user-attachments/assets/d6f219fa-5593-4d62-8552-12665db2cad0" />
+</p>
+
 ### Multi-monitor control
 
 4Tab can show a switcher on **every monitor** or only on the active display. Choose whether the active monitor is determined by the pointer or by the foreground window, and optionally restrict each panel to windows belonging to its own monitor.
@@ -66,11 +74,19 @@ You can also:
 - Pin the panel to the edge opposite the taskbar instead of centring it in the work area. This works with the taskbar on different edges and across monitors.
 - Choose the Windows 11-style overlay scrollbar, which keeps thumbnails at full size and scrolls the list, or switch to the classic layout that shrinks tiles to fit.
 
+<p align="center">
+  <img width="1427" height="453" alt="image" src="https://github.com/user-attachments/assets/8a42b92d-4d8e-439b-bfe4-fb66c45ad0c0" />
+</p>
+
 ### Virtual desktops that make sense
 
 By default, 4Tab lists windows on the current virtual desktop, matching Windows 11 Alt+Tab. Enable **Show windows from all desktops** to include windows from every virtual desktop in most-recently-used order. Tiles on another desktop receive a **Desktop N** label, and selecting one takes you to that desktop.
 
 Windows on another virtual desktop are not always composited by DWM on the current desktop. When a live thumbnail is unavailable, 4Tab can use a small captured snapshot; if a useful snapshot cannot be obtained, it falls back to the app icon. These snapshots are kept in memory only and are discarded when the panel session ends.
+
+<p align="center">
+  <img width="702" height="929" alt="image" src="https://github.com/user-attachments/assets/031fdf20-f29f-48b6-999a-4173128609d0" />
+</p>
 
 ### Fullscreen games without dead tiles
 
@@ -213,6 +229,11 @@ msbuild 4Tab.sln /m /p:Configuration=Release /p:Platform=x64
 msbuild 4Tab.sln /m /p:Configuration=Release /p:Platform=x86
 msbuild 4Tab.sln /m /p:Configuration=Release /p:Platform=ARM64
 ```
+
+<p align="center">
+  <img width="602" height="464" alt="image" src="https://github.com/user-attachments/assets/7fe3dc4e-a833-4a3b-ad31-fce8b001498d" />
+</p>
+
 
 For Visual Studio 2022, append `/p:PlatformToolset=v143` to each command. The application is written as compact Win32 code and compiled as **C++23** from one source tree for all three architectures. Release builds use native compiler optimizations and link the C runtime statically. There are no per-architecture source forks or bundled third-party frameworks.
 

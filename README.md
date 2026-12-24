@@ -32,7 +32,7 @@ The goal is not to turn Alt+Tab into a separate task manager or compete on visua
 
 ## Download
 
-**Current source version: 4.21.** Download the latest continuous build for the architecture you use:
+**Current source version: 4.22.** Download the latest continuous build for the architecture you use:
 
 | Windows device | Download | Executable inside |
 |---|---|---|

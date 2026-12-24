@@ -1,4 +1,6 @@
-/* 4Tab.cpp — Build 4.21
+/* 4Tab.cpp — Build 4.22
+   Build 4.22: the About box drops the dead "timing statistics" double-click hint; the D2D text
+   layout cache holds 256 entries, so large sessions stop rebuilding layouts on every full paint.
    Build 4.21: speed and memory. The quick tap switches before the fullscreen classification;
    the working-set trim waits 60 s; d2d1, dwrite, hid and winmm are delay-loaded; the process
    asks for the segment heap; Debug links delayimp.lib. Settings, About and the info dialog now
@@ -705,9 +707,6 @@
      pointer swaps instead of free+realloc, the resident set is byte-bounded and evicted
      least-recently-released. The window cache and the collector's scratch buffers grow on
      demand to the real window count instead of assuming MAX_WINDOWS up front.
-   - Timing: a QPC micro-chronometer rings show / relayout / collector-pass / snapshot phases;
-     double-clicking the About dialog prints last/min/avg/max in µs — regressions are now
-     catchable without external instrumentation.
    - Taskbar at any edge (26H2): PanelAnchor=1 pins the panel to the edge that faces away from
      the taskbar instead of centring it in the work area; the edge is read from the AppBar
      windows of the panel's monitor (class + rect, message-free) with ABM_GETTASKBARPOS as the
@@ -10524,7 +10523,6 @@ static void AboutText(HWND h)
     AboutRendererRefresh();
     wnsprintfW(b, 256, L"%s: %s", Tr(L"Compiler"), cc);
     SetDlgItemTextW(h, IDC_ABOUT_CC, b);
-    SetDlgItemTextW(h, IDC_ABOUT_HINT, Tr(L"Double-click here for timing statistics"));
 }
 
 static INT_PTR CALLBACK AboutProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)

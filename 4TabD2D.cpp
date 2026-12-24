@@ -578,7 +578,7 @@ static ID2D1Bitmap* FsBitmapFor(ID2D1RenderTarget* rt, D2dOverlayState* s, const
    The alignment folds into the key: the helper bakes it into the layout at creation time
    (the format's alignment is only read then), so one shared format can serve LEADING and
    CENTER labels without call-site toggling racing the cache. */
-enum { TITLE_LAYOUT_CACHE_N = 128 };     /* 4.16: with more strings than slots every paint missed */
+enum { TITLE_LAYOUT_CACHE_N = 256 };     /* 4.16: with more strings than slots every paint missed */
 struct TitleLayoutEnt {
     IDWriteTextLayout* layout;
     UINT64 key;

@@ -32,7 +32,6 @@
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwrite.lib")
 
-#define RING_PAD_D       (RING_GAP_D + RING_DARK_D + RING_W_D + 3)
 
 static ID2D1Factory*   g_d2d;
 static IDWriteFactory* g_dwrite;
@@ -41,25 +40,14 @@ static void SnapCacheClear(D2dOverlayState* s);
 
 
 
-/* icon pixel layout made by the collector (4Tab.cpp IconPixelsMake): one heap block per
-   window holding a 32 px header icon followed by a 64 px fallback icon, top-down BGRA
-   premultiplied, stride = px * 4. Sizes are fixed, not dpi-scaled: DrawIconEx already
-   picked the best source frame at conversion time, and D2D scales the rest. */
-enum { ICON_PX_SMALL = 32, ICON_PX_BIG = 64 };
-
 static __forceinline D2D1_COLOR_F Rgb(COLORREF c, float a)
 {
     return D2D1::ColorF(GetRValue(c) / 255.f, GetGValue(c) / 255.f, GetBValue(c) / 255.f, a);
 }
 
-/* same bounded scaling as 4Tab.cpp's Sc(): every input is bounded (<= ~500 dp, dpi <= 480),
-   so one 32-bit imul plus a rounded division is exact — a single instruction sequence on
-   x86, x64 and ARM64, no MulDiv library call. */
-static __forceinline int Sc(int v, int dpi) { return (v * dpi + 48) / 96; }
-
 /* per-dpi layout metrics — recomputed only when dpi changes */
-struct Metrics {
-    int dpi, hdr, R, ic, ins, gap, dk, rw, tagH, pad, fb, iconX, textX, numW, numGap, strip, mx, searchTop;
+struct Metrics : TileMetrics {
+    int dpi;
 };
 static Metrics g_m;
 
@@ -67,23 +55,7 @@ static void MetricsEnsure(int dpi)
 {
     if (g_m.dpi == dpi) return;
     g_m.dpi = dpi;
-    g_m.hdr = Sc(HDR_H_D, dpi);
-    g_m.R = Sc(CORNER_D, dpi);
-    g_m.ic = Sc(ICON_D, dpi);
-    g_m.ins = Sc(THUMB_INSET_D, dpi);
-    g_m.gap = Sc(RING_GAP_D, dpi);
-    g_m.dk = Sc(RING_DARK_D, dpi);
-    g_m.rw = Sc(RING_W_D, dpi);
-    g_m.tagH = Sc(15, dpi);
-    g_m.pad = Sc(RING_PAD_D, dpi);
-    g_m.fb = Sc(THUMB_FALLBACK_D, dpi);
-    g_m.iconX = Sc(ICON_X_D, dpi);
-    g_m.textX = Sc(TEXT_X_D, dpi);
-    g_m.numW = Sc(16, dpi);
-    g_m.numGap = Sc(4, dpi);
-    g_m.strip = Sc(STRIP_D, dpi);
-    g_m.mx = Sc(MARGIN_X_D, dpi);
-    g_m.searchTop = Sc(8, dpi);
+    TileMetricsAt(&g_m, dpi);
 }
 
 extern "C" int D2dWarm(void)
@@ -390,7 +362,7 @@ static ID2D1Bitmap* BitmapFromPixels(D2dOverlayState* s, ID2D1RenderTarget* rt,
             return reinterpret_cast<ID2D1Bitmap*>(s->iconCache[i].bmp);
         }
     }
-    if (FAILED(rt->CreateBitmap(D2D1::SizeU(size, size), bits, size * 4u, bp, &bmp)))
+    if (FAILED(rt->CreateBitmap(D2D1::SizeU(size, size), bits, size << 2, bp, &bmp)))
         return nullptr;
     for (i = 0; i < 96 && slot < 0; i++)                 /* prefer a stale entry of this block */
         if (s->iconCache[i].px == bits) slot = i;
@@ -480,7 +452,7 @@ static ID2D1Bitmap* SnapBitmapFor(ID2D1RenderTarget* rt, D2dOverlayState* s, con
         }
     }
     if (FAILED(rt->CreateBitmap(D2D1::SizeU((UINT32)td->snapW, (UINT32)td->snapH),
-        td->snapBits, (UINT32)(td->snapW * 4), bp, &bmp)))
+        td->snapBits, (UINT32)(td->snapW << 2), bp, &bmp)))
         return nullptr;
     if (uw < td->snapW || uh < td->snapH) {               /* same single bilinear pass as FsBitmapFor */
         ID2D1BitmapRenderTarget* srt = nullptr;
@@ -539,7 +511,7 @@ static ID2D1Bitmap* FsBitmapFor(ID2D1RenderTarget* rt, D2dOverlayState* s, const
             return reinterpret_cast<ID2D1Bitmap*>(s->fsRing[i].bmp);
     if (!td->fsBits || td->fsW < 1 || td->fsH < 1) return nullptr;
     hr = rt->CreateBitmap(D2D1::SizeU((UINT32)td->fsW, (UINT32)td->fsH),
-        td->fsBits, (UINT32)(td->fsW * 4), bp, &src);
+        td->fsBits, (UINT32)(td->fsW << 2), bp, &src);
     if (FAILED(hr) || !src) { if (src) src->Release(); return nullptr; }
     pf = rt->GetPixelFormat();
     hr = rt->CreateCompatibleRenderTarget(
@@ -686,6 +658,10 @@ static void PaintTile(ID2D1RenderTarget* rt, D2dOverlayState* s, const D2dTileDe
     float rad = (float)m.R;
     int tagH = td->vdOrdinal > 0 ? m.tagH : 0;
     ID2D1SolidColorBrush* fill = td->sel ? br->fillSel : br->fillUnsel;
+    const int digit = td->tileIdx >= 0 && td->tileIdx < 10 && s->tfSmall;
+    TileBox box;
+    TileBoxesAt(&t, &m, tagH, td->audio, digit, &box);
+    const auto toF = [](const RECT& r) { return D2D1::RectF((float)r.left, (float)r.top, (float)r.right, (float)r.bottom); };
 
     /* Selection ring: match GDI PS_INSIDEFRAME pens. GDI draws the stroke entirely inside the
        expanded rect; D2D centres the stroke on the path, so inset the path by half the width. */
@@ -715,8 +691,7 @@ static void PaintTile(ID2D1RenderTarget* rt, D2dOverlayState* s, const D2dTileDe
     }
 
     {
-        D2D1_RECT_F brc = { (float)(t.left + m.ins), (float)(t.top + m.hdr),
-                            (float)(t.right - m.ins), (float)(t.bottom - m.ins - tagH) };
+        D2D1_RECT_F brc = toF(box.thumb);
         if (td->noThumb) {
             /* exclusive fullscreen: cached frame stretched over the area (monitor aspect);
                foreign desktop (Build 4.12): the snapshot aspect-fit and centred, the way
@@ -735,16 +710,15 @@ static void PaintTile(ID2D1RenderTarget* rt, D2dOverlayState* s, const D2dTileDe
             if (fsb) {
                 rt->DrawBitmap(fsb, brc, 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
             } else if (snb) {
-                float x = brc.left + (float)(((int)(brc.right - brc.left) - dw) / 2);
-                float y = brc.top + (float)(((int)(brc.bottom - brc.top) - dh) / 2);
+                float x = brc.left + (float)(((int)(brc.right - brc.left) - dw) >> 1);
+                float y = brc.top + (float)(((int)(brc.bottom - brc.top) - dh) >> 1);
                 rt->DrawBitmap(snb, D2D1::RectF(x, y, x + (float)dw, y + (float)dh), 1.f,
                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
             } else {
                 if (td->fsBits || (td->fsLabel && td->fsLabel[0])) rt->FillRectangle(brc, br->black);
                 if (td->iconPxF) {
                     if (ID2D1Bitmap* ib = BitmapFromPixels(s, rt, td->iconPxF, td->iconSer, ICON_PX_BIG)) {
-                        float x = (brc.left + brc.right - m.fb) * 0.5f;
-                        float y = (brc.top + brc.bottom - m.fb) * 0.5f;
+                        float x = (float)box.fbX, y = (float)box.fbY;
                         rt->DrawBitmap(ib, D2D1::RectF(x, y, x + m.fb, y + m.fb), 1.f,
                                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
                     }
@@ -779,11 +753,9 @@ static void PaintTile(ID2D1RenderTarget* rt, D2dOverlayState* s, const D2dTileDe
            title rect already shrank by the same width in 4Tab.cpp's D2dFillTiles caller.
            Build 4.05: the badge is the mute toggle — muted tiles draw the MDL2 mute glyph
            or strike through the note fallback, exactly like the GDI paint. */
-        RECT ar;
-        AudioBadgeRect(&t, m.hdr, m.numW, &ar);
-        WCHAR aglyph[2] = { (WCHAR)(s->glyphMdl ? (td->audioMuted ? 0xE74F : 0xE768) : 0x266A), 0 };
-        DrawCached(rt, reinterpret_cast<IDWriteTextFormat*>(s->tfGlyph), aglyph,
-                   D2D1::RectF((float)ar.left, (float)ar.top, (float)ar.right, (float)ar.bottom),
+        const RECT& ar = box.audio;
+        WCHAR aglyph[2] = { TileAudioGlyph(td->audioMuted, s->glyphMdl), 0 };
+        DrawCached(rt, reinterpret_cast<IDWriteTextFormat*>(s->tfGlyph), aglyph, toF(ar),
                    br->textDim, DWRITE_TEXT_ALIGNMENT_CENTER);
         if (td->audioMuted && !s->glyphMdl)               /* pre-Win10: strike the note */
             rt->DrawLine(D2D1::Point2F((float)ar.left + (ar.right - ar.left) * 0.25f,
@@ -794,44 +766,34 @@ static void PaintTile(ID2D1RenderTarget* rt, D2dOverlayState* s, const D2dTileDe
     }
 
     {
-        float xl = (float)(t.right - m.hdr), xt = (float)t.top;
-        float xr = (float)t.right, xb = (float)(t.top + m.hdr);
         if (td->hot && td->hotX)
-            rt->FillRectangle(D2D1::RectF(xl, xt, xr, xb), br->close);
+            rt->FillRectangle(toF(box.close), br->close);
         if (td->hot && s->tfGlyph) {
             /* GDI CloseGlyph(): U+E8BB (MDL2) or U+00D7 (Segoe UI fallback). */
             WCHAR glyph[2] = { (WCHAR)(s->glyphMdl ? 0xE8BB : 0x00D7), 0 };
             DrawCached(rt, reinterpret_cast<IDWriteTextFormat*>(s->tfGlyph), glyph,
-                       D2D1::RectF(xl, xt, xr, xb),
+                       toF(box.close),
                        (td->hotX && br->white) ? br->white : br->text, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
     }
 
     if (td->iconPxS) {
         if (ID2D1Bitmap* sm = BitmapFromPixels(s, rt, td->iconPxS, td->iconSer, ICON_PX_SMALL)) {
-            float x = (float)(t.left + m.iconX);
-            float y = (float)(t.top + (m.hdr - m.ic) / 2);
+            float x = (float)box.iconX, y = (float)box.iconY;
             rt->DrawBitmap(sm, D2D1::RectF(x, y, x + m.ic, y + m.ic), 1.f,
                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
         }
     }
 
     {
-        float titleL = (float)(t.left + m.textX);
-        float titleR = (float)(t.right - m.hdr);
-        float top = (float)t.top, bot = (float)(t.top + m.hdr);
+        float titleL = (float)box.title.left;
+        float titleR = (float)box.title.right;
+        float top = (float)box.title.top, bot = (float)box.title.bottom;
 
-        if (td->audio) {
-            /* the speaker badge hugs the close box: everything textual shifts left of it */
-            titleR -= (float)(m.numW + m.numGap);
-        }
-        if (td->tileIdx >= 0 && td->tileIdx < 10 && s->tfSmall) {
-            WCHAR num[2] = { (WCHAR)(td->tileIdx < 9 ? L'1' + td->tileIdx : L'0'), 0 };
-            float nrL = titleR - (float)m.numW;
+        if (digit) {
+            WCHAR num[2] = { TileDigit(td->tileIdx), 0 };
             auto* tf = reinterpret_cast<IDWriteTextFormat*>(s->tfSmall);
-            DrawCached(rt, tf, num, D2D1::RectF(nrL, top, titleR, bot), br->textDim,
-                       DWRITE_TEXT_ALIGNMENT_TRAILING);
-            titleR = nrL - (float)m.numGap;
+            DrawCached(rt, tf, num, toF(box.num), br->textDim, DWRITE_TEXT_ALIGNMENT_TRAILING);
         }
         if (s->tfTitle && td->titleLen && titleR > titleL) {
             /* Reuse IDWriteTextLayout when title + max width + dpi + alignment are unchanged. */
@@ -856,17 +818,16 @@ static void PaintTile(ID2D1RenderTarget* rt, D2dOverlayState* s, const D2dTileDe
         /* cached like the title: a full paint draws one of these per foreign tile, and the
            strings repeat across every repaint of the session */
         auto* tf = reinterpret_cast<IDWriteTextFormat*>(s->tfSmall);
-        float maxW = (float)(t.right - t.left - 2 * m.ins);
+        float maxW = (float)(box.tag.right - box.tag.left);
         IDWriteTextLayout* lay = TitleLayoutGet(tf, td->vdLabel, td->vdLabelLen, maxW,
                                                 (float)tagH, g_m.dpi, DWRITE_TEXT_ALIGNMENT_CENTER);
         if (lay) {
-            rt->DrawTextLayout(D2D1::Point2F((float)(t.left + m.ins), (float)(t.bottom - m.ins - tagH)),
+            rt->DrawTextLayout(D2D1::Point2F((float)box.tag.left, (float)box.tag.top),
                                lay, br->textDim, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         } else {
             tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             rt->DrawText(td->vdLabel, (UINT32)td->vdLabelLen, tf,
-                         D2D1::RectF((float)(t.left + m.ins), (float)(t.bottom - m.ins - tagH),
-                                     (float)(t.right - m.ins), (float)(t.bottom - m.ins)),
+                         toF(box.tag),
                          br->textDim, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
         }
     }
@@ -918,6 +879,8 @@ static void PaintScene(D2dOverlayState* s, ID2D1RenderTarget* rt, FrameBrushes* 
 {
     auto* tf = reinterpret_cast<IDWriteTextFormat*>(s->tfSearch);
     const bool search = tf && searchLabel && searchLabel[0];
+    if (search)                                       /* scrolled tiles pass under the search strip */
+        rt->PushAxisAlignedClip(D2D1::RectF(0.f, (float)g_m.strip, (float)bw, (float)bh), D2D1_ANTIALIAS_MODE_ALIASED);
     for (int i = 0; i < nTiles; i++) {
         if (clip) {
             const RECT& t = tiles[i].tr;
@@ -927,6 +890,7 @@ static void PaintScene(D2dOverlayState* s, ID2D1RenderTarget* rt, FrameBrushes* 
         }
         PaintTile(rt, s, &tiles[i], br);
     }
+    if (search) rt->PopAxisAlignedClip();
     /* Build 4.08: the UseScrollbar strip, Windows 11 style — a thin capsule, no track at rest,
        both drawn only when the theme carries them (full paints set sbOn; a dirty pass's theme
        has it zeroed and never crosses the strip; ScrollbarRepaint sends a strip-only pass). */
@@ -1051,8 +1015,30 @@ extern "C" int D2dRenderDirty(D2dOverlayState* s, HDC hdc, int bw, int bh, int d
    swapchain attached to a DirectComposition visual. D2D draws into buffer 0 via one shared
    ID2D1DeviceContext (fonts, brushes, icon cache shared across monitors). No CPU DIB,
    GetDC, BitBlt, UpdateLayeredWindow or GPU readback. UI-thread only. */
-typedef HRESULT (WINAPI *PFN_D3D11CreateDevicePanel)(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT,
+typedef HRESULT (WINAPI *PFN_D3D11CreateDevice)(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT,
     const D3D_FEATURE_LEVEL*, UINT, UINT, ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
+
+/* The one hardware device factory, for the panel and Find My Mouse (never WARP: GDI beats a
+   software D2D surface). Both draw on the UI thread only, hence the single-threaded flags. Older
+   runtimes answer E_INVALIDARG to 11_1, so retry without it. One frame of queue: these are
+   interactive overlays, obsolete frames are useless. ctx may be NULL. */
+static HRESULT D3dCreateHardware(PFN_D3D11CreateDevice p, ID3D11Device** out, ID3D11DeviceContext** ctx)
+{
+    static const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
+                                                D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
+    const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED |
+                       D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
+    IDXGIDevice1* dxgi1 = nullptr;
+    HRESULT hr = p(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, flags, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION, out, NULL, ctx);
+    if (hr == E_INVALIDARG)
+        hr = p(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, flags, levels + 1, ARRAYSIZE(levels) - 1, D3D11_SDK_VERSION, out, NULL, ctx);
+    if (SUCCEEDED(hr) && *out && SUCCEEDED((*out)->QueryInterface(__uuidof(IDXGIDevice1), (void**)&dxgi1)) && dxgi1) {
+        dxgi1->SetMaximumFrameLatency(1);
+        dxgi1->Release();
+    }
+    return hr;
+}
+
 typedef HRESULT (WINAPI *PFN_DCompCreatePanel)(IUnknown*, REFIID, void**);
 
 static HMODULE              g_gpuD3dMod, g_gpuDcompMod;
@@ -1194,40 +1180,13 @@ static int GpuPanelDeviceEnsure(void)
         if (!g_gpuD3dMod) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_D3D_LIBRARY, HRESULT_FROM_WIN32(GetLastError())); goto fail; }
     }
     if (!g_gpuD3d) {
-        PFN_D3D11CreateDevicePanel p = (PFN_D3D11CreateDevicePanel)GetProcAddress(g_gpuD3dMod, "D3D11CreateDevice");
-        /* Prefer 11_1; some older runtimes reject it with E_INVALIDARG — retry without it. */
-        static const D3D_FEATURE_LEVEL levels[] = {
-            D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0
-        };
-        static const D3D_FEATURE_LEVEL levelsCompat[] = {
-            D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0
-        };
+        PFN_D3D11CreateDevice p = (PFN_D3D11CreateDevice)GetProcAddress(g_gpuD3dMod, "D3D11CreateDevice");
         if (!p) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_D3D_LIBRARY, HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND)); goto fail; }
-        hr = p(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
-               D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED |
-                   D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
-               levels, ARRAYSIZE(levels), D3D11_SDK_VERSION, &g_gpuD3d, NULL, &g_gpuD3dCtx);
-        if (hr == E_INVALIDARG) {
-            if (g_gpuD3d) { g_gpuD3d->Release(); g_gpuD3d = nullptr; }
-            if (g_gpuD3dCtx) { g_gpuD3dCtx->Release(); g_gpuD3dCtx = nullptr; }
-            hr = p(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
-                   D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED |
-                   D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
-                   levelsCompat, ARRAYSIZE(levelsCompat), D3D11_SDK_VERSION, &g_gpuD3d, NULL, &g_gpuD3dCtx);
-        }
+        hr = D3dCreateHardware(p, &g_gpuD3d, &g_gpuD3dCtx);
         if (FAILED(hr) || !g_gpuD3d || !g_gpuD3dCtx) {
             if (g_gpuD3d) { g_gpuD3d->Release(); g_gpuD3d = nullptr; }
             if (g_gpuD3dCtx) { g_gpuD3dCtx->Release(); g_gpuD3dCtx = nullptr; }
             D2dGpuPanelSetFailure(D2D_GPU_FAIL_D3D_CREATE, FAILED(hr) ? hr : E_POINTER); goto fail;
-        }
-        /* The switcher is an interactive overlay, not a video player: avoid a deep queue of
-           obsolete frames. IDXGIDevice1 is optional on older runtimes; failure is harmless. */
-        {
-            IDXGIDevice1* dxgi1 = nullptr;
-            if (SUCCEEDED(g_gpuD3d->QueryInterface(__uuidof(IDXGIDevice1), (void**)&dxgi1)) && dxgi1) {
-                dxgi1->SetMaximumFrameLatency(1);
-                dxgi1->Release();
-            }
         }
     }
     if (!g_gpuD2d) {
@@ -1339,7 +1298,7 @@ static int GpuPanelCreateSwapChain(D2dGpuPanelState* s, HWND hwnd, int w, int h)
     s->hwnd = hwnd;
     s->width = (UINT)w; s->height = (UINT)h;
     s->pending = 0;
-    s->bytes = (UINT64)(UINT)w * (UINT64)(UINT)h * 4u * 2u;
+    s->bytes = ((UINT64)(UINT)w * (UINT64)(UINT)h) << 3;
     g_gpuPanelBytes += s->bytes;
     return 1;
 }
@@ -1390,7 +1349,7 @@ extern "C" int D2dGpuPanelRender(D2dGpuPanelState* s, HWND hwnd, int bw, int bh,
         D2dGpuPanelSetFailure(D2D_GPU_FAIL_ARGUMENT, E_INVALIDARG); return 0;
     }
 
-    need = (UINT64)(UINT)bw * (UINT64)(UINT)bh * 8u;
+    need = ((UINT64)(UINT)bw * (UINT64)(UINT)bh) << 3;
     if (!GpuPanelDeviceEnsure()) return 0;
     if (s->swapChain && s->hwnd != hwnd) D2dGpuPanelFree(s);
     if (!s->swapChain || s->width != (UINT)bw || s->height != (UINT)bh) {
@@ -1586,37 +1545,7 @@ extern "C" void D2dGpuPanelInvalidateFrameBitmap(void)
    making the one-pass fill over the update rect pixel-equivalent to the GDI restore+carve.
    The fill rect is integer-aligned to the drawable region, so COPY's aliased primitive
    edges cost nothing, and the gradient interior stays per-pixel smooth. */
-typedef HRESULT (WINAPI *PFN_D3D11CreateDevice)(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT,
-    const D3D_FEATURE_LEVEL*, UINT, UINT, ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
 typedef HRESULT (WINAPI *PFN_DCompCreate2)(IUnknown*, REFIID, void**);
-
-/* Windows 8 / older D3D runtimes can return E_INVALIDARG when feature level 11_1 is
-   included in the requested list. Retry the same driver with the broadly supported list. */
-static HRESULT FmmCreateD3dCompat(PFN_D3D11CreateDevice p, D3D_DRIVER_TYPE type,
-                                  ID3D11Device** out)
-{
-    static const D3D_FEATURE_LEVEL all[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
-                                              D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
-    static const D3D_FEATURE_LEVEL compat[] = { D3D_FEATURE_LEVEL_11_0,
-                                                 D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
-    HRESULT hr;
-    if (!p || !out) return E_INVALIDARG;
-    *out = nullptr;
-    /* FMM creates, draws and releases every D3D/D2D object on the UI thread. The matching
-       single-threaded flags avoid driver/runtime locking that this renderer never needs. */
-    hr = p(NULL, type, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED |
-                   D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
-           all, (UINT)(sizeof(all) / sizeof(all[0])), D3D11_SDK_VERSION, out, NULL, NULL);
-    if (hr == E_INVALIDARG) {
-        if (*out) { (*out)->Release(); *out = nullptr; }
-        hr = p(NULL, type, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED |
-                   D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
-               compat, (UINT)(sizeof(compat) / sizeof(compat[0])),
-               D3D11_SDK_VERSION, out, NULL, NULL);
-    }
-    if (FAILED(hr) && *out) { (*out)->Release(); *out = nullptr; }
-    return hr;
-}
 
 static ID2D1RadialGradientBrush*  g_fmmBr;
 static int                        g_fmmBrDim = -1;
@@ -1648,16 +1577,8 @@ extern "C" int FmmD2dWarm(void)
         }
         p = (PFN_D3D11CreateDevice)GetProcAddress(g_hD3d11, "D3D11CreateDevice");
         if (!p) { FmmD2dShutdown(); return 0; }
-        hr = FmmCreateD3dCompat(p, D3D_DRIVER_TYPE_HARDWARE, &g_fmmD3d);
-        /* Do not use WARP: GDI is faster than a software D2D full-monitor surface. */
+        hr = D3dCreateHardware(p, &g_fmmD3d, NULL);
         if (FAILED(hr) || !g_fmmD3d) { FmmD2dShutdown(); return 0; }
-        {
-            IDXGIDevice1* dxgi1 = nullptr;
-            if (SUCCEEDED(g_fmmD3d->QueryInterface(__uuidof(IDXGIDevice1), (void**)&dxgi1)) && dxgi1) {
-                dxgi1->SetMaximumFrameLatency(1);
-                dxgi1->Release();
-            }
-        }
     }
     if (!g_fmmDev) {
         hr = g_fmmD3d->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgi);
@@ -1926,8 +1847,8 @@ extern "C" int FmmD2dRender(FmmD2dMon* s, int cx, int cy, int r, const RECT* dir
        one is rendered again only past 2x magnification or 1.25x reduction, so the 200 % entry
        zoom does not leave a sprite four times too big for the rest of the session. */
     if (cx + half > 0 && cx - half < s->w && cy + half > 0 && cy - half < s->h &&
-        (!s->spot || want > s->half * 2 || want * 5 < s->half * 4)) {
-        IDCompositionSurface* spot = FmmSurfaceMake(want * 2, want, r, dim);
+        (!s->spot || want > (s->half << 1) || want * 5 < (s->half << 2))) {
+        IDCompositionSurface* spot = FmmSurfaceMake(want << 1, want, r, dim);
         if (!spot) { FmmD2dDropSurface(s); return 0; }
         if (FAILED(reinterpret_cast<IDCompositionVisual*>(s->part[0])->SetContent(spot))) {
             spot->Release();

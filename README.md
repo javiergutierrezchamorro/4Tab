@@ -32,7 +32,7 @@ The goal is not to turn Alt+Tab into a separate task manager or compete on visua
 
 ## Download
 
-**Current source version: 4.22.** Download the latest continuous build for the architecture you use:
+**Current source version: 4.29.** Download the latest continuous build for the architecture you use:
 
 | Windows device | Download | Executable inside |
 |---|---|---|
@@ -209,7 +209,7 @@ The tray menu provides **Open**, **Settings**, **About**, **Check for updates**,
 
 ## Built-in updater
 
-4Tab can check GitHub for a newer continuous build in the background, with automatic checks throttled to no more than once a week. You can also start a check manually from Settings or the tray menu.
+4Tab can check the `4Tab.zip` at the root of the repository for a newer build in the background, with automatic checks throttled to no more than once a week. You can also start a check manually from Settings or the tray menu.
 
 The updater downloads the ZIP for the current architecture, validates its expected contents and CRCs, compares the executable's embedded version information with the running build, and stages the executable and language catalogues together. A newer build is applied on the next start and 4Tab relaunches into the updated version; an older package is not used to roll the app back.
 

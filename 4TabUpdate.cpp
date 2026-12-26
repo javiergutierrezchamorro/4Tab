@@ -2,8 +2,8 @@
    ---------------------------------------------------------------------------------------
    4More's tested update mechanics, ported to 4Tab (built as C++23 like the rest):
 
-   CHECK   The continuous release ZIP for this architecture is fetched from GitHub
-           (github.com/.../releases/download/continuous/4Tab-<arch>.zip). The VERSIONINFO
+   CHECK   The 4Tab.zip at the root of the repository (main) is fetched from GitHub
+           (github.com/.../raw/main/4Tab.zip). The VERSIONINFO
            quad of the EXE member inside is compared against the running EXE's — a stale
            or equal package can never roll a build back.
    STAGE   When strictly newer, the EXE member and every language catalogue in the ZIP
@@ -31,24 +31,21 @@
 
 /* ---- this build's identity inside the release ZIP (names from build.yml) ---- */
 #if defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__aarch64__)
-#define UPD_ARCH        L"ARM64"
 #define UPD_MEMBER      "4TabA64.exe"
 #define UPD_MACHINE     0xAA64
 #elif defined(_M_X64) || defined(__x86_64__)
-#define UPD_ARCH        L"x64"
 #define UPD_MEMBER      "4Tab64.exe"
 #define UPD_MACHINE     0x8664
 #else
-#define UPD_ARCH        L"x86"
 #define UPD_MEMBER      "4Tab32.exe"
 #define UPD_MACHINE     0x14C
 #endif
 
 #define UPD_HOST        L"github.com"
-#define UPD_ZIPPATH     L"/javiergutierrezchamorro/4Tab/releases/download/continuous/4Tab-" UPD_ARCH L".zip"
+#define UPD_ZIPPATH     L"/javiergutierrezchamorro/4Tab/raw/main/4Tab.zip"   /* the hand-made ZIP at the repository root: all three EXEs + catalogues */
 #define UPD_UA          L"4Tab"
 #define UPD_TIMEOUT_MS  10000                        /* connect/send/receive; fail fast when offline */
-#define UPD_CAP         (4u * 1024u * 1024u)         /* whole-ZIP cap: release zips are ~100 KB */
+#define UPD_CAP         (4u * 1024u * 1024u)         /* whole-ZIP cap: the three-architecture ZIP is ~600 KB */
 #define UPD_EXE_CAP     (32u * 1024u * 1024u)        /* bounded executable member */
 #define UPD_INI_CAP     (256u * 1024u)               /* catalogues are tiny; cap ZIP bombs early */
 #define UPD_THROTTLE    (7LL * 86400LL)              /* one real fetch per week at most */
@@ -553,7 +550,7 @@ static int UpdVerFromMem(const BYTE* p, size_t cb, ULONGLONG* pqVer, WCHAR* pszT
         if (nNamed) return 0;                           /* strict: ids only */
         oPick = 0; havePick = 0;
         for (i = 0; i < nId; i++) {
-            size_t oEnt = o + 16 + i * 8;
+            size_t oEnt = o + 16 + (i << 3);
             if (oEnt > cb || cb - oEnt < 8) return 0;
             if (lvl == 0 && UpdRd32(p + oEnt) != 16) continue;
             oPick = oEnt;
@@ -599,7 +596,7 @@ static int UpdVerFromMem(const BYTE* p, size_t cb, ULONGLONG* pqVer, WCHAR* pszT
     /* The ProductVersion string lives in the StringFileInfo that follows. */
     if (pszText && cchText > 0) {
         const WCHAR* blob = (const WCHAR*)v;           /* v is two-byte aligned above */
-        int cchBlob = (int)(wLen / 2);
+        int cchBlob = (int)(wLen >> 1);
         j = 0;
         while (j + 14 <= cchBlob && !UpdWcsEq(blob + j, prodKey, 14)) j++;
         if (j + 14 <= cchBlob) {
@@ -737,7 +734,7 @@ static BOOL UpdFetch(BYTE** ppBody, DWORD* pcbBody)
             BYTE* bigger;
             DWORD next;
             if (cap >= UPD_CAP) goto fail;              /* refuse a response beyond the hard cap */
-            next = cap < UPD_CAP / 2 ? cap * 2 : UPD_CAP;
+            next = cap < UPD_CAP / 2 ? cap << 1 : UPD_CAP;
             bigger = (BYTE*)realloc(body, next);
             if (!bigger) goto fail;
             body = bigger;
@@ -960,7 +957,7 @@ int UpdAutoDue(void)
     if (!ini) return 0;
     if (!GetPrivateProfileIntW(L"Settings", L"UpdateCheck", 1, ini)) return 0;
     last = (long)GetPrivateProfileIntW(L"Settings", L"LastUpdateCheck", 0, ini);
-    return last <= 0 || UpdNow() - last >= UPD_THROTTLE;
+    return last <= 0 || last > UpdNow() || UpdNow() - last >= UPD_THROTTLE;   /* a stamp from the future (clock was wrong) is stale */
 }
 
 long UpdLastCheckTime(void)
@@ -990,9 +987,13 @@ void UpdApplyStaged(void)
     WIN32_FIND_DATAW fd;
     HANDLE h;
     WCHAR pat[MAX_PATH];
+    int stale = 0;
     if (!UpdInitPaths()) return;
     if (GetFileAttributesW(s_upd.szNew) != INVALID_FILE_ATTRIBUTES) {
-        if (!UpdPeMachineOk(s_upd.szNew)) {
+        ULONGLONG qCur = 0, qNew = 0;
+        /* staged before the user installed something as new or newer by hand: never go back */
+        if (UpdVerFile(s_upd.szNew, &qNew) && UpdVerFile(s_upd.szExe, &qCur) && qNew <= qCur) stale = 1;
+        if (stale || !UpdPeMachineOk(s_upd.szNew)) {
             DeleteFileW(s_upd.szNew);                   /* corrupt while parked: drop it */
         } else {
             DeleteFileW(s_upd.szOld);                   /* retire the previous update's leftover */
@@ -1015,7 +1016,8 @@ void UpdApplyStaged(void)
             wnsprintfW(src, MAX_PATH, L"%s\\%s", s_upd.szDir, fd.cFileName);
             lstrcpynW(dst, src, MAX_PATH);
             dst[lstrlenW(src) - 4] = 0;                 /* strip ".new" */
-            MoveFileExW(src, dst, MOVEFILE_REPLACE_EXISTING);
+            if (stale) DeleteFileW(src);
+            else MoveFileExW(src, dst, MOVEFILE_REPLACE_EXISTING);
         } while (FindNextFileW(h, &fd));
         FindClose(h);
     }

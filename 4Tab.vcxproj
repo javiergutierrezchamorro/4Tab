@@ -213,7 +213,7 @@
       <CompileAs>CompileAsCpp</CompileAs>
       <RemoveUnreferencedCodeData>true</RemoveUnreferencedCodeData>
       <EnableEnhancedInstructionSet>StreamingSIMDExtensions2</EnableEnhancedInstructionSet>
-      <ExceptionHandling>Sync</ExceptionHandling>
+      <ExceptionHandling>false</ExceptionHandling>
       <RuntimeTypeInfo>false</RuntimeTypeInfo>
       <AdditionalOptions>/utf-8 /Gw /Ob3 /Zc:inline %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
@@ -265,7 +265,7 @@
       <LanguageStandard>stdcpp23</LanguageStandard>
       <CompileAs>CompileAsCpp</CompileAs>
       <RemoveUnreferencedCodeData>true</RemoveUnreferencedCodeData>
-      <ExceptionHandling>Sync</ExceptionHandling>
+      <ExceptionHandling>false</ExceptionHandling>
       <RuntimeTypeInfo>false</RuntimeTypeInfo>
       <AdditionalOptions>/utf-8 /Gw /Ob3 /Zc:inline %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
@@ -340,7 +340,7 @@
       <LanguageStandard>stdcpp23</LanguageStandard>
       <CompileAs>CompileAsCpp</CompileAs>
       <RemoveUnreferencedCodeData>true</RemoveUnreferencedCodeData>
-      <ExceptionHandling>Sync</ExceptionHandling>
+      <ExceptionHandling>false</ExceptionHandling>
       <RuntimeTypeInfo>false</RuntimeTypeInfo>
       <AdditionalOptions>/utf-8 /Gw /Ob3 /Zc:inline %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>

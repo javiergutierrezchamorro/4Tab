@@ -100,3 +100,6 @@ Source of truth: the code and its comments; when README.md and the code disagree
 - **Shake detector**: streaming per-axis stroke counter (`ShakeAxisFeed`), never a ring of raw mouse points (the hook sees up to 1000 moves/s). Its poll timer runs only while Find My Mouse + shake are enabled and 4Tab is not paused (`ShakeTimerSync`).
 - **DIB pool** (`DibAcquire/DibRelease/DibDiscard/DibPoolAge`): both the UI and the collector thread use it, so it is behind an SRW lock. Free surfaces are capped (`DIB_POOL_KEEP`) and aged out by the watchdog (`DIB_IDLE_MS`). Anything holding screen content (frame cache) or a huge texture (Find My Mouse dim) must be `DibDiscard`ed, never `DibRelease`d.
 - **Shake poll** (`ShakeArmTick`) only ever arms the detector (and only when idle); it must not disarm because input is flowing — that is the hook's `SHAKE_RESUME_MS`. Disarming on activity cancels shakes in progress.
+
+- Renderer fallback is retried: `GpuRearm` (system events refill 3 tries; the idle trim spends them). Never call it from a paint path or under `g_csWin`.
+- Tile metrics, rectangles and glyphs live once in `4TabD2D.h` (`TileMetricsAt`, `TileBoxesAt`): both painters use them, never recompute locally.

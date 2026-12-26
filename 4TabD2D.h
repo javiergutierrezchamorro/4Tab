@@ -49,12 +49,88 @@
    header band. The GDI paint, the Direct2D paint and the click hit-test (AudioBadgeHit in
    4Tab.cpp) all derive it from here so the three can never drift: both renderers scale
    their metrics with the same Sc() macro, so one client-coordinate rect serves both. */
+/* One source for both painters: scaling, per-dpi metrics, the rectangles inside a tile and the
+   glyphs it shows. 4Tab.cpp (GDI) and 4TabD2D.cpp (Direct2D) only differ in how they draw. */
+static __inline int Sc(int v, int dpi) { return (v * dpi + 48) / 96; }
+
+/* icon pixel blocks, top-down premultiplied BGRA: the 32 px header icon, followed by a pointer to
+   the 64 px no-thumbnail icon, which stays NULL until a tile actually needs it */
+#define ICON_PX_SMALL 32
+#define ICON_PX_BIG   64
+#define ICON_PX_OFFB  (ICON_PX_SMALL * (ICON_PX_SMALL << 2))
+
+typedef struct TileMetrics {
+    int hdr, R, ic, ins, gap, dk, rw, tagH, pad, fb, iconX, textX, numW, numGap, strip, mx, searchTop;
+} TileMetrics;
+
+static __inline void TileMetricsAt(TileMetrics* m, int dpi)
+{
+    m->hdr = Sc(HDR_H_D, dpi);
+    m->R = Sc(CORNER_D, dpi);
+    m->ic = Sc(ICON_D, dpi);
+    m->ins = Sc(THUMB_INSET_D, dpi);
+    m->gap = Sc(RING_GAP_D, dpi);
+    m->dk = Sc(RING_DARK_D, dpi);
+    m->rw = Sc(RING_W_D, dpi);
+    m->tagH = Sc(15, dpi);
+    m->pad = Sc(RING_GAP_D + RING_DARK_D + RING_W_D + 3, dpi); /* selection ring + slack */
+    m->fb = Sc(THUMB_FALLBACK_D, dpi);
+    m->iconX = Sc(ICON_X_D, dpi);
+    m->textX = Sc(TEXT_X_D, dpi);
+    m->numW = Sc(16, dpi);
+    m->numGap = Sc(4, dpi);
+    m->strip = Sc(STRIP_D, dpi);
+    m->mx = Sc(MARGIN_X_D, dpi);
+    m->searchTop = Sc(8, dpi);
+}
+
+/* a held press shrinks the whole card ~4.6 % around its centre */
+static __inline void TilePressShrink(RECT* t)
+{
+    int dx = (t->right - t->left) / 44, dy = (t->bottom - t->top) / 44;
+    t->left += dx; t->right -= dx; t->top += dy; t->bottom -= dy;
+}
+
+/* the tenth tile answers to 0 */
+static __inline WCHAR TileDigit(int idx) { return (WCHAR)(idx < 9 ? L'1' + idx : L'0'); }
+static __inline WCHAR TileAudioGlyph(int muted, int mdl) { return (WCHAR)(mdl ? (muted ? 0xE74F : 0xE768) : 0x266A); }
+
 static __inline void AudioBadgeRect(const RECT* t, int hdr, int numW, RECT* ar)
 {
     ar->right  = t->right - hdr;
     ar->left   = ar->right - numW;
     ar->top    = t->top;
     ar->bottom = t->top + hdr;
+}
+
+typedef struct TileBox {
+    RECT thumb, close, audio, num, title, tag;
+    int iconX, iconY;          /* header icon */
+    int fbX, fbY;              /* centred no-thumbnail icon */
+} TileBox;
+
+/* audio and num are only meaningful when the tile has a speaker badge / a jump digit */
+static __inline void TileBoxesAt(const RECT* t, const TileMetrics* m, int tagH, int audio, int digit, TileBox* b)
+{
+    b->thumb.left = t->left + m->ins; b->thumb.top = t->top + m->hdr;
+    b->thumb.right = t->right - m->ins; b->thumb.bottom = t->bottom - m->ins - tagH;
+    b->close.left = t->right - m->hdr; b->close.top = t->top; b->close.right = t->right; b->close.bottom = t->top + m->hdr;
+    b->title.left = t->left + m->textX; b->title.top = t->top; b->title.right = b->close.left; b->title.bottom = b->close.bottom;
+    if (audio) {
+        AudioBadgeRect(t, m->hdr, m->numW, &b->audio);
+        b->title.right = b->audio.left - m->numGap;
+    }
+    if (digit) {
+        b->num = b->title;
+        b->num.left = b->title.right - m->numW;
+        b->title.right = b->num.left - m->numGap;
+    }
+    b->tag.left = b->thumb.left; b->tag.right = b->thumb.right;
+    b->tag.top = t->bottom - m->ins - tagH; b->tag.bottom = t->bottom - m->ins;
+    b->iconX = t->left + m->iconX;
+    b->iconY = t->top + ((m->hdr - m->ic) >> 1);
+    b->fbX = (b->thumb.left + b->thumb.right - m->fb) / 2;
+    b->fbY = (b->thumb.top + b->thumb.bottom - m->fb) / 2;
 }
 
 #ifdef __cplusplus

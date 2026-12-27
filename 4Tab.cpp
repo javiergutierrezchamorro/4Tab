@@ -1,4 +1,41 @@
-/* 4Tab.cpp — Build 4.35
+/* 4Tab.cpp — Build 4.36
+   Build 4.36: the show stops repeating the collection the Alt-down already did, filtered tiles keep
+   their DWM registrations parked, and the GDI move-selection touches only the pixels the ring moves.
+   - WM_APP_ASYNC wp=2 already runs FastCollect on the UI thread before PrePaintIdle; a snapshot
+     younger than COLLECT_FRESH_MS (50 ms) now answers the show as-is and the second full walk
+     (EnumWindows + one DWM cloak RPC per candidate + per-tile monitor/rect/title — ~3 ms with 38
+     windows) leaves the latency-critical path. The generation bump rides the collect: skipping it
+     keeps the titles settled, so the collector does not re-read them over SendMessageTimeout either.
+     Drift inside the window is absorbed by commit revalidation (SwitchToWindow revalidates every
+     step) and the first reconcile poll.
+   - A tile that merely leaves the list (search narrowing, Shift hidden, monitor filter) keeps its
+     registration parked — fVisible FALSE, empty rect — exactly like HideThumbs and the fsClass-2
+     park. Re-entering the list is one DwmUpdateThumbnailProperties instead of unregister + register
+     + query-source-size. Registrations still die with the window (ClearThumbs), the session
+     (DestroyThumbs) and the slot widen (EnsureThumbSlots); the three former park copies are one
+     ThumbPark helper and HideThumbs no longer re-parks thumbs that are parked already.
+   - WM_APP_SHOWEXCL: when the Shift toggle does not change the tile set (no excluded windows) the
+     handler returns after RebuildTiles with the selection restored — no relayout, no repaint, no
+     DWM pass. After a real relayout the viewport follows the selection (PanelEnsureVisible), like
+     search and reconcile do: revealed excluded tiles outside the viewport could not be seen before.
+   - The Shift reveal state reads THE EVENT, not the async table for the event's own key: inside a
+     low-level hook GetAsyncKeyState can lag the key being processed, so a fast second press read
+     as up (the excluded tiles vanished) and its release read as down (they came back). On an up
+     event only the other Shift's settled async state can keep the list revealed.
+   - GDI move-selection: the shape rescan and the pixel copy are limited to the RING BAND (the tile
+     rect inflated by gap+dk+rw, four strips), not tile+pad; PaintSelRingGdi already excluded the
+     tile interior from the clip, so the old rect re-processed about 4x the pixels the ring touches.
+   - /timing: "open after Alt pre-paint" reproduces the real Alt-down (FastCollect before
+     PrePaintIdle, unmeasured, riding Alt's travel) and measures the Tab-to-visible show with the
+     freshness skip applied; the cold and warm shows still re-collect (s_collectTick = 0 first) so
+     their numbers stay comparable across builds.
+   - Maintenance: a resource audit walked every acquire/release pair across the three sources (heap,
+     GDI, USER, DWM thumbnails, hooks, COM, D3D/D2D/DComp) — no leaks; the dead-symbol sweep and the
+     local-variable analyzer report zero; the release checks now really parse the UTF-16 catalogues
+     (the BOM kept the [UI] section from ever being read before) and found five catalogues written
+     mostly with CRLF, normalized to LF; the timing harness reuses GpuStampInvalidateAll.
+   - Version: APP_VERSION, VERSIONINFO, the assembly manifest (which had drifted back to 4.0.34.0)
+     and the README moved together to 4.36.
    Build 4.35: Exclude / Remove-from-Exclusion (F10 + context menu); Shift lists excluded tiles
    in gray; new preference "Use Windows Alt-Tab in full screen games" (off by default); session-
    only exclusion flag on WinInfo. Hot-path: folded MatchSearch (no StrStrIW), skip GdiFlush on
@@ -1306,6 +1343,7 @@ typedef LONG NTSTATUS;               /* hidpi.h needs it; WIN32_LEAN_AND_MEAN le
                                               on the hook thread count too (the PowerToys rule) */
 #define KEY_COLOR       RGB(255, 0, 255)   /* transparent colour of the front window */
 #define COLLECT_BUDGET_MS 150              /* collector-thread budget per pass (ms) */
+#define COLLECT_FRESH_MS 50                /* a snapshot this young answers the show as-is (Build 4.36) */
 #define TITLE_TIMEOUT_MS  40               /* collector: WM_GETTEXT timeout per window (ms) */
 #define ICON_TIMEOUT_MS   10               /* collector: WM_GETICON timeout per attempt (ms) */
 #define AUMID_ICON_PX     48               /* shell icon size fetched for Store apps (64 on high-dpi) */
@@ -1755,7 +1793,7 @@ static HANDLE    g_hColThread, g_hColWake;
 static BYTE      s_colDetached;              /* collector outlived bounded shutdown join; scratch stays valid */
 static volatile LONG g_bRun = 1;
 static volatile LONG g_bShuttingDown;
-static volatile LONG g_colGen = 1;      /* bumped at every show: titles fetched under an older generation are refreshed */
+static volatile LONG g_colGen = 1;      /* bumped before every snapshot: titles fetched under an older generation are refreshed */
 
 static TrPair    g_tr[MAX_TR];
 static int       g_cTr;                           /* entries loaded, sorted by eng */
@@ -3782,6 +3820,8 @@ static void FastClassIcon(HWND h, HICON* cls)
    panel becomes visible and repaints the affected tiles. The whole pass holds g_csWin: the
    collector must not interleave between the snapshot and the commit, or its freshly fetched
    fields would be overwritten (and the moved HICONs leaked). */
+static DWORD s_collectTick;                           /* when the last FastCollect committed (UI thread) */
+
 static int FastCollect(void)
 {
     HWND zlist[MAX_WINDOWS];
@@ -3952,6 +3992,7 @@ static int FastCollect(void)
     }
     g_cWin = nn;
     LeaveCriticalSection(&g_csWin);
+    s_collectTick = GetTickCount();                   /* the show's freshness skip reads this */
     return chg;
 }
 
@@ -4746,6 +4787,22 @@ static void EnsureThumbSlots(int per)
     }
 }
 
+/* Build 4.36: park one live thumbnail in place (fVisible FALSE, empty rect). The three
+   former copies — the UpdateThumbs tail, HideThumbs and the fsClass-2 park — did the same
+   three lines; the parked state lets UpdateThumbs skip parked thumbs and restore a listed
+   one with a single DWM call instead of unregister + register + query-source-size. */
+static void ThumbPark(int wi, int s)
+{
+    RECT* thrc = &WinThumbRc(wi)[s];
+    DWM_THUMBNAIL_PROPERTIES pk;
+    if (!WinThumbs(wi)[s] || IsRectEmpty(thrc)) return;
+    ZeroMemory(&pk, sizeof(pk));
+    pk.dwFlags = DWM_TNP_VISIBLE;
+    pk.fVisible = FALSE;
+    DwmUpdateThumbnailProperties(WinThumbs(wi)[s], &pk);
+    SetRectEmpty(thrc);
+}
+
 static void UpdateThumbs(Overlay* o)
 {
     TimingScope timed(TIMED_THUMBS);
@@ -4791,14 +4848,7 @@ static void UpdateThumbs(Overlay* o)
                tile. */
             if (!was && s_thumbFlipN < MAX_WINDOWS) s_thumbFlip[s_thumbFlipN++] = p;
             o->noThumb[j] = 1;
-            if (th[s] && !IsRectEmpty(&thrc[s])) {
-                DWM_THUMBNAIL_PROPERTIES pk;
-                ZeroMemory(&pk, sizeof(pk));
-                pk.dwFlags = DWM_TNP_VISIBLE;
-                pk.fVisible = FALSE;
-                DwmUpdateThumbnailProperties(th[s], &pk);
-                SetRectEmpty(&thrc[s]);     /* park once: no per-repaint DWM call */
-            }
+            ThumbPark(wi, s);                       /* park once: no per-repaint DWM call */
             continue;
         }
         if (!th[s]) {
@@ -4854,12 +4904,15 @@ static void UpdateThumbs(Overlay* o)
             thrc[s] = pr.rcDestination;
         }
     }
+    /* Build 4.36: a tile that merely left the list (search narrowing, Shift hidden, monitor
+       filter) keeps its registration parked — fVisible FALSE, empty rect — exactly like
+       HideThumbs and the fsClass-2 park above. Re-entering the list is then ONE
+       DwmUpdateThumbnailProperties instead of unregister + register + query-source-size:
+       the per-keystroke and Shift-toggle DWM churn drops by two round trips per returning
+       tile. Registrations still die with the window (ClearThumbs on cache drop), the
+       session teardown (DestroyThumbs) and the slot widen (EnsureThumbSlots). */
     for (i = 0; i < g_cWin; i++)
-        if (!on[i] && WinThumbs(i)[s]) {
-            DwmUnregisterThumbnail(WinThumbs(i)[s]);
-            WinThumbs(i)[s] = NULL;
-            SetRectEmpty(&WinThumbRc(i)[s]);
-        }
+        if (!on[i]) ThumbPark(i, s);
 }
 
 /* park live thumbnails while the panel is hidden: keeps registrations warm, stops DWM work.
@@ -4869,16 +4922,10 @@ static void UpdateThumbs(Overlay* o)
 static void HideThumbs(void)
 {
     int s, i;
-    DWM_THUMBNAIL_PROPERTIES pr;
-    ZeroMemory(&pr, sizeof(pr));
-    pr.dwFlags = DWM_TNP_VISIBLE;
-    pr.fVisible = FALSE;
     for (s = 0; s < g_cOv && s < MAX_MONITORS; s++)
         for (i = 0; i < g_cWin; i++)
-            if (WinThumbs(i)[s]) {
-                DwmUpdateThumbnailProperties(WinThumbs(i)[s], &pr);
-                SetRectEmpty(&WinThumbRc(i)[s]);
-            }
+            ThumbPark(i, s);                  /* thumbs parked by the filter or a previous hide
+                                                 are a no-op here: already fVisible FALSE/empty */
 }
 
 /* ALT-down / idle: register thumbnails and cache source sizes while the panel is still
@@ -8067,7 +8114,11 @@ static void PaintSelRingGdi(Overlay* o, int j, int on)
     SelectObject(hdc, op); SelectObject(hdc, ob);
 }
 
-/* GDI keyboard selection: ring erase/draw + one shape merge + sparse BitBlt — no full tile paint. */
+/* GDI keyboard selection: ring erase/draw + one shape merge + sparse BitBlt — no full tile paint.
+   Build 4.36: the scan/blit rects are the RING BAND (tile rect inflated by gap+dk+rw), four
+   strips per tile. PaintSelRingGdi clears the pad and draws the ring with the tile body
+   EXCLUDED from the clip, so the interior never changes — the old tile+pad rect made both the
+   shape rescan and the pixel copy re-process ~4× the pixels the ring actually touched. */
 static void RepaintSelRingsGdi(int oldSel, int newSel)
 {
     int k, i, ps[2], n = 0;
@@ -8076,30 +8127,44 @@ static void RepaintSelRingsGdi(int oldSel, int newSel)
     if (!n) return;
     for (k = 0; k < g_cOv; k++) {
         Overlay* o = &g_ov[k];
-        RECT u = { 0, 0, 0, 0 }, rs[2];
+        RECT u = { 0, 0, 0, 0 }, rs[8];
         int any = 0, nr = 0;
         ULONGLONG sumArea = 0, unionArea;
         if (!o->hdc || !o->hbm) continue;
         OverlayMetrics(o);
         if (o->penEpoch != g_themeEpoch) EnsureFonts(o);   /* pens ride the font slot */
         for (i = 0; i < n; i++) {
-            int p = ps[i], j;
-            RECT r;
+            int p = ps[i], j, b;
+            RECT t, outer, band[4];
             if (p < 0 || p >= g_cTile) continue;
             j = o->jOf[p];
             if (j < 0 || j >= o->cnt) continue;
             PaintSelRingGdi(o, j, p == newSel);
-            r = o->tr[j];
-            InflateRect(&r, o->tm.pad, o->tm.pad);
-            if (r.left < 0) r.left = 0;
-            if (r.top < 0) r.top = 0;
-            if (r.right > o->bw) r.right = o->bw;
-            if (r.bottom > o->bh) r.bottom = o->bh;
-            if (r.left >= r.right || r.top >= r.bottom) continue;
-            if (nr < 2) rs[nr] = r;
-            nr++;
-            sumArea += (ULONGLONG)(r.right - r.left) * (unsigned)(r.bottom - r.top);
-            if (!any) { u = r; any = 1; } else UnionRect(&u, &u, &r);
+            t = o->tr[j];
+            /* clamp the tile rect first: PaintSelRingGdi paints inside this same clamp, so
+               nothing changed beyond it — the four bands then need no clamping of their own */
+            if (t.left < 0) t.left = 0;
+            if (t.top < 0) t.top = 0;
+            if (t.right > o->bw) t.right = o->bw;
+            if (t.bottom > o->bh) t.bottom = o->bh;
+            outer = t;
+            InflateRect(&outer, o->tm.gap + o->tm.dk + o->tm.rw, o->tm.gap + o->tm.dk + o->tm.rw);
+            if (outer.left < 0) outer.left = 0;
+            if (outer.top < 0) outer.top = 0;
+            if (outer.right > o->bw) outer.right = o->bw;
+            if (outer.bottom > o->bh) outer.bottom = o->bh;
+            band[0].left = outer.left; band[0].top = outer.top;  band[0].right = outer.right; band[0].bottom = t.top;
+            band[1].left = outer.left; band[1].top = t.bottom;   band[1].right = outer.right; band[1].bottom = outer.bottom;
+            band[2].left = outer.left; band[2].top = t.top;      band[2].right = t.left;       band[2].bottom = t.bottom;
+            band[3].left = t.right;    band[3].top = t.top;      band[3].right = outer.right; band[3].bottom = t.bottom;
+            for (b = 0; b < 4; b++) {
+                RECT r = band[b];
+                if (r.left >= r.right || r.top >= r.bottom) continue;
+                if (nr < 8) rs[nr] = r;
+                nr++;
+                sumArea += (ULONGLONG)(r.right - r.left) * (unsigned)(r.bottom - r.top);
+                if (!any) { u = r; any = 1; } else UnionRect(&u, &u, &r);
+            }
         }
         if (!any) continue;
         {
@@ -8812,9 +8877,20 @@ static void ShowSwitcher(int dir, int how)
     if (!g_cMon) { g_hkActive = 0; SessionEnd(); TraySetFault(TRAY_FAULT_DISPLAY); return; } /* no usable display */
     g_iActiveMon = ActiveMonitorIndex();
     g_bBigIcons = g_mons[g_iActiveMon].dpi >= 120;
-    InterlockedIncrement(&g_colGen);                  /* new generation BEFORE the snapshot: the titles it reads count as fresh */
     {
-        FastCollect();                                /* message-free snapshot from the persistent cache */
+        /* Build 4.36: the Alt-down warm path already collected on this very thread a moment
+           ago (WM_APP_ASYNC wp=2 runs FastCollect right before PrePaintIdle). A snapshot
+           younger than COLLECT_FRESH_MS answers the same set, so the show skips its second
+           full walk (EnumWindows + one DWM cloak RPC per candidate + per-tile monitor/rect/
+           title — ~3 ms with 38 windows) from the latency-critical path. The generation bump
+           rides the collect: skipping it keeps the titles settled, so the collector does not
+           re-read them over SendMessageTimeout either. Drift inside the window is absorbed:
+           a window closed ≤50 ms ago no-ops at commit (SwitchToWindow revalidates every step),
+           one opened shows up on the first reconcile poll. */
+        if (GetTickCount() - s_collectTick > COLLECT_FRESH_MS) {
+            InterlockedIncrement(&g_colGen);          /* new generation BEFORE the snapshot: the titles it reads count as fresh */
+            FastCollect();                            /* message-free snapshot from the persistent cache */
+        }
         RebuildTiles();
         if (!g_cWin) { g_hkActive = 0; SessionEnd(); return; }        /* nothing to switch: balance the ledger */
         n = g_cTile;
@@ -10636,11 +10712,19 @@ static LRESULT CALLBACK LLKeyboardProc(int code, WPARAM wp, LPARAM lp)
     }
 
     /* Build 4.35: while the panel is open, Shift shows excluded tiles in gray. Rebuild on the
-       UI thread when the held state changes (direction Shift+Tab still uses the same key). */
+       UI thread when the held state changes (direction Shift+Tab still uses the same key).
+       Build 4.36 FIX: the state reads THE EVENT, not the async table for the event's own key.
+       Inside a low-level hook GetAsyncKeyState can still lag the key being processed (the same
+       lag the Alt+Tab branch works around below), so a fast second press read as "up" — the
+       excluded tiles vanished on the press — and its release read as "down": they came back on
+       release. A down event IS a Shift going down; on an up event only the OTHER Shift key's
+       settled async state can keep the list revealed (L/R overlap). */
     if (ctx && (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT)) {
-        int show = (GetAsyncKeyState(VK_SHIFT) < 0) ||
-                   (GetAsyncKeyState(VK_LSHIFT) < 0) ||
-                   (GetAsyncKeyState(VK_RSHIFT) < 0);
+        int show;
+        if (down) show = 1;
+        else if (vk == VK_LSHIFT) show = GetAsyncKeyState(VK_RSHIFT) < 0;
+        else if (vk == VK_RSHIFT) show = GetAsyncKeyState(VK_LSHIFT) < 0;
+        else show = (GetAsyncKeyState(VK_LSHIFT) < 0) || (GetAsyncKeyState(VK_RSHIFT) < 0);
         if (show != g_showExcl) {
             g_showExcl = show;
             PostMessageW(g_hMsgWnd, WM_APP_SHOWEXCL, 0, 0);
@@ -11978,10 +12062,17 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_APP_SHOWEXCL:                             /* Build 4.35: Shift toggled — refilter tiles */
         if (g_bVisible) {
+            int prev[MAX_WINDOWS], prevCnt = g_cTile, i;
             int prevSel = g_iSelected;
             HWND keep = (prevSel >= 0 && prevSel < g_cTile) ? g_win[g_tile[prevSel]].hwnd : NULL;
-            int i;
+            for (i = 0; i < prevCnt; i++) prev[i] = g_tile[i];
             RebuildTiles();
+            if (TilesUnchanged(prev, prevCnt)) {
+                g_iSelected = prevSel;                /* Build 4.36: nothing revealed or hidden
+                                                         (no excluded windows) — no relayout, no
+                                                         repaint, no DWM thumbnail pass at all */
+                return 0;
+            }
             g_iSelected = -1;
             if (keep) {
                 for (i = 0; i < g_cTile; i++)
@@ -11989,6 +12080,10 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             if (g_iSelected < 0) g_iSelected = g_cTile ? 0 : -1;
             RelayoutAll();
+            PanelEnsureVisible(g_iSelected);          /* Build 4.36: a scrollbar session follows the
+                                                         selection, like search and reconcile do —
+                                                         revealed tiles outside the viewport could
+                                                         not be seen before */
         }
         return 0;
     case WM_APP_UPDATEDONE:
@@ -12374,7 +12469,9 @@ static int TimingRun(int quiet)
             FastCollect();
             collect[k] = TimingSince(&t);
             g_preValid = 0;                           /* nothing pre-painted: the worst first frame */
-            for (i = 0; i < MAX_MONITORS; i++) GpuStampInvalidate(i);
+            GpuStampInvalidateAll();
+            s_collectTick = 0;                        /* a cold show re-collects: keep this metric
+                                                         measuring the same thing across builds */
             ShowSwitcher(0, 2);
             cold[k] = TimingSince(&t);
             TimingPump();
@@ -12392,6 +12489,8 @@ static int TimingRun(int quiet)
             hide[k] = TimingSince(&t);
             TimingPump();
             QueryPerformanceCounter(&t);
+            s_collectTick = 0;                        /* same rule as the cold show: open again measures
+                                                         a re-collecting show, comparable across builds */
             ShowSwitcher(0, 2);                       /* again, over what the last session left */
             warm[k] = TimingSince(&t);
             HideSwitcher(0);
@@ -12415,7 +12514,10 @@ static int TimingRun(int quiet)
         }
         for (k = 0; k < TIMING_ROUNDS; k++) {         /* Alt held first, then Tab */
             g_preValid = 0;
-            for (i = 0; i < MAX_MONITORS; i++) GpuStampInvalidate(i);
+            GpuStampInvalidateAll();
+            FastCollect();                            /* Build 4.36: the real Alt-down collects before the
+                                                         prepaint (WM_APP_ASYNC wp=2); its time rides the
+                                                         Alt travel, exactly like the unmeasured prepaint */
             PrePaintIdle();
             QueryPerformanceCounter(&t);
             ShowSwitcher(0, 2);

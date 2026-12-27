@@ -45,6 +45,9 @@ static __forceinline D2D1_COLOR_F Rgb(COLORREF c, float a)
     return D2D1::ColorF(GetRValue(c) / 255.f, GetGValue(c) / 255.f, GetBValue(c) / 255.f, a);
 }
 
+static int g_allowSoftware;            /* benchmark runs only: see D2dAllowSoftware */
+extern "C" void D2dAllowSoftware(void) { g_allowSoftware = 1; }
+
 /* per-dpi layout metrics — recomputed only when dpi changes */
 struct Metrics : TileMetrics {
     int dpi;
@@ -308,7 +311,7 @@ static ID2D1DCRenderTarget* EnsureRt(D2dOverlayState* s, HDC hdc, int bw, int bh
     /* hardware only: software D2D is slower than the GDI path, which is the fallback */
     {
         D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-            D2D1_RENDER_TARGET_TYPE_HARDWARE,
+            g_allowSoftware ? D2D1_RENDER_TARGET_TYPE_DEFAULT : D2D1_RENDER_TARGET_TYPE_HARDWARE,
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
             96.f, 96.f);
         rt = nullptr;
@@ -831,6 +834,16 @@ static void PaintTile(ID2D1RenderTarget* rt, D2dOverlayState* s, const D2dTileDe
                          br->textDim, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
         }
     }
+
+    /* Build 4.35: excluded tiles (only listed while Shift is held) draw dimmed over all content. */
+    if (td->excluded && br->black) {
+        D2D1_ROUNDED_RECT rr;
+        rr.rect = D2D1::RectF((float)t.left, (float)t.top, (float)t.right, (float)t.bottom);
+        rr.radiusX = rr.radiusY = rad;
+        br->black->SetOpacity(0.45f);
+        rt->FillRoundedRectangle(rr, br->black);
+        br->black->SetOpacity(1.f);
+    }
 }
 
 /* Dirty-region planner for the D2D-DC path. Merges nearby rects when the union is not
@@ -879,7 +892,10 @@ static void PaintScene(D2dOverlayState* s, ID2D1RenderTarget* rt, FrameBrushes* 
 {
     auto* tf = reinterpret_cast<IDWriteTextFormat*>(s->tfSearch);
     const bool search = tf && searchLabel && searchLabel[0];
-    if (search)                                       /* scrolled tiles pass under the search strip */
+    /* Scrolled tiles pass under the search strip — only push the strip clip when this pass
+       can touch it. Selection/hover dirty rects below the strip skip the clip pair entirely. */
+    const bool clipSearch = search && (!clip || clip->top < g_m.strip);
+    if (clipSearch)
         rt->PushAxisAlignedClip(D2D1::RectF(0.f, (float)g_m.strip, (float)bw, (float)bh), D2D1_ANTIALIAS_MODE_ALIASED);
     for (int i = 0; i < nTiles; i++) {
         if (clip) {
@@ -890,7 +906,7 @@ static void PaintScene(D2dOverlayState* s, ID2D1RenderTarget* rt, FrameBrushes* 
         }
         PaintTile(rt, s, &tiles[i], br);
     }
-    if (search) rt->PopAxisAlignedClip();
+    if (clipSearch) rt->PopAxisAlignedClip();
     /* Build 4.08: the UseScrollbar strip, Windows 11 style — a thin capsule, no track at rest,
        both drawn only when the theme carries them (full paints set sbOn; a dirty pass's theme
        has it zeroed and never crosses the strip; ScrollbarRepaint sends a strip-only pass). */
@@ -1032,6 +1048,8 @@ static HRESULT D3dCreateHardware(PFN_D3D11CreateDevice p, ID3D11Device** out, ID
     HRESULT hr = p(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, flags, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION, out, NULL, ctx);
     if (hr == E_INVALIDARG)
         hr = p(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, flags, levels + 1, ARRAYSIZE(levels) - 1, D3D11_SDK_VERSION, out, NULL, ctx);
+    if (FAILED(hr) && g_allowSoftware)                /* "/timing" on a machine without a GPU */
+        hr = p(NULL, D3D_DRIVER_TYPE_WARP, NULL, flags, levels + 1, ARRAYSIZE(levels) - 1, D3D11_SDK_VERSION, out, NULL, ctx);
     if (SUCCEEDED(hr) && *out && SUCCEEDED((*out)->QueryInterface(__uuidof(IDXGIDevice1), (void**)&dxgi1)) && dxgi1) {
         dxgi1->SetMaximumFrameLatency(1);
         dxgi1->Release();

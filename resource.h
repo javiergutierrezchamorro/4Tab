@@ -49,5 +49,6 @@
 #define IDC_PREF_ANCHOR         1141
 #define IDC_PREF_SHAKE          1142
 #define IDC_PREF_D2D            1143
+#define IDC_PREF_WINALTABFS     1144   /* Use Windows Alt-Tab in full screen games */
 
 #endif

@@ -25,7 +25,7 @@
 #include "resource.h"
 
 #define APP_NAME        L"4Tab"
-#define APP_VERSION     L"4.29"
+#define APP_VERSION     L"4.35"
 #define APP_AUTHOR      L"Javier Gutierrez Chamorro"
 #define APP_YEAR        L"2026"
 #define APP_CLASS       L"4TabMsgWnd"
@@ -63,6 +63,7 @@
 #define WM_APP_DRAGUP   (WM_APP + 15)  /* Build 4.10: the LL mouse hook saw the drag's physical release
                                           (wParam/lParam: packed UINT screen x/y) — the drop runs from the
                                           pump even when a layered host never delivers the captured mouse */
+#define WM_APP_SHOWEXCL (WM_APP + 16)  /* Build 4.35: Shift toggled while panel open */
 #define WM_APP_PREFS    (WM_APP + 20)  /* deferred from the tray menu: Settings dialog */
 #define WM_APP_ABOUT    (WM_APP + 21)  /* deferred from the tray menu: About dialog */
 #define WM_APP_FORCEFG  (WM_APP + 40) /* activate a tray dialog after it is shown (optional) */
@@ -73,6 +74,7 @@
 #define ACT_ENDTASK     4
 #define ACT_MOVE_MON    5   /* move the window onto the panel's monitor (all-windows mode) */
 #define ACT_MUTE        6   /* Build 4.05: toggle every audio session of the window (badge click, F8, menu) */
+#define ACT_EXCLUDE     7   /* Build 4.35: exclude / remove-from-exclusion (F10, context menu) */
 
 /* The defaults ride the struct as C++23 default member initializers: LoadSettings() overrides
    them from the INI, and the old 17-field positional aggregate at the definition of g_cfg —
@@ -106,6 +108,8 @@ typedef struct Settings {
     int   useScrollbar = 1; /* Build 4.07: 1 keep every tile at the Windows 11 size and scroll the list
                                vertically (a real scrollbar, Windows 11 style); 0 shrink the tiles to
                                fit (classic 4Tab) */
+    int   useWinAltTabFs = 0; /* Build 4.35: when a fullscreen exclusive game is foreground, let the
+                                 native Windows Alt-Tab handle the switch instead of 4Tab (off by default) */
     WCHAR lang[16] = L"";
 } Settings;
 
@@ -121,6 +125,7 @@ typedef struct {
     BYTE   haveIcon;
     BYTE   iconTries;                 /* consecutive blank GETICON timeouts (AltTabio #81): retry before cooldown */
     BYTE   dirty;                     /* collector changed a field: repaint the tile */
+    BYTE   excluded;                  /* Build 4.35: user-excluded from Alt-Tab (session); Shift shows gray */
     WCHAR  title[MAX_TITLE];
     WCHAR  exe[64];
     WORD   titleLen, exeLen;          /* cached lengths: hot GDI paint avoids rescanning strings */
@@ -195,11 +200,7 @@ typedef struct {
 /* useful identity is more than HWND: Windows reuses HWND values, so the process id rides along */
 typedef struct { HWND hwnd; DWORD pid; } WinIdent;
 
-/* eng must hold the LONGEST catalogue key verbatim: the four long preference-tooltip keys
-   (Frame cache / Shake / Virtual desktops / Panel anchor) run 160-191 chars in every
-   catalogue. LangReload copies keys with lstrcpynW(…, sizeof eng) — a smaller buffer
-   truncated them at load, Tr() then never matched and those tooltips silently stayed
-   English in all ten languages (Build 3.08b). */
-typedef struct { WCHAR eng[224]; WCHAR tr[256]; } TrPair;
+/* both point into LangReload's section buffer: no copies, no length limits */
+typedef struct { LPCWSTR eng; LPCWSTR tr; } TrPair;
 
 #endif

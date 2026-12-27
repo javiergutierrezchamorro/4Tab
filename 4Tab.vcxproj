@@ -146,7 +146,7 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <LargeAddressAware>true</LargeAddressAware>
-      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;d2d1.lib;dwrite.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;msimg32.lib;d2d1.lib;dwrite.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <DelayLoadDLLs>winhttp.dll;d2d1.dll;dwrite.dll;hid.dll;winmm.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
     </Link>
   </ItemDefinitionGroup>
@@ -170,7 +170,7 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <LargeAddressAware>true</LargeAddressAware>
-      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;d2d1.lib;dwrite.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;msimg32.lib;d2d1.lib;dwrite.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <DelayLoadDLLs>winhttp.dll;d2d1.dll;dwrite.dll;hid.dll;winmm.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
     </Link>
   </ItemDefinitionGroup>
@@ -226,9 +226,12 @@
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>false</GenerateDebugInformation>
       <LargeAddressAware>true</LargeAddressAware>
-      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;d2d1.lib;dwrite.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;msimg32.lib;d2d1.lib;dwrite.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <DelayLoadDLLs>winhttp.dll;d2d1.dll;dwrite.dll;hid.dll;winmm.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
+      <!-- PGO: msbuild /p:WholeProgramOptimization=PGInstrument, run it, then /p:WholeProgramOptimization=PGOptimize -->
       <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
+      <LinkTimeCodeGeneration Condition="'$(WholeProgramOptimization)'=='PGInstrument'">PGInstrument</LinkTimeCodeGeneration>
+      <LinkTimeCodeGeneration Condition="'$(WholeProgramOptimization)'=='PGOptimize'">PGOptimization</LinkTimeCodeGeneration>
       <SetChecksum>true</SetChecksum>
       <AdditionalOptions>/OPT:REF /OPT:ICF=3 /FILEALIGN:512 %(AdditionalOptions)</AdditionalOptions>
     </Link>
@@ -279,9 +282,12 @@
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>false</GenerateDebugInformation>
       <LargeAddressAware>true</LargeAddressAware>
-      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;d2d1.lib;dwrite.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;msimg32.lib;d2d1.lib;dwrite.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <DelayLoadDLLs>winhttp.dll;d2d1.dll;dwrite.dll;hid.dll;winmm.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
+      <!-- PGO: msbuild /p:WholeProgramOptimization=PGInstrument, run it, then /p:WholeProgramOptimization=PGOptimize -->
       <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
+      <LinkTimeCodeGeneration Condition="'$(WholeProgramOptimization)'=='PGInstrument'">PGInstrument</LinkTimeCodeGeneration>
+      <LinkTimeCodeGeneration Condition="'$(WholeProgramOptimization)'=='PGOptimize'">PGOptimization</LinkTimeCodeGeneration>
       <SetChecksum>true</SetChecksum>
       <AdditionalOptions>/OPT:REF /OPT:ICF=3 /FILEALIGN:512 %(AdditionalOptions)</AdditionalOptions>
     </Link>
@@ -307,7 +313,7 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <LargeAddressAware>true</LargeAddressAware>
-      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;d2d1.lib;dwrite.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;msimg32.lib;d2d1.lib;dwrite.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <DelayLoadDLLs>winhttp.dll;d2d1.dll;dwrite.dll;hid.dll;winmm.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
     </Link>
   </ItemDefinitionGroup>
@@ -354,9 +360,12 @@
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>false</GenerateDebugInformation>
       <LargeAddressAware>true</LargeAddressAware>
-      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;d2d1.lib;dwrite.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>dwmapi.lib;wtsapi32.lib;psapi.lib;hid.lib;msimg32.lib;d2d1.lib;dwrite.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <DelayLoadDLLs>winhttp.dll;d2d1.dll;dwrite.dll;hid.dll;winmm.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
+      <!-- PGO: msbuild /p:WholeProgramOptimization=PGInstrument, run it, then /p:WholeProgramOptimization=PGOptimize -->
       <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
+      <LinkTimeCodeGeneration Condition="'$(WholeProgramOptimization)'=='PGInstrument'">PGInstrument</LinkTimeCodeGeneration>
+      <LinkTimeCodeGeneration Condition="'$(WholeProgramOptimization)'=='PGOptimize'">PGOptimization</LinkTimeCodeGeneration>
       <SetChecksum>true</SetChecksum>
       <AdditionalOptions>/OPT:REF /OPT:ICF=3 /FILEALIGN:512 %(AdditionalOptions)</AdditionalOptions>
     </Link>

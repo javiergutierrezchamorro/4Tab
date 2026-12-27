@@ -167,6 +167,7 @@ typedef struct D2dTileDesc {
                                  cache keys on (pointer, serial) so a recycled heap address
                                  can never serve a stale bitmap */
     BYTE  sel, hot, hotX, noThumb;
+    BYTE  excluded;           /* Build 4.35: user-excluded tile drawn dimmed/gray while Shift shows it */
     BYTE  audio;              /* Build 4.04: draw the speaker glyph in the header */
     BYTE  audioMuted;         /* Build 4.05: the badge doubles as a mute toggle — muted tiles
                                  draw the mute glyph (U+E74F) or a struck-through note */
@@ -361,6 +362,8 @@ LPCWSTR D2dGpuPanelFailureName(UINT stage);
 void D2dGpuPanelFree(D2dGpuPanelState* s);
 void D2dGpuPanelShutdown(void);        /* call after every per-monitor state has been freed */
 void D2dGpuPanelInvalidateFrameBitmap(void); /* drop the shared fullscreen-frame D2D bitmap */
+
+void D2dAllowSoftware(void);      /* "/timing" only: let D2D and D3D fall back to software */
 
 #ifdef __cplusplus
 }

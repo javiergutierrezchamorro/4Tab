@@ -2,8 +2,8 @@
    ---------------------------------------------------------------------------------------
    4More's tested update mechanics, ported to 4Tab (built as C++23 like the rest):
 
-   CHECK   The 4Tab.zip at the root of the repository (main) is fetched from GitHub
-           (github.com/.../raw/main/4Tab.zip). The VERSIONINFO
+   CHECK   The CI release ZIP for this architecture is fetched from GitHub
+           (github.com/.../releases/download/continuous/4Tab-<arch>.zip). The VERSIONINFO
            quad of the EXE member inside is compared against the running EXE's — a stale
            or equal package can never roll a build back.
    STAGE   When strictly newer, the EXE member and every language catalogue in the ZIP
@@ -31,18 +31,21 @@
 
 /* ---- this build's identity inside the release ZIP (names from build.yml) ---- */
 #if defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__aarch64__)
+#define UPD_ARCH        L"ARM64"
 #define UPD_MEMBER      "4TabA64.exe"
 #define UPD_MACHINE     0xAA64
 #elif defined(_M_X64) || defined(__x86_64__)
+#define UPD_ARCH        L"x64"
 #define UPD_MEMBER      "4Tab64.exe"
 #define UPD_MACHINE     0x8664
 #else
+#define UPD_ARCH        L"x86"
 #define UPD_MEMBER      "4Tab32.exe"
 #define UPD_MACHINE     0x14C
 #endif
 
 #define UPD_HOST        L"github.com"
-#define UPD_ZIPPATH     L"/javiergutierrezchamorro/4Tab/raw/main/4Tab.zip"   /* the hand-made ZIP at the repository root: all three EXEs + catalogues */
+#define UPD_ZIPPATH     L"/javiergutierrezchamorro/4Tab/releases/download/continuous/4Tab-" UPD_ARCH L".zip"
 #define UPD_UA          L"4Tab"
 #define UPD_TIMEOUT_MS  10000                        /* connect/send/receive; fail fast when offline */
 #define UPD_CAP         (4u * 1024u * 1024u)         /* whole-ZIP cap: the three-architecture ZIP is ~600 KB */
@@ -86,16 +89,19 @@ static int UpdPrefixEq(const char* n, const char* pre)  /* case-insensitive pref
     return 1;
 }
 
-static int UpdIsIniMember(const char* n)                /* only the two-letter catalogues; never paths */
+static int UpdIsIniMember(const char* n)
 {
-    int len = 0, a, b;
+    int len = 0, i;
     if (!n) return 0;
-    while (len <= 11 && n[len]) len++;
-    if (len != 11 || !UpdPrefixEq(n, "4Tab-") || !UpdNameEq(n + 7, ".ini")) return 0;
-    a = (unsigned char)n[5]; b = (unsigned char)n[6];
-    return n[7] == '.' &&
-           ((a >= 'A' && a <= 'Z') || (a >= 'a' && a <= 'z')) &&
-           ((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z'));
+    while (len <= 14 && n[len]) len++;
+    /* "4Tab-xx.ini" or "4Tab-xx-XX.ini": letters and one dash only, so no path can hide in it */
+    if ((len != 11 && len != 14) || !UpdPrefixEq(n, "4Tab-") || !UpdNameEq(n + len - 4, ".ini")) return 0;
+    for (i = 5; i < len - 4; i++) {
+        int c = (unsigned char)n[i];
+        if (i == 7) { if (c != '-') return 0; }
+        else if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) return 0;
+    }
+    return 1;
 }
 
 static void UpdVerCopy(WCHAR* dst, const WCHAR* src, int cch)

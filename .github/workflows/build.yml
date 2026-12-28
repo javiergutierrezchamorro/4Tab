@@ -157,10 +157,12 @@ jobs:
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
           $msvc = Get-ChildItem "$vs\VC\Tools\MSVC" | Sort-Object { [version]$_.Name } | Select-Object -Last 1
           $env:PATH = "$($msvc.FullName)\bin\Hostx64\x64;$env:PATH"
-          $env:ASAN_OPTIONS = "log_path=$PWD\asan"
-          $run = Start-Process -FilePath "x64\Release\4Tab.exe" -ArgumentList '/timing', '/quiet' -PassThru
+          # relative on purpose: ':' separates ASAN_OPTIONS, so "D:\..." kills the process before main
+          $env:ASAN_OPTIONS = "log_path=asan"
+          $run = Start-Process -FilePath "x64\Release\4Tab.exe" -ArgumentList '/timing', '/quiet' -PassThru -WorkingDirectory $PWD -RedirectStandardError stderr.txt
           $null = $run.Handle      # keeps ExitCode readable after the process ends
           if (-not $run.WaitForExit(600000)) { $run.Kill(); throw 'timed out' }
+          Get-Content stderr.txt -ErrorAction SilentlyContinue     # what ASan says before it can open its log
           Get-ChildItem asan.* -ErrorAction SilentlyContinue | Get-Content
           if ($run.ExitCode -ne 0 -or (Get-ChildItem asan.* -ErrorAction SilentlyContinue)) { throw "AddressSanitizer run failed (exit $($run.ExitCode))" }
           Get-Content x64\Release\4Tab-timing.txt
@@ -168,7 +170,9 @@ jobs:
         if: failure()
         with:
           name: asan-log
-          path: asan.*
+          path: |
+            asan.*
+            stderr.txt
           if-no-files-found: ignore
 
   release:

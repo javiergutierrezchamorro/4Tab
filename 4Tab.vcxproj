@@ -233,7 +233,7 @@
       <LinkTimeCodeGeneration Condition="'$(WholeProgramOptimization)'=='PGInstrument'">PGInstrument</LinkTimeCodeGeneration>
       <LinkTimeCodeGeneration Condition="'$(WholeProgramOptimization)'=='PGOptimize'">PGOptimization</LinkTimeCodeGeneration>
       <SetChecksum>true</SetChecksum>
-      <AdditionalOptions>/OPT:REF /OPT:ICF=3 /FILEALIGN:512 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/OPT:REF /OPT:ICF=3 /FILEALIGN:512 /DEPENDENTLOADFLAG:0x800 %(AdditionalOptions)</AdditionalOptions>
     </Link>
   </ItemDefinitionGroup>
   <!-- ==================== Release | x64 ==================== -->
@@ -289,7 +289,7 @@
       <LinkTimeCodeGeneration Condition="'$(WholeProgramOptimization)'=='PGInstrument'">PGInstrument</LinkTimeCodeGeneration>
       <LinkTimeCodeGeneration Condition="'$(WholeProgramOptimization)'=='PGOptimize'">PGOptimization</LinkTimeCodeGeneration>
       <SetChecksum>true</SetChecksum>
-      <AdditionalOptions>/OPT:REF /OPT:ICF=3 /FILEALIGN:512 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/OPT:REF /OPT:ICF=3 /FILEALIGN:512 /DEPENDENTLOADFLAG:0x800 %(AdditionalOptions)</AdditionalOptions>
     </Link>
   </ItemDefinitionGroup>
   <!-- ==================== Debug | ARM64 ==================== -->
@@ -367,7 +367,7 @@
       <LinkTimeCodeGeneration Condition="'$(WholeProgramOptimization)'=='PGInstrument'">PGInstrument</LinkTimeCodeGeneration>
       <LinkTimeCodeGeneration Condition="'$(WholeProgramOptimization)'=='PGOptimize'">PGOptimization</LinkTimeCodeGeneration>
       <SetChecksum>true</SetChecksum>
-      <AdditionalOptions>/OPT:REF /OPT:ICF=3 /FILEALIGN:512 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/OPT:REF /OPT:ICF=3 /FILEALIGN:512 /DEPENDENTLOADFLAG:0x800 %(AdditionalOptions)</AdditionalOptions>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
@@ -379,6 +379,8 @@
     <ClInclude Include="4Tab.h" />
     <ClInclude Include="4TabUpdate.h" />
     <ClInclude Include="4TabD2D.h" />
+    <ClInclude Include="4TabZip.h" />
+    <ClInclude Include="4TabSpans.h" />
     <ClInclude Include="resource.h" />
   </ItemGroup>
   <ItemGroup>

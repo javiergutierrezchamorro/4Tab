@@ -113,9 +113,82 @@ jobs:
           name: 4Tab-${{ matrix.platform }}
           path: ${{ steps.pack.outputs.archive }}
 
+  core-tests:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unit tests and a short fuzz of the Win32-free code
+        run: python3 tests/run.py 60
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-crash
+          path: fuzz-*
+          if-no-files-found: ignore
+
+  analyze:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: microsoft/setup-msbuild@v2
+      - name: Build x64 with /analyze /W4 (report only)
+        shell: pwsh
+        env:
+          _CL_: /analyze /W4       # _CL_ is appended, so it wins over the project's /W3
+        run: |
+          msbuild 4Tab.sln /m /p:Configuration=Release /p:Platform=x64 /p:WholeProgramOptimization=false "/flp:logfile=analyze.log;warningsonly"
+          $rc = $LASTEXITCODE
+          $found = @(Select-String -Path analyze.log -Pattern 'warning (C\d+)' | ForEach-Object { $_.Matches[0].Groups[1].Value })
+          "### /analyze /W4: $($found.Count) warnings" >> $env:GITHUB_STEP_SUMMARY
+          $found | Group-Object | Sort-Object Count -Descending | ForEach-Object { "- $($_.Name): $($_.Count)" } >> $env:GITHUB_STEP_SUMMARY
+          exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: analyze-log
+          path: analyze.log
+
+  asan:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: microsoft/setup-msbuild@v2
+      - name: Build x64 with AddressSanitizer
+        shell: pwsh
+        env:
+          _CL_: /fsanitize=address /Zi
+          # the ASan runtime DLL ships with the compiler, not in System32: lift the load restriction here only
+          _LINK_: /DEPENDENTLOADFLAG:0 /DEBUG
+        run: msbuild 4Tab.sln /m /p:Configuration=Release /p:Platform=x64 /p:WholeProgramOptimization=false
+      - name: Run /timing under AddressSanitizer
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $msvc = Get-ChildItem "$vs\VC\Tools\MSVC" | Sort-Object { [version]$_.Name } | Select-Object -Last 1
+          $env:PATH = "$($msvc.FullName)\bin\Hostx64\x64;$env:PATH"
+          $env:ASAN_OPTIONS = "log_path=$PWD\asan"
+          $run = Start-Process -FilePath "x64\Release\4Tab.exe" -ArgumentList '/timing', '/quiet' -PassThru
+          $null = $run.Handle      # keeps ExitCode readable after the process ends
+          if (-not $run.WaitForExit(600000)) { $run.Kill(); throw 'timed out' }
+          Get-ChildItem asan.* -ErrorAction SilentlyContinue | Get-Content
+          if ($run.ExitCode -ne 0 -or (Get-ChildItem asan.* -ErrorAction SilentlyContinue)) { throw "AddressSanitizer run failed (exit $($run.ExitCode))" }
+          Get-Content x64\Release\4Tab-timing.txt
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: asan-log
+          path: asan.*
+          if-no-files-found: ignore
+
   release:
     if: github.event_name != 'pull_request'
-    needs: build
+    needs: [build, core-tests]
     runs-on: ubuntu-latest
     permissions:
       contents: write

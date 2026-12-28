@@ -1,4 +1,15 @@
-/* 4Tab.cpp — Build 4.44
+/* 4Tab.cpp — Build 4.45
+   Build 4.45: DLL search limited to System32 (run-time SetDefaultDllDirectories plus
+   /DEPENDENTLOADFLAG), so a DLL planted beside a portable 4Tab.exe is never loaded; the
+   single-instance mutex is per session (Local\\), so a second user or RDP session gets its own
+   switcher; "Animation effects" off skips the Find My Mouse zoom and the scroll glide; the
+   spotlight follow is paced by the display's refresh period above ~125 Hz. The idle working-set
+   trim is gone (the first Alt+Tab after a pause no longer pages 4Tab back in). The entry zoom
+   ticks on a high-resolution waitable timer aligned to the vertical blank (Windows 10 1803+;
+   older systems keep the SetTimer path). The GDI window shape scans four pixels per pass on
+   x86/x64 and no longer scans twice when a visible panel changes size. RegisterApplicationRestart.
+   The updater core moved to 4TabZip.h so tests/ compiles the shipped code. With Virtual Desktops on,
+   hidden zero-size windows are rejected before the DWM query. /timing splits Settings and collect. Owned windows that cannot be their group's tile are no longer asked for their cloak state.
    Build 4.44: the unification pass — nine copy-paste families collapsed into named helpers
    so the paired sites can never drift; behaviour is unchanged everywhere (the duplicate
    scanner's clusters went from seven to zero at a six-line window).
@@ -1556,7 +1567,7 @@ static BYTE       s_wtsRegistered;            /* pair WTSRegisterSessionNotifica
 static int       g_bTiming;             /* "/timing": benchmark run, our own test windows are tiles */
 static DWORD     g_dwPid;               /* our own process id, read once: CanBeTile runs for every window */
 /* /timing only: where an operation's time goes. Outside a benchmark a scope is one test. */
-enum { TIMED_FILTER, TIMED_PAINT, TIMED_SHAPE, TIMED_THUMBS, TIMED_COUNT };
+enum { TIMED_FILTER, TIMED_PAINT, TIMED_SHAPE, TIMED_THUMBS, TIMED_CLOAK, TIMED_ENUM, TIMED_COUNT };
 static LONGLONG s_timedTicks[TIMED_COUNT];
 static int      s_timedCalls[TIMED_COUNT];
 struct TimingScope {
@@ -2839,9 +2850,18 @@ static int CanBeTile(HWND h, DWORD* outPid, BYTE* outCloak)
     /* cheap rejections first: most top-level windows are hidden, and only Virtual Desktop mode
        can still list one of those */
     if (!visible && !g_cfg.vdMode) return 0;
+    if (!visible) {                                   /* Virtual Desktop mode: most hidden windows are
+                                                         zero-size helpers — drop them before asking DWM */
+        RECT rc;
+        if (!GetWindowRect(h, &rc) || IsRectEmpty(&rc)) return 0;
+    }
     ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
     if (!(ex & WS_EX_APPWINDOW) && (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE))) return 0;
-    if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) {
+    {
+        TimingScope timed(TIMED_CLOAK);
+        if (FAILED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked)))) cloaked = 0;
+    }
+    if (cloaked) {
         if (cloaked & ~kDwmCloakKnown) return 0;      /* unknown cloak reason: fail closed */
         shellCloak = (cloaked & (kDwmCloakShell | kDwmCloakInh)) != 0;
         if (shellCloak && !g_cfg.vdMode) return 0;    /* current-desktop-only mode */
@@ -2871,9 +2891,13 @@ static int CanBeTile(HWND h, DWORD* outPid, BYTE* outCloak)
 static int IsTile(HWND h, DWORD* outPid, BYTE* outCloak)
 {
     HWND g, p;
-    if (!CanBeTile(h, outPid, outCloak)) return 0;
+    if (!g_cfg.vdMode && !IsWindowVisible(h)) return 0;
     g = GroupOf(h);
     p = GetLastActivePopup(g);
+    /* only a group's head or its last active popup can be the tile: reject the rest before
+       CanBeTile's DWM query, which is ~90% of the enumeration time */
+    if (h != g && h != p) return 0;
+    if (!CanBeTile(h, outPid, outCloak)) return 0;
     if (p != g && CanBeTile(p, NULL, NULL) && GroupOf(p) == g) return h == p;
     return h == g;
 }
@@ -3917,7 +3941,10 @@ static int FastCollect(void)
     RECT workArea = { 0, 0, 0, 0 };
     EnumCtx ctx;
     ctx.v = zlist; ctx.n = 0; ctx.cap = MAX_WINDOWS;
-    EnumWindows(FastEnumCb, (LPARAM)&ctx);
+    {
+        TimingScope timed(TIMED_ENUM);
+        EnumWindows(FastEnumCb, (LPARAM)&ctx);
+    }
     nz = ctx.n;
     short from[MAX_WINDOWS];                          /* old cache position of each new entry, -1 = new window */
     EnterCriticalSection(&g_csWin);
@@ -4728,22 +4755,18 @@ static void PanelGpuAge(void)
     if (freed) D2dGpuPanelTrim();                  /* Build 4.14: D2D and driver caches too */
 }
 
-/* ---- Build 4.05: the working-set trim left the hide path ----
-   4.04 trimmed on every hide; a repeat Alt+Tab burst re-shows within a second, and paging
-   the warm surfaces back in cost more than the idle bytes saved — the burst paid the trim
-   every time. The watchdog now trims once, WS_TRIM_DELAY_MS after the LAST hide, so bursts
-   skip it entirely and an idle 4Tab still reads small in Task Manager. The next show
-   re-arms it. */
-#define WS_TRIM_DELAY_MS 60000                /* same keep as the warm GPU swapchains: no page-in on a show within a minute */
-static DWORD s_wsTrimTick;                    /* armed by HideSwitcher, 0 = nothing pending */
+/* ---- idle GPU retry ----
+   One retry of a failed GPU path, IDLE_RETRY_MS after the LAST hide. 4Tab no longer empties its
+   working set here: paging it all back in was paid by the first Alt+Tab after a pause. */
+#define IDLE_RETRY_MS 60000                   /* same keep as the warm GPU swapchains */
+static DWORD s_idleTick;                      /* armed by HideSwitcher, 0 = nothing pending */
 
-static void WorkingSetAge(void)
+static void IdleRetryAge(void)
 {
-    if (g_bVisible || g_bShuttingDown || !s_wsTrimTick) return;
-    if (GetTickCount() - s_wsTrimTick < WS_TRIM_DELAY_MS) return;
+    if (g_bVisible || g_bShuttingDown || !s_idleTick) return;
+    if (GetTickCount() - s_idleTick < IDLE_RETRY_MS) return;
     GpuRearm(0);                                   /* idle: the safe moment to retry a failed GPU path */
-    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
-    s_wsTrimTick = 0;
+    s_idleTick = 0;
 }
 
 static void ComputeLayout(int workW, int workH, int dpi, int count, int strip,
@@ -5449,7 +5472,7 @@ static void FreeBackbuffer(Overlay* o, int force)
 }
 
 /* push the backbuffer (or one rect of it) to the screen right now: no WM_PAINT round trip */
-static void BltOverlay(const Overlay* o, const RECT* r)
+static void BltOverlay(const Overlay* o, const RECT* r, int shaped)   /* shaped: the region is current */
 {
     HDC wdc;
     int x, y, w, h;
@@ -5463,7 +5486,7 @@ static void BltOverlay(const Overlay* o, const RECT* r)
         x = 0; y = 0; w = o->bw; h = o->bh;
         if (w <= 0 || h <= 0) return;
     }
-    PanelGdiShape((Overlay*)o, r, r ? 1 : 0);
+    if (!shaped) PanelGdiShape((Overlay*)o, r, r ? 1 : 0);
     wdc = GetDC(o->hFront);
     if (wdc) {
         BitBlt(wdc, x, y, w, h, o->hdc, x, y, SRCCOPY);
@@ -5515,6 +5538,8 @@ static SC_INLINE int PanelUseGpuD2D(void)
 /* The GDI front window is a plain one, like the Direct2D host, because DWM thumbnails of
    accelerated apps could come out black on a colour-keyed layered window. Its region is exactly
    the painted pixels that are not KEY_COLOR, which keeps the colour key's look and click-through. */
+#include "4TabSpans.h"
+
 /* The pixels of clip that are not KEY_COLOR, as a region. Equal consecutive rows share their
    rectangles, so a panel is a few hundred of them. hash (optional) identifies the shape. */
 static HRGN GdiSpans(const DIBSECTION* ds, const RECT* clip, ULONGLONG* hash)
@@ -5535,10 +5560,10 @@ static HRGN GdiSpans(const DIBSECTION* ds, const RECT* clip, ULONGLONG* hash)
         }
         for (x = clip->left; x < clip->right;) {
             int l;
-            while (x < clip->right && (p[x] & 0x00FFFFFF) == 0x00FF00FF) x++;    /* KEY_COLOR as BGRA */
+            x = SpanSkipKey(p, x, clip->right);
             if (x >= clip->right) break;
             l = x;
-            while (x < clip->right && (p[x] & 0x00FFFFFF) != 0x00FF00FF) x++;
+            x = SpanSkipSolid(p, x, clip->right);
             if (n >= cap) {
                 int want = cap ? cap << 1 : 512;
                 SIZE_T cb = sizeof(RGNDATAHEADER) + (SIZE_T)want * sizeof(RECT);
@@ -7341,7 +7366,7 @@ static void LayoutOverlay(Overlay* o)
        Doing it only in PrepareBackdrop was sometimes too early relative to the first present. */
     if (o->backKind == 2)
         SendMessageW(o->hBack, WM_NCACTIVATE, TRUE, 0);
-    if (!hidden) BltOverlay(o, NULL);
+    if (!hidden) BltOverlay(o, NULL, 0);
     if (!positionedBeforePaint)                   /* existing GDI/D2D-DC order; GPU relayouts use prepaint placement above */
         PositionOverlayPair(o, px, py, o->L.pw, o->L.ph, show, &resized);
     /* SetWindowRgn is in window coordinates. Apply it only after the HWND has its final
@@ -7361,7 +7386,7 @@ static void LayoutOverlay(Overlay* o)
             EnterCriticalSection(&g_csWin);
             PaintChromeFull(o);                     /* GPU failed: rebuild on the frozen DIB path */
             LeaveCriticalSection(&g_csWin);
-            if (g_bVisible) { BltOverlay(o, NULL); fallbackPresented = 1; }
+            if (g_bVisible) { BltOverlay(o, NULL, 0); fallbackPresented = 1; }
         }
     }
     /* second present only when the layered size actually changed (front is color-keyed layered):
@@ -7378,7 +7403,7 @@ static void LayoutOverlay(Overlay* o)
         o->eraseEpoch = g_themeEpoch;
     }
     if (show && (resized || hidden) && !fallbackPresented)
-        BltOverlay(o, NULL);
+        BltOverlay(o, NULL, !hidden && o->gpuRegionHash);   /* visible: scanned above, pixels unchanged */
     /* tooltips are queued on a low-priority timer after the first frame */
 }
 
@@ -7669,6 +7694,11 @@ static void PanelScrollAnimated(Overlay* o, int px)
     if (px < 0) px = 0;
     if (px > o->L.scrollMax) px = o->L.scrollMax;
     if (px == o->scrollPx && (!s_scrollAnimO || s_scrollAnimO != o)) return;
+    {
+        BOOL anim = TRUE;
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim, 0);
+        if (!anim) { PanelScrollTo(o, px); return; }  /* "Animation effects" off: land at once */
+    }
     if (s_scrollAnimO == o && GetTickCount() - s_scrollT0 < SCROLL_ANIM_MS) {
         /* rapid rolling: extend the target, keep the glide's phase — one continuous motion
            that accelerates and soft-lands, not a restart of the ease per notch */
@@ -9141,11 +9171,7 @@ static void HideSwitcher(int doSwitch)
     s_sbHotO = NULL;
     DragGhostDestroy();                               /* Build 4.08: the preview dies with the session */
     SessionEnd();
-    /* Build 4.05: the trim is DEFERRED, not gone — s_wsTrimTick arms it and the watchdog
-       (WorkingSetAge) fires it after WS_TRIM_DELAY_MS of idle. A repeat burst re-shows before
-       that and re-arms on its own hide, so bursts never pay the page-in tax; idle 4Tab
-       still trims. */
-    s_wsTrimTick = GetTickCount() | 1;
+    s_idleTick = GetTickCount() | 1;               /* arms IdleRetryAge */
 }
 
 /* ---- overlay window procedures ---- */
@@ -9997,6 +10023,33 @@ static void FmmUpdate(POINT pt, int r)
     }
 }
 
+/* The entry zoom's frame clock: SetTimer never fires faster than 10 ms and knows nothing of the
+   display, so the zoom also arms a high-resolution waitable timer for the next vertical blank,
+   served by the main message loop. TM_FMMTRACK stays as the safety net: modal loops (tray menu,
+   dialogs) do not wait on handles, and systems before Windows 10 1803 have no such timer. */
+static HANDLE   s_fmmHr;                     /* NULL = not available */
+static BYTE     s_fmmHrArmed;
+static LONGLONG s_fmmPeriod;                 /* refresh period, QPC ticks */
+static LONGLONG s_fmmVBlank;                 /* one vertical blank, QPC: the phase */
+static LONGLONG s_fmmHrLast;                 /* last arm: TM_FMMTRACK stands by while this is recent */
+
+static void FmmHrArm(void)
+{
+    LARGE_INTEGER now, due;
+    LONGLONG wait;
+    QueryPerformanceCounter(&now);
+    wait = s_fmmPeriod - (now.QuadPart - s_fmmVBlank) % s_fmmPeriod;
+    if (wait < s_fmmPeriod / 4) wait += s_fmmPeriod;   /* too close: take the one after */
+    due.QuadPart = -(wait * 10000000 / g_perfQpf.QuadPart);   /* relative, 100 ns units */
+    s_fmmHrArmed = SetWaitableTimer(s_fmmHr, &due, 0, NULL, NULL, FALSE) != 0;
+    s_fmmHrLast = now.QuadPart;
+}
+
+static void FmmHrStop(void)
+{
+    if (s_fmmHrArmed) { CancelWaitableTimer(s_fmmHr); s_fmmHrArmed = 0; }
+}
+
 /* one zoom / tracking tick — driven by the TM_FMMTRACK timer and by the mouse hook's move ticks */
 static void FmmTrackTick(void)
 {
@@ -10020,6 +10073,7 @@ static void FmmTrackTick(void)
             r = g_rFmmBase * (256 + q * q / 256) / 256;
         } else {
             g_fmmAnimEndQpc = 0;
+            FmmHrStop();
             if (g_fmmHiRes) {                     /* the zoom landed: the system's timers go back to
                                                       normal and the follow drops to the slower safety
                                                       tick — the hook's move ticks drive the circle */
@@ -10049,6 +10103,7 @@ static LRESULT CALLBACK FmmProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
    ShakeMove only. Never eats an event — see the block comment above. */
 static HHOOK g_hFmmHook;
 static LONGLONG s_fmmMoveQpc;               /* last move posted by the hook */
+static LONGLONG s_fmmMoveMin;               /* QPC ticks between moves: set by each FmmShow */
 static volatile LONG s_fmmMoveQueued;       /* at most one WM_APP_FMM move waits in the UI queue */
 static BYTE  s_fmmSaved;                  /* the radius changed while up: persist on hide */
 static int   s_wheelFmm;                  /* wheel remainder, for high-resolution wheels */
@@ -10079,7 +10134,7 @@ static LRESULT CALLBACK FmmMouseProc(int code, WPARAM wp, LPARAM lp)
                 if (!g_fmmAnimEndQpc) {
                     LARGE_INTEGER now;
                     QueryPerformanceCounter(&now);
-                    if (now.QuadPart - s_fmmMoveQpc >= g_perfQpf.QuadPart * (FMM_TRACK_MS - 1) / 1000) {
+                    if (now.QuadPart - s_fmmMoveQpc >= s_fmmMoveMin) {
                         s_fmmMoveQpc = now.QuadPart;
                         if (!InterlockedExchange(&s_fmmMoveQueued, 1) &&
                             !PostMessageW(g_hMsgWnd, WM_APP_FMM, 2, 0))
@@ -10262,6 +10317,7 @@ static void FmmRuntimeReset(void)
 {
     InterlockedExchange(&s_fmmMoveQueued, 0);
     g_fmmAnimEndQpc = 0;
+    FmmHrStop();
     if (g_fmmHiRes) { timeEndPeriod(1); g_fmmHiRes = 0; }
     if (g_hMsgWnd) KillTimer(g_hMsgWnd, TM_FMMTRACK);
 }
@@ -10420,6 +10476,7 @@ static void FmmShow(void)
 {
     POINT pt;
     int R, i;
+    BOOL anim = TRUE;
     if (g_bFmmOn) return;
     if (!GetCursorPos(&pt)) return;
     if (!FmmEnsure()) return;
@@ -10431,8 +10488,24 @@ static void FmmShow(void)
            (int)MonitorDpi(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)));
     g_rFmmBase = R;
     g_ptFmm = pt;
-    g_rFmm = 2 * R;                                   /* entry zoom: 200 % → 100 % */
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim, 0);
+    g_rFmm = anim ? 2 * R : R;                        /* entry zoom: 200 % → 100 % */
     s_fmmMoveQpc = 0;
+    {
+        /* ~125 Hz at most displays; a faster one (144/240 Hz) is followed at its own rate */
+        DWM_TIMING_INFO ti = { sizeof(ti) };
+        s_fmmMoveMin = g_perfQpf.QuadPart * (FMM_TRACK_MS - 1) / 1000;
+        s_fmmPeriod = 0;
+        if (SUCCEEDED(DwmGetCompositionTimingInfo(NULL, &ti))) {
+            LONGLONG frame = (LONGLONG)ti.qpcRefreshPeriod * 7 / 8;
+            if (frame >= g_perfQpf.QuadPart / 1000 && frame < s_fmmMoveMin) s_fmmMoveMin = frame;
+            if (ti.qpcRefreshPeriod >= (ULONGLONG)(g_perfQpf.QuadPart / 1000) &&
+                ti.qpcRefreshPeriod <= (ULONGLONG)(g_perfQpf.QuadPart / 20)) {   /* 20 Hz … 1000 Hz */
+                s_fmmPeriod = (LONGLONG)ti.qpcRefreshPeriod;
+                s_fmmVBlank = (LONGLONG)ti.qpcVBlank;
+            }
+        }
+    }
     InterlockedExchange(&s_fmmMoveQueued, 0);         /* drop any stale coalesced move from a prior show */
     s_fmmRetry = 0;
 
@@ -10478,14 +10551,19 @@ static void FmmShow(void)
     {
         LARGE_INTEGER now;
         QueryPerformanceCounter(&now);
-        g_fmmAnimEndQpc = now.QuadPart + g_perfQpf.QuadPart * FMM_ANIM_MS / 1000;
+        g_fmmAnimEndQpc = anim ? now.QuadPart + g_perfQpf.QuadPart * FMM_ANIM_MS / 1000 : 0;
     }
-    if (!g_fmmHiRes && timeBeginPeriod(1) == TIMERR_NOERROR) g_fmmHiRes = 1;
-    if (!SetTimer(g_hMsgWnd, TM_FMMTRACK, FMM_TRACK_MS, NULL)) {
+    if (anim && !g_fmmHiRes && timeBeginPeriod(1) == TIMERR_NOERROR) g_fmmHiRes = 1;
+    if (!SetTimer(g_hMsgWnd, TM_FMMTRACK, anim ? FMM_TRACK_MS : FMM_TRACK_IDLE_MS, NULL)) {
         /* Without the frame timer, finish the zoom synchronously and never retain a 1 ms
            system timer request. Mouse-hook move ticks still drive the steady-state follow. */
         FmmRuntimeReset();
         FmmUpdate(pt, g_rFmmBase);
+    }
+    if (g_fmmAnimEndQpc && s_fmmPeriod) {
+        if (!s_fmmHr)
+            s_fmmHr = CreateWaitableTimerExW(NULL, NULL, 0x2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+        if (s_fmmHr) FmmHrArm();
     }
     MouseHookUpdate();
     RawSink(HID_USAGE_GENERIC_MOUSE, 1, &s_rawMouse);
@@ -10695,8 +10773,8 @@ static void FmmRawMouseMsg(const RAWINPUT* ri)
     }
     /* Zoom is timer-driven; skip raw move work until it lands (same rule as the LL hook). */
     if (g_fmmAnimEndQpc) return;
-    QueryPerformanceCounter(&t);                      /* at most ~125 ticks a second, like the hook's feed */
-    if (t.QuadPart - s_rawMoveQpc >= g_perfQpf.QuadPart * FMM_TRACK_MS / 1000) {
+    QueryPerformanceCounter(&t);                      /* same pace as the hook's feed */
+    if (t.QuadPart - s_rawMoveQpc >= s_fmmMoveMin) {
         s_rawMoveQpc = t.QuadPart;
         FmmTrackTick();
     }
@@ -12301,7 +12379,7 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
                 RECT band;
                 if (PanelUseD2D()) PaintBandD2D(&g_ov[k], &band);
                 else RenderSearchBand(&g_ov[k], &band);
-                BltOverlay(&g_ov[k], &band);
+                BltOverlay(&g_ov[k], &band, 0);
             }
             LeaveCriticalSection(&g_csWin);
         }
@@ -12406,7 +12484,10 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
             KillTimer(hWnd, TM_FMMFREE);
             if (!g_bFmmOn) FmmFree();                 /* the spotlight went unused: give the memory back */
         } else if (wp == TM_FMMTRACK) {
-            FmmTrackTick();                           /* reliable path: msg window always pumps */
+            LARGE_INTEGER now;
+            QueryPerformanceCounter(&now);
+            if (!s_fmmHrArmed || now.QuadPart - s_fmmHrLast >= s_fmmPeriod * 3)
+                FmmTrackTick();                       /* reliable path: msg window always pumps */
         } else if (wp == TM_SHAKEARM) {
             ShakeArmTick();                           /* arm the shake detector on input silence */
         } else if (wp == TM_GAMEPAD) {
@@ -12428,7 +12509,7 @@ static LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         } else if (wp == TM_WATCHDOG) {
             DibPoolAge(0);                            /* stale free surfaces go back to the system */
             PanelGpuAge();                            /* Build 4.04: idle warm swapchains go back to the GPU */
-            WorkingSetAge();                          /* Build 4.05: the deferred idle working-set trim */
+            IdleRetryAge();                           /* one deferred GPU retry per idle spell */
             AltWatchdog();
         } else if (wp == TM_SCROLL) {
             ScrollAnimTick();                         /* Build 4.09: the wheel glide's next step */
@@ -12570,7 +12651,7 @@ static int TimingRun(int quiet)
 {
     static double collect[TIMING_ROUNDS], cold[TIMING_ROUNDS], warm[TIMING_ROUNDS], cycle[TIMING_ROUNDS * 8],
                   search[TIMING_ROUNDS], hide[TIMING_ROUNDS], prep[TIMING_ROUNDS], spot[TIMING_SPOTS * 16],
-                  dlg[TIMING_DIALOGS];
+                  dlg[TIMING_DIALOGS], dlgMake[TIMING_DIALOGS], dlgShow[TIMING_DIALOGS], dlgApply[TIMING_DIALOGS];
     HWND win[TIMING_WINDOWS];
     WCHAR path[MAX_PATH];
     char line[160];
@@ -12643,7 +12724,7 @@ static int TimingRun(int quiet)
                   PanelUseGpuD2D() ? "Direct2D GPU panel" : PanelUseD2D() ? "Direct2D DC" : "GDI");
         WriteFile(out, line, (DWORD)lstrlenA(line), &done, NULL);
         {                                             /* totals of the loop above, per call */
-            static const char* const part[TIMED_COUNT] = { "window filter", "chrome paint", "GDI window shape", "thumbnails" };
+            static const char* const part[TIMED_COUNT] = { "window filter", "chrome paint", "GDI window shape", "thumbnails", "DWM cloak query", "EnumWindows + filter" };
             double part_us[TIMED_COUNT];
             int part_n[TIMED_COUNT];
             for (i = 0; i < TIMED_COUNT; i++) {
@@ -12686,9 +12767,20 @@ static int TimingRun(int quiet)
         }
         for (k = 0; k < TIMING_DIALOGS; k++) {        /* Settings: open and apply unchanged; About */
             HWND dh;
+            LARGE_INTEGER part;
             QueryPerformanceCounter(&t);
+            part = t;
+            dlgMake[k] = dlgShow[k] = dlgApply[k] = 0.0;
             dh = CreateDialogParamW(g_hInst, MAKEINTRESOURCEW(IDD_PREFERENCES), NULL, PrefsProc, 0);
-            if (dh) { TimingPump(); SendMessageW(dh, WM_COMMAND, IDC_PREF_APPLY, 0); TimingPump(); DestroyWindow(dh); }
+            if (dh) {
+                dlgMake[k] = TimingSince(&part);      /* controls created, WM_INITDIALOG done */
+                TimingPump();
+                dlgShow[k] = TimingSince(&part);      /* shown, painted, raised */
+                SendMessageW(dh, WM_COMMAND, IDC_PREF_APPLY, 0);
+                TimingPump();
+                dlgApply[k] = TimingSince(&part);
+                DestroyWindow(dh);
+            }
             dlg[k] = TimingSince(&t);
             dh = CreateDialogParamW(g_hInst, MAKEINTRESOURCEW(IDD_ABOUTBOX), NULL, AboutProc, 0);
             if (dh) { TimingPump(); DestroyWindow(dh); }
@@ -12703,6 +12795,9 @@ static int TimingRun(int quiet)
         TimingLine(out, "close", hide, TIMING_ROUNDS);
         TimingLine(out, "find my mouse: follow", spot, nc2);
         TimingLine(out, "settings open and apply", dlg, TIMING_DIALOGS);
+        TimingLine(out, "  settings: create", dlgMake, TIMING_DIALOGS);
+        TimingLine(out, "  settings: first paint", dlgShow, TIMING_DIALOGS);
+        TimingLine(out, "  settings: apply", dlgApply, TIMING_DIALOGS);
     }
     CloseHandle(out);
     DestroyOverlayWindows();
@@ -12721,18 +12816,22 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmd, int show)
     MSG msg = { 0 };                                  /* wParam 0 if GetMessage ever fails (-1) */
     int updated = cmd && wcsstr(cmd, L"/updated") != NULL;   /* relaunched by the previous build after an update */
     (void)hp; (void)show;
+    {
+        /* first thing: every later LoadLibrary and delay-load resolves from System32 only, never
+           from the folder 4Tab.exe was dropped in (Downloads, a USB stick) */
+        typedef BOOL (WINAPI *PFN_SetDllDirs)(DWORD);
+        PFN_SetDllDirs f = (PFN_SetDllDirs)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetDefaultDllDirectories");
+        if (f) f(0x800 /* LOAD_LIBRARY_SEARCH_SYSTEM32 */);
+    }
     g_hInst = hi;
     g_bTiming = cmd && StrStrIW(cmd, L"/timing") != NULL;
     g_dwPid = GetCurrentProcessId();
 
     if (!g_bTiming) {                             /* a benchmark runs beside the resident instance */
-        mx = CreateMutexW(NULL, TRUE, L"Global\\4Tab_SingleInstance");
-        if (!mx) {
-            /* Global namespace can be denied by session/security policy. Fall back to a per-session
-               mutex; if even that fails, fail closed rather than risk running two switchers. */
-            mx = CreateMutexW(NULL, TRUE, L"Local\\4Tab_SingleInstance");
-            if (!mx) return 0;
-        }
+        /* per session: hooks, tray and windows never cross sessions, so neither does the
+           instance. Fail closed rather than risk running two switchers. */
+        mx = CreateMutexW(NULL, TRUE, L"Local\\4Tab_SingleInstance");
+        if (!mx) return 0;
         if (GetLastError() == ERROR_ALREADY_EXISTS) {
             /* A normal second launch is intentionally silent. Only the updater's hand-off waits
                for the old process to release its ownership before taking over. */
@@ -12816,6 +12915,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmd, int show)
         WarmUp();
         return TimingRun(wcsstr(cmd, L"/quiet") != NULL);   /* a normal CRT exit writes the PGO counts */
     }
+    /* Windows starts 4Tab again after an update reboot (when "restart apps" is on), for those
+       without Start with Windows; the single-instance mutex absorbs having both. Not after a crash
+       or a hang: a fault at start-up must not loop. */
+    RegisterApplicationRestart(L"", RESTART_NO_CRASH | RESTART_NO_HANG);
     ShowWindow(g_hMsgWnd, SW_SHOWNOACTIVATE);         /* real HWND for FG / timers; stays off-screen */
     s_wtsRegistered = (BYTE)WTSRegisterSessionNotification(g_hMsgWnd, NOTIFY_FOR_THIS_SESSION); /* lock/switch → drop the frame cache */
 
@@ -12837,10 +12940,27 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmd, int show)
     }
     if (!g_bPackaged && UpdAutoDue()) UpdStart(0);                    /* throttled background check */
 
-    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+    for (;;) {
+        if (!s_fmmHrArmed) {                          /* the idle program: a plain blocking pump */
+            if (GetMessageW(&msg, NULL, 0, 0) <= 0) break;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            continue;
+        }
+        /* the spotlight's zoom is running: wake for its frame clock or for input, whichever first */
+        DWORD w = MsgWaitForMultipleObjectsEx(1, &s_fmmHr, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (w == WAIT_OBJECT_0) {
+            FmmTrackTick();
+            if (s_fmmHrArmed) FmmHrArm();             /* FmmHrStop ran if the zoom landed */
+        } else if (w == WAIT_FAILED) FmmHrStop();
+        int quit = 0;
+        while (!quit && PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) quit = 1;
+            else { TranslateMessage(&msg); DispatchMessageW(&msg); }
+        }
+        if (quit) break;
     }
+    if (s_fmmHr) CloseHandle(s_fmmHr);
     if (g_brKey) DeleteObject(g_brKey);                /* the window's WM_DESTROY already tore everything else down */
     if (g_hShcore) { FreeLibrary(g_hShcore); g_hShcore = NULL; pGetDpiMon = NULL; }
     if (mx) { ReleaseMutex(mx); CloseHandle(mx); }

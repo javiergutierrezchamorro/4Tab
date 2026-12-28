@@ -379,8 +379,6 @@
     <ClInclude Include="4Tab.h" />
     <ClInclude Include="4TabUpdate.h" />
     <ClInclude Include="4TabD2D.h" />
-    <ClInclude Include="4TabZip.h" />
-    <ClInclude Include="4TabSpans.h" />
     <ClInclude Include="resource.h" />
   </ItemGroup>
   <ItemGroup>

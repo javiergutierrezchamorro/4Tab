@@ -12,5 +12,3 @@ ARM64/
 *.exp
 *.lib
 !4Tab.ico
-fuzz-*
-__pycache__/

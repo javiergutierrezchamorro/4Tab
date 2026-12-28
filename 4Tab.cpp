@@ -1,4 +1,7 @@
-/* 4Tab.cpp — Build 4.45
+/* 4Tab.cpp — Build 4.46
+   Build 4.46: 4TabZip.h and 4TabSpans.h are folded back into 4TabUpdate.cpp and this file, and the
+   core-tests CI job is gone (it ran a tests/ folder that is not in the tree, so it blocked the
+   release). No change in behaviour.
    Build 4.45: DLL search limited to System32 (run-time SetDefaultDllDirectories plus
    /DEPENDENTLOADFLAG), so a DLL planted beside a portable 4Tab.exe is never loaded; the
    single-instance mutex is per session (Local\\), so a second user or RDP session gets its own
@@ -5538,7 +5541,41 @@ static SC_INLINE int PanelUseGpuD2D(void)
 /* The GDI front window is a plain one, like the Direct2D host, because DWM thumbnails of
    accelerated apps could come out black on a colour-keyed layered window. Its region is exactly
    the painted pixels that are not KEY_COLOR, which keeps the colour key's look and click-through. */
-#include "4TabSpans.h"
+#if defined(_M_IX86) || defined(_M_X64)
+#include <emmintrin.h>
+#define SPAN_SSE2 1
+#endif
+
+#define SPAN_IS_KEY(px) (((px) & 0x00FFFFFF) == 0x00FF00FF)    /* KEY_COLOR as BGRA */
+
+#ifdef SPAN_SSE2
+/* one bit per pixel of p[0..3], set where it is KEY_COLOR */
+static __forceinline int SpanKeyMask(const DWORD* p)
+{
+    const __m128i v = _mm_and_si128(_mm_loadu_si128((const __m128i*)p), _mm_set1_epi32(0x00FFFFFF));
+    return _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(v, _mm_set1_epi32(0x00FF00FF))));
+}
+#endif
+
+/* first x in [x, right) that is not KEY_COLOR, else right */
+static __forceinline int SpanSkipKey(const DWORD* p, int x, int right)
+{
+#ifdef SPAN_SSE2
+    while (x + 4 <= right && SpanKeyMask(p + x) == 0xF) x += 4;
+#endif
+    while (x < right && SPAN_IS_KEY(p[x])) x++;
+    return x;
+}
+
+/* first x in [x, right) that is KEY_COLOR, else right */
+static __forceinline int SpanSkipSolid(const DWORD* p, int x, int right)
+{
+#ifdef SPAN_SSE2
+    while (x + 4 <= right && !SpanKeyMask(p + x)) x += 4;
+#endif
+    while (x < right && !SPAN_IS_KEY(p[x])) x++;
+    return x;
+}
 
 /* The pixels of clip that are not KEY_COLOR, as a region. Equal consecutive rows share their
    rectangles, so a panel is a few hundred of them. hash (optional) identifies the shape. */

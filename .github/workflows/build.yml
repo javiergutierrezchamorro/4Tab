@@ -18,11 +18,14 @@ jobs:
         include:
           - platform: x86
             exe: 4Tab32.exe
+            runner: windows-latest
           - platform: x64
             exe: 4Tab64.exe
+            runner: windows-latest
           - platform: ARM64
             exe: 4TabA64.exe
-    runs-on: windows-latest
+            runner: windows-11-arm   # GA hosted ARM64 runner: the instrumented exe can be trained natively
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
     steps:
@@ -57,29 +60,31 @@ jobs:
           if (Test-Path '4TabUpdate.c') { throw "stale 4TabUpdate.c present — project is C++ now" }
           Write-Host "sources OK (C++23)"
 
-      - name: Build ${{ matrix.platform }} (Release, PGO where the runner can execute it)
+      - name: Build ${{ matrix.platform }} (Release, PGO on all three platforms)
         shell: pwsh
         run: |
           $plat = '${{ matrix.platform }}'
           $common = @('4Tab.sln', '/m', '/p:Configuration=Release', "/p:Platform=$plat")
-          if ($plat -ne 'ARM64') {                       # an x64 runner cannot train ARM64
-            msbuild @common /p:WholeProgramOptimization=PGInstrument
-            if ($LASTEXITCODE -eq 0) {
-              $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
-              $msvc = Get-ChildItem "$vs\VC\Tools\MSVC" | Sort-Object { [version]$_.Name } | Select-Object -Last 1
-              $env:PATH = "$($msvc.FullName)\bin\Hostx64\$plat;$env:PATH"     # pgort140.dll
-              $dir = if ($plat -eq 'x86') { 'Release' } else { 'x64\Release' }
-              $run = Start-Process -FilePath "$dir\4Tab.exe" -ArgumentList '/timing', '/quiet' -PassThru
-              if (-not $run.WaitForExit(180000)) { $run.Kill(); Write-Warning 'training run timed out' }
-              else { Write-Host "training run exit $($run.ExitCode)" }
-              if (Test-Path "$dir\4Tab-timing.txt") { Get-Content "$dir\4Tab-timing.txt" }
-              msbuild @common /p:WholeProgramOptimization=PGOptimize
-              if ($LASTEXITCODE -eq 0) { exit 0 }
-            }
-            Write-Warning 'PGO build failed: building without it'
-            msbuild @common /t:Rebuild
+          msbuild @common /p:WholeProgramOptimization=PGInstrument
+          if ($LASTEXITCODE -eq 0) {
+            $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+            $msvc = Get-ChildItem "$vs\VC\Tools\MSVC" | Sort-Object { [version]$_.Name } | Select-Object -Last 1
+            # pgort140.dll for the target arch lives under bin\<host>\<target>; the ARM64
+            # runner's VS is ARM64-hosted (HostARM64), the x64 runner's is x64-hosted — find it.
+            $pg = Get-ChildItem "$($msvc.FullName)\bin" -Recurse -Filter pgort140.dll -ErrorAction SilentlyContinue |
+                  Where-Object { $_.Directory.Name -eq $plat } | Select-Object -First 1
+            if ($pg) { $env:PATH = "$($pg.DirectoryName);$env:PATH" }
+            else { Write-Warning 'pgort140.dll not found — the training run will fail over' }
+            $dir = if ($plat -eq 'x86') { 'Release' } elseif ($plat -eq 'ARM64') { 'ARM64\Release' } else { 'x64\Release' }
+            $run = Start-Process -FilePath "$dir\4Tab.exe" -ArgumentList '/timing', '/quiet' -PassThru
+            if (-not $run.WaitForExit(180000)) { $run.Kill(); Write-Warning 'training run timed out' }
+            else { Write-Host "training run exit $($run.ExitCode)" }
+            if (Test-Path "$dir\4Tab-timing.txt") { Get-Content "$dir\4Tab-timing.txt" }
+            msbuild @common /p:WholeProgramOptimization=PGOptimize
+            if ($LASTEXITCODE -eq 0) { exit 0 }
           }
-          else { msbuild @common }
+          Write-Warning 'PGO build failed: building without it'
+          msbuild @common /t:Rebuild
           exit $LASTEXITCODE
 
       - name: Stage the executable

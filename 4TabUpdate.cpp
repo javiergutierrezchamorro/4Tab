@@ -956,20 +956,33 @@ int UpdStart(int bManual)
     return 1;
 }
 
+static int s_updLastValid;                        /* in-memory mirror of the INI stamp: the
+                                                     settings dialog reads it on every open and
+                                                     the updater's UI-thread write refreshes it */
+static long s_updLastCache;
+
 int UpdAutoDue(void)
 {
     LPCWSTR ini = UpdIniPath();
     long last;
     if (!ini) return 0;
     if (!GetPrivateProfileIntW(L"Settings", L"UpdateCheck", 1, ini)) return 0;
-    last = (long)GetPrivateProfileIntW(L"Settings", L"LastUpdateCheck", 0, ini);
+    last = UpdLastCheckTime();
     return last <= 0 || last > UpdNow() || UpdNow() - last >= UPD_THROTTLE;   /* a stamp from the future (clock was wrong) is stale */
 }
 
 long UpdLastCheckTime(void)
 {
     LPCWSTR ini = UpdIniPath();
-    return ini ? (long)GetPrivateProfileIntW(L"Settings", L"LastUpdateCheck", 0, ini) : 0;
+    /* First reader pays the INI open-read-parse; every later one (each settings open) takes the
+       mirror. All readers and the writer below are the UI thread — no locking needed. The INI
+       stays authoritative: a restart re-reads it, and an external edit of the stamp mid-session
+       only delays the "Last check:" label, never the throttle decision itself. */
+    if (!s_updLastValid) {
+        s_updLastCache = ini ? (long)GetPrivateProfileIntW(L"Settings", L"LastUpdateCheck", 0, ini) : 0;
+        s_updLastValid = 1;
+    }
+    return s_updLastCache;
 }
 
 /* UI thread: one worker at a time; a real server answer burns the throttle day */
@@ -977,12 +990,16 @@ void UpdNoteCheckDone(int bServerAnswered)
 {
     LPCWSTR ini;
     WCHAR b[16];
+    long now;
     InterlockedExchange(&s_upd.bRunning, 0);
     if (!bServerAnswered) return;
     ini = UpdIniPath();
     if (!ini) return;
-    wnsprintfW(b, 16, L"%ld", UpdNow());
+    now = UpdNow();
+    wnsprintfW(b, 16, L"%ld", now);
     WritePrivateProfileStringW(L"Settings", L"LastUpdateCheck", b, ini);
+    s_updLastCache = now;                         /* the mirror follows the write immediately */
+    s_updLastValid = 1;
 }
 
 /* promote a staged ".new" — called BEFORE any window exists. The staged files are

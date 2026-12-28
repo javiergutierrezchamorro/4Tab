@@ -119,6 +119,16 @@ static void FreeBrushes(FrameBrushes* b)
     ZeroMemory(b, sizeof(*b));
 }
 
+/* the frame-brush heap block: release every brush, return the block, clear the pointer */
+static void BrushesFree(D2dOverlayState* s)
+{
+    if (s->brushes) {
+        FreeBrushes(reinterpret_cast<FrameBrushes*>(s->brushes));
+        HeapFree(GetProcessHeap(), 0, s->brushes);
+        s->brushes = nullptr;
+    }
+}
+
 extern "C" void D2dShutdown(void)
 {
     TitleLayoutCacheClear();
@@ -181,11 +191,7 @@ extern "C" void D2dReleaseOverlay(D2dOverlayState* s)
     /* D2dInvalidateFrameBitmap also releases the snapshot upload cache. */
     D2dInvalidateFrameBitmap(s);
     IconCacheClear(s);
-    if (s->brushes) {
-        FreeBrushes(reinterpret_cast<FrameBrushes*>(s->brushes));
-        HeapFree(GetProcessHeap(), 0, s->brushes);
-        s->brushes = nullptr;
-    }
+    BrushesFree(s);
     if (s->rt) { reinterpret_cast<IUnknown*>(s->rt)->Release(); s->rt = nullptr; }
     if (s->tfTitle) { reinterpret_cast<IDWriteTextFormat*>(s->tfTitle)->Release(); s->tfTitle = nullptr; }
     if (s->tfSmall) { reinterpret_cast<IDWriteTextFormat*>(s->tfSmall)->Release(); s->tfSmall = nullptr; }
@@ -293,11 +299,7 @@ static ID2D1DCRenderTarget* EnsureRt(D2dOverlayState* s, HDC hdc, int bw, int bh
             return rt;
         }
         /* bind failed (DIB resized): discard every RT-bound resource before trying again */
-        if (s->brushes) {
-            FreeBrushes(reinterpret_cast<FrameBrushes*>(s->brushes));
-            HeapFree(GetProcessHeap(), 0, s->brushes);
-            s->brushes = nullptr;
-        }
+        BrushesFree(s);
         IconCacheClear(s);
         rt->Release();
         s->rt = nullptr;
@@ -560,7 +562,7 @@ struct TitleLayoutEnt {
     int dpi;
 };
 static TitleLayoutEnt g_titleLayouts[TITLE_LAYOUT_CACHE_N];
-static int g_titleLayoutClock;
+static UINT32 g_titleLayoutClock;   /* unsigned: `% 256` of a negative int would index behind the cache */
 
 /* 4.17: the box height and the format's size are part of the key, since labels, digits and
    glyphs share the cache and a layout bakes both in. */
@@ -641,16 +643,21 @@ static void TitleLayoutCacheClear(void)
 }
 
 /* 4.17: digits and glyphs go through the layout cache too. DrawText built and threw away a
-   DirectWrite layout for each of them on every paint, a dozen or more per scroll step. */
-static void DrawCached(ID2D1RenderTarget* rt, IDWriteTextFormat* tf, const WCHAR* str,
-                       const D2D1_RECT_F& r, ID2D1Brush* br, DWRITE_TEXT_ALIGNMENT al)
+   DirectWrite layout for each of them on every paint, a dozen or more per scroll step.
+   Build 4.44: ONE label painter for every string the panel shows — a cached layout drawn at
+   the box's origin, or a fresh-layout DrawText as fallback — instead of copies of the
+   pattern per call site (fullscreen label, title, Desktop-N tag, search, empty state). */
+static void DrawLabel(ID2D1RenderTarget* rt, IDWriteTextFormat* tf, const WCHAR* str, int len,
+                      const D2D1_RECT_F& r, ID2D1Brush* br, DWRITE_TEXT_ALIGNMENT al,
+                      D2D1_DRAW_TEXT_OPTIONS opt)
 {
-    IDWriteTextLayout* lay = TitleLayoutGet(tf, str, 1, r.right - r.left, r.bottom - r.top, g_m.dpi, al);
+    IDWriteTextLayout* lay = TitleLayoutGet(tf, str, len, r.right - r.left, r.bottom - r.top,
+                                            g_m.dpi, al);
     if (lay) {
-        rt->DrawTextLayout(D2D1::Point2F(r.left, r.top), lay, br);
+        rt->DrawTextLayout(D2D1::Point2F(r.left, r.top), lay, br, opt);
     } else {
         tf->SetTextAlignment(al);
-        rt->DrawText(str, 1, tf, r, br);
+        rt->DrawText(str, (UINT32)len, tf, r, br, opt, DWRITE_MEASURING_MODE_NATURAL);
     }
 }
 
@@ -727,20 +734,11 @@ static void PaintTile(ID2D1RenderTarget* rt, D2dOverlayState* s, const D2dTileDe
                     }
                 }
                 if (td->fsLabel && td->fsLabel[0] && s->tfSmall) {
-                    auto* tf = reinterpret_cast<IDWriteTextFormat*>(s->tfSmall);
                     float lh = (brc.bottom - brc.top) / 3.f;
-                    IDWriteTextLayout* lay = TitleLayoutGet(tf, td->fsLabel, td->fsLabelLen,
-                                                            brc.right - brc.left, lh, g_m.dpi,
-                                                            DWRITE_TEXT_ALIGNMENT_CENTER);
-                    if (lay) {
-                        rt->DrawTextLayout(D2D1::Point2F(brc.left, brc.bottom - lh), lay,
-                                           br->textDim, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                    } else {
-                        tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                        rt->DrawText(td->fsLabel, (UINT32)td->fsLabelLen, tf,
-                                     D2D1::RectF(brc.left, brc.bottom - lh, brc.right, brc.bottom),
-                                     br->textDim, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-                    }
+                    DrawLabel(rt, reinterpret_cast<IDWriteTextFormat*>(s->tfSmall), td->fsLabel,
+                              td->fsLabelLen,
+                              D2D1::RectF(brc.left, brc.bottom - lh, brc.right, brc.bottom),
+                              br->textDim, DWRITE_TEXT_ALIGNMENT_CENTER, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 }
             }
         }
@@ -758,8 +756,8 @@ static void PaintTile(ID2D1RenderTarget* rt, D2dOverlayState* s, const D2dTileDe
            or strike through the note fallback, exactly like the GDI paint. */
         const RECT& ar = box.audio;
         WCHAR aglyph[2] = { TileAudioGlyph(td->audioMuted, s->glyphMdl), 0 };
-        DrawCached(rt, reinterpret_cast<IDWriteTextFormat*>(s->tfGlyph), aglyph, toF(ar),
-                   br->textDim, DWRITE_TEXT_ALIGNMENT_CENTER);
+        DrawLabel(rt, reinterpret_cast<IDWriteTextFormat*>(s->tfGlyph), aglyph, 1, toF(ar),
+                  br->textDim, DWRITE_TEXT_ALIGNMENT_CENTER, D2D1_DRAW_TEXT_OPTIONS_NONE);
         if (td->audioMuted && !s->glyphMdl)               /* pre-Win10: strike the note */
             rt->DrawLine(D2D1::Point2F((float)ar.left + (ar.right - ar.left) * 0.25f,
                                        (float)ar.bottom - 2.f),
@@ -774,9 +772,10 @@ static void PaintTile(ID2D1RenderTarget* rt, D2dOverlayState* s, const D2dTileDe
         if (td->hot && s->tfGlyph) {
             /* GDI CloseGlyph(): U+E8BB (MDL2) or U+00D7 (Segoe UI fallback). */
             WCHAR glyph[2] = { (WCHAR)(s->glyphMdl ? 0xE8BB : 0x00D7), 0 };
-            DrawCached(rt, reinterpret_cast<IDWriteTextFormat*>(s->tfGlyph), glyph,
-                       toF(box.close),
-                       (td->hotX && br->white) ? br->white : br->text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            DrawLabel(rt, reinterpret_cast<IDWriteTextFormat*>(s->tfGlyph), glyph, 1,
+                      toF(box.close),
+                      (td->hotX && br->white) ? br->white : br->text, DWRITE_TEXT_ALIGNMENT_CENTER,
+                      D2D1_DRAW_TEXT_OPTIONS_NONE);
         }
     }
 
@@ -795,44 +794,22 @@ static void PaintTile(ID2D1RenderTarget* rt, D2dOverlayState* s, const D2dTileDe
 
         if (digit) {
             WCHAR num[2] = { TileDigit(td->tileIdx), 0 };
-            auto* tf = reinterpret_cast<IDWriteTextFormat*>(s->tfSmall);
-            DrawCached(rt, tf, num, toF(box.num), br->textDim, DWRITE_TEXT_ALIGNMENT_TRAILING);
+            DrawLabel(rt, reinterpret_cast<IDWriteTextFormat*>(s->tfSmall), num, 1, toF(box.num),
+                      br->textDim, DWRITE_TEXT_ALIGNMENT_TRAILING, D2D1_DRAW_TEXT_OPTIONS_NONE);
         }
         if (s->tfTitle && td->titleLen && titleR > titleL) {
             /* Reuse IDWriteTextLayout when title + max width + dpi + alignment are unchanged. */
-            float maxW = titleR - titleL;
-            IDWriteTextLayout* lay = TitleLayoutGet(
-                reinterpret_cast<IDWriteTextFormat*>(s->tfTitle),
-                td->title, td->titleLen, maxW, bot - top, g_m.dpi,
-                DWRITE_TEXT_ALIGNMENT_LEADING);
-            if (lay) {
-                rt->DrawTextLayout(D2D1::Point2F(titleL, top), lay, br->text,
-                                   D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            } else {
-                rt->DrawText(td->title, (UINT32)td->titleLen,
-                             reinterpret_cast<IDWriteTextFormat*>(s->tfTitle),
-                             D2D1::RectF(titleL, top, titleR, bot), br->text,
-                             D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-            }
+            DrawLabel(rt, reinterpret_cast<IDWriteTextFormat*>(s->tfTitle), td->title, td->titleLen,
+                      D2D1::RectF(titleL, top, titleR, bot), br->text,
+                      DWRITE_TEXT_ALIGNMENT_LEADING, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
     }
 
     if (tagH && td->vdOrdinal > 0 && td->vdLabelLen && s->tfSmall) {
         /* cached like the title: a full paint draws one of these per foreign tile, and the
            strings repeat across every repaint of the session */
-        auto* tf = reinterpret_cast<IDWriteTextFormat*>(s->tfSmall);
-        float maxW = (float)(box.tag.right - box.tag.left);
-        IDWriteTextLayout* lay = TitleLayoutGet(tf, td->vdLabel, td->vdLabelLen, maxW,
-                                                (float)tagH, g_m.dpi, DWRITE_TEXT_ALIGNMENT_CENTER);
-        if (lay) {
-            rt->DrawTextLayout(D2D1::Point2F((float)box.tag.left, (float)box.tag.top),
-                               lay, br->textDim, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-        } else {
-            tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            rt->DrawText(td->vdLabel, (UINT32)td->vdLabelLen, tf,
-                         toF(box.tag),
-                         br->textDim, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-        }
+        DrawLabel(rt, reinterpret_cast<IDWriteTextFormat*>(s->tfSmall), td->vdLabel, td->vdLabelLen,
+                  toF(box.tag), br->textDim, DWRITE_TEXT_ALIGNMENT_CENTER, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
 
     /* Build 4.35: excluded tiles (only listed while Shift is held) draw dimmed over all content. */
@@ -929,35 +906,16 @@ static void PaintScene(D2dOverlayState* s, ID2D1RenderTarget* rt, FrameBrushes* 
     }
     if (search && (!clip || (clip->top < g_m.strip && clip->bottom > 0))) {
         /* cached layout: the label is constant across repaints until the next keystroke */
-        int len = (int)wcslen(searchLabel);
-        float maxW = (float)(bw - 2 * g_m.mx);
-        IDWriteTextLayout* lay = TitleLayoutGet(tf, searchLabel, len, maxW,
-                                                (float)(g_m.strip - g_m.searchTop), g_m.dpi,
-                                                DWRITE_TEXT_ALIGNMENT_LEADING);
-        if (lay) {
-            rt->DrawTextLayout(D2D1::Point2F((float)g_m.mx, (float)g_m.searchTop), lay,
-                               br->text, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-        } else {
-            rt->DrawText(searchLabel, (UINT32)len, tf,
-                D2D1::RectF((float)g_m.mx, (float)g_m.searchTop, (float)(bw - g_m.mx), (float)g_m.strip),
-                br->text, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-        }
+        DrawLabel(rt, tf, searchLabel, (int)wcslen(searchLabel),
+                  D2D1::RectF((float)g_m.mx, (float)g_m.searchTop, (float)(bw - g_m.mx), (float)g_m.strip),
+                  br->text, DWRITE_TEXT_ALIGNMENT_LEADING, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
     if (!clip && tf && emptyMsg && emptyMsg[0]) {
         /* cached layout: the empty state is drawn on every full paint of an empty panel */
-        int len = (int)wcslen(emptyMsg);
         float top = search ? (float)g_m.strip : 0.f;
-        float maxH = (float)bh - top;
-        IDWriteTextLayout* lay = TitleLayoutGet(tf, emptyMsg, len, (float)bw, maxH, g_m.dpi,
-                                                DWRITE_TEXT_ALIGNMENT_CENTER);
-        if (lay) {
-            rt->DrawTextLayout(D2D1::Point2F(0.f, top), lay, br->textDim, D2D1_DRAW_TEXT_OPTIONS_NONE);
-        } else {
-            tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            rt->DrawText(emptyMsg, (UINT32)len, tf,
-                D2D1::RectF(0.f, top, (float)bw, (float)bh),
-                br->textDim, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
-        }
+        DrawLabel(rt, tf, emptyMsg, (int)wcslen(emptyMsg),
+                  D2D1::RectF(0.f, top, (float)bw, (float)bh), br->textDim,
+                  DWRITE_TEXT_ALIGNMENT_CENTER, D2D1_DRAW_TEXT_OPTIONS_NONE);
     }
 }
 
@@ -1160,6 +1118,24 @@ static void GpuPanelDeviceRelease(void)
     }
 }
 
+/* the one D2D-device-from-D3D sequence — QI the DXGI device, QI the factory to
+   ID2D1Factory1, CreateDevice — shared by the GPU panel and Find My Mouse, so the two
+   cannot drift. A failure is staged as D2D_GPU_FAIL_D2D_DEVICE by the panel caller: the
+   IDXGIDevice QI itself cannot fail on a live D3D11 device. */
+static HRESULT D2dDeviceFromD3d(ID3D11Device* d3d, ID2D1Device** out)
+{
+    IDXGIDevice* dxgi = nullptr;
+    ID2D1Factory1* f1 = nullptr;
+    HRESULT hr = d3d->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgi);
+    if (SUCCEEDED(hr) && dxgi) {
+        hr = g_d2d->QueryInterface(__uuidof(ID2D1Factory1), (void**)&f1);
+        if (SUCCEEDED(hr) && f1) hr = f1->CreateDevice(dxgi, out);
+    }
+    if (f1) f1->Release();
+    if (dxgi) dxgi->Release();
+    return hr;
+}
+
 static int GpuPanelDeviceEnsure(void)
 {
     HRESULT hr;
@@ -1208,14 +1184,7 @@ static int GpuPanelDeviceEnsure(void)
         }
     }
     if (!g_gpuD2d) {
-        IDXGIDevice* dxgi = nullptr;
-        ID2D1Factory1* f1 = nullptr;
-        hr = g_gpuD3d->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgi);
-        if (FAILED(hr) || !dxgi) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_DXGI_DEVICE, FAILED(hr) ? hr : E_POINTER); if (dxgi) dxgi->Release(); goto fail; }
-        hr = g_d2d->QueryInterface(__uuidof(ID2D1Factory1), (void**)&f1);
-        if (SUCCEEDED(hr) && f1) hr = f1->CreateDevice(dxgi, &g_gpuD2d);
-        if (f1) f1->Release();
-        dxgi->Release();
+        hr = D2dDeviceFromD3d(g_gpuD3d, &g_gpuD2d);
         if (FAILED(hr) || !g_gpuD2d) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_D2D_DEVICE, FAILED(hr) ? hr : E_POINTER); goto fail; }
     }
     if (!g_gpuDcomp) {
@@ -1353,6 +1322,20 @@ static int GpuPanelEnsureBitmap(D2dGpuPanelState* s)
     return 1;
 }
 
+/* the shared paint preamble of both GPU panel paths: fonts for this DPI, metrics, brushes.
+   Failure stages are already set; NULL = skip this frame. */
+static FrameBrushes* GpuPaintPrepare(int dpi, const D2dTheme* th, ID2D1DeviceContext** ctxOut)
+{
+    ID2D1DeviceContext* ctx = reinterpret_cast<ID2D1DeviceContext*>(g_gpuPaint.rt);
+    FrameBrushes* br;
+    if (!EnsureFonts(&g_gpuPaint, dpi)) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_FONTS, E_FAIL); return nullptr; }
+    MetricsEnsure(dpi);
+    br = EnsureBrushes(&g_gpuPaint, ctx, th);
+    if (!br) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_DRAW, E_OUTOFMEMORY); return nullptr; }
+    *ctxOut = ctx;
+    return br;
+}
+
 extern "C" int D2dGpuPanelRender(D2dGpuPanelState* s, HWND hwnd, int bw, int bh, int dpi,
                                   const D2dTheme* th, const D2dTileDesc* tiles, int nTiles,
                                   const WCHAR* searchLabel, const WCHAR* emptyMsg)
@@ -1391,11 +1374,8 @@ extern "C" int D2dGpuPanelRender(D2dGpuPanelState* s, HWND hwnd, int bw, int bh,
     }
 
     if (!GpuPanelEnsureBitmap(s)) return 0;
-    ctx = reinterpret_cast<ID2D1DeviceContext*>(g_gpuPaint.rt);
-    if (!EnsureFonts(&g_gpuPaint, dpi)) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_FONTS, E_FAIL); return 0; }
-    MetricsEnsure(dpi);
-    br = EnsureBrushes(&g_gpuPaint, ctx, th);
-    if (!br) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_DRAW, E_OUTOFMEMORY); return 0; }
+    br = GpuPaintPrepare(dpi, th, &ctx);
+    if (!br) return 0;
 
     ctx->SetTarget(reinterpret_cast<ID2D1Bitmap1*>(s->bitmap));
     ctx->BeginDraw();
@@ -1444,11 +1424,8 @@ extern "C" int D2dGpuPanelRenderDirty(D2dGpuPanelState* s, HWND hwnd, int bw, in
         return D2dGpuPanelRender(s, hwnd, bw, bh, dpi, th, tiles, nTiles, searchLabel, emptyMsg);
     }
     if (!GpuPanelEnsureBitmap(s)) return 0;
-    ctx = reinterpret_cast<ID2D1DeviceContext*>(g_gpuPaint.rt);
-    if (!EnsureFonts(&g_gpuPaint, dpi)) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_FONTS, E_FAIL); return 0; }
-    MetricsEnsure(dpi);
-    br = EnsureBrushes(&g_gpuPaint, ctx, th);
-    if (!br) { D2dGpuPanelSetFailure(D2D_GPU_FAIL_DRAW, E_OUTOFMEMORY); return 0; }
+    br = GpuPaintPrepare(dpi, th, &ctx);
+    if (!br) return 0;
 
     ctx->SetTarget(reinterpret_cast<ID2D1Bitmap1*>(s->bitmap));
     ctx->BeginDraw();
@@ -1572,7 +1549,6 @@ static int                        g_fmmDimBrDim = -1;
 
 extern "C" int FmmD2dWarm(void)
 {
-    IDXGIDevice* dxgi = nullptr;
     HRESULT hr;
     if (g_fmmDcomp) return 1;
     if (!D2dWarm()) return 0;
@@ -1599,17 +1575,7 @@ extern "C" int FmmD2dWarm(void)
         if (FAILED(hr) || !g_fmmD3d) { FmmD2dShutdown(); return 0; }
     }
     if (!g_fmmDev) {
-        hr = g_fmmD3d->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgi);
-        if (FAILED(hr) || !dxgi) {
-            if (dxgi) dxgi->Release();
-            FmmD2dShutdown(); return 0;
-        }
-        {
-            ID2D1Factory1* f1 = nullptr;
-            hr = g_d2d->QueryInterface(__uuidof(ID2D1Factory1), reinterpret_cast<void**>(&f1));
-            if (SUCCEEDED(hr) && f1) { hr = f1->CreateDevice(dxgi, &g_fmmDev); f1->Release(); }
-        }
-        dxgi->Release();
+        hr = D2dDeviceFromD3d(g_fmmD3d, &g_fmmDev);
         if (FAILED(hr) || !g_fmmDev) { FmmD2dShutdown(); return 0; }
     }
     if (!g_fmmDcomp) {

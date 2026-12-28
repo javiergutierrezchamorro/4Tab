@@ -25,7 +25,7 @@
 #include "resource.h"
 
 #define APP_NAME        L"4Tab"
-#define APP_VERSION     L"4.36"
+#define APP_VERSION     L"4.44"
 #define APP_AUTHOR      L"Javier Gutierrez Chamorro"
 #define APP_YEAR        L"2026"
 #define APP_CLASS       L"4TabMsgWnd"
@@ -66,6 +66,8 @@
 #define WM_APP_SHOWEXCL (WM_APP + 16)  /* Build 4.35: Shift toggled while panel open */
 #define WM_APP_PREFS    (WM_APP + 20)  /* deferred from the tray menu: Settings dialog */
 #define WM_APP_ABOUT    (WM_APP + 21)  /* deferred from the tray menu: About dialog */
+#define WM_APP_PREFSTIPS (WM_APP + 41) /* deferred from the Settings dialog: install its control tooltips
+                                         one pump tick after the dialog is visible (optional chrome) */
 #define WM_APP_FORCEFG  (WM_APP + 40) /* activate a tray dialog after it is shown (optional) */
 
 #define ACT_CLOSE       1

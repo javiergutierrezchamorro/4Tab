@@ -215,7 +215,8 @@ typedef struct D2dOverlayState {
         UINT  gen;
         int   w, h;
     } fsRing[FS_BMP_RING];
-    int fsClock;
+    unsigned fsClock;         /* unsigned semantics: it only counts slot misses — a signed int
+                                 could wrap negative and index behind the ring after 2^31 */
     /* Build 4.12: serial-keyed uploads of the foreign-desktop snapshots. The same (pointer,
        serial) discipline as the icon cache: 4Tab.cpp bumps snapSer on every capture commit,
        so a DIB address recycled by the pool can never serve a stale bitmap. Bitmaps are

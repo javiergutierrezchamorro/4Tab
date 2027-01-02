@@ -1,4 +1,14 @@
-/* 4Tab.cpp — Build 4.46
+/* 4Tab.cpp — Build 4.49
+   Build 4.49: /timing, which is also the PGO training run, now reaches the collector thread, a
+   scrolling list, the keyboard and mouse hook procedures, hover, wheel and the switch to the
+   chosen window; it reports three new lines. The earlier measurements run first, as before.
+   Build 4.48: the manifest's assemblyIdentity version follows the build again (it had stayed at
+   4.0.46.0), and CI now stops a release whose manifest, resource script or APP_VERSION disagree.
+   No change in behaviour.
+   Build 4.47: ARM64 gets hand-written NEON for the two pixel loops that so far were SSE2 only —
+   the GDI window-shape scan (four pixels per pass) and the Find My Mouse feather ramp, no longer
+   left to auto-vectorization. The x86/x64 ramp steps its |dx| vector instead of rebuilding it on
+   every pass and squares it with one _mm_madd_epi16 instead of two multiplies. Output is bit-identical to 4.46.
    Build 4.46: 4TabZip.h and 4TabSpans.h are folded back into 4TabUpdate.cpp and this file, and the
    core-tests CI job is gone (it ran a tests/ folder that is not in the tree, so it blocked the
    release). No change in behaviour.
@@ -1326,7 +1336,7 @@ typedef LONG NTSTATUS;               /* hidpi.h needs it; WIN32_LEAN_AND_MEAN le
 #include <string.h>                  /* memcpy/memmove/memset: explicit CRT declarations */
 #if defined(_M_IX86) || defined(_M_X64)
 #include <emmintrin.h>               /* SSE2: the feather ramp's 4-pixel vector fill (baseline on
-                                          x86 and x64 alike; ARM64 compiles the plain-C body) */
+                                          x86 and x64 alike; ARM64 uses <arm_neon.h>) */
 #endif
 
 #pragma comment(lib, "user32.lib")
@@ -1364,9 +1374,9 @@ typedef LONG NTSTATUS;               /* hidpi.h needs it; WIN32_LEAN_AND_MEAN le
    - all architectures: Sc() replaces the MulDiv library call with bounded 32-bit math, the
      flags shared with the keyboard hook go through volatile/Interlocked accesses, and no struct
      is packed in a way that would create unaligned 64-bit accesses.
-   - SIMD: the one CPU-bound pixel loop is the Find My Mouse feather ramp, and it is hand-
-     vectorized in SSE2 on x86/x64 (the baseline of both, so every CPU runs it) while ARM64
-     compiles the plain-C body the compiler turns into NEON. The toolset covers the rest:
+   - SIMD: the CPU-bound pixel loops (the Find My Mouse feather ramp and the GDI window-shape
+     scan) are hand-vectorized in SSE2 on x86/x64 and NEON on ARM64 (the baseline of each, so
+     every CPU runs them). The toolset covers the rest:
      /O2 + /GL + /LTCG per platform, SSE2 baseline on x86. There is no /arch:AVX: see the
      Release|x64 comment in 4Tab.vcxproj — an AVX image would refuse to start on pre-2011
      x64 CPUs, and nothing here is worth that trade. */
@@ -5544,6 +5554,9 @@ static SC_INLINE int PanelUseGpuD2D(void)
 #if defined(_M_IX86) || defined(_M_X64)
 #include <emmintrin.h>
 #define SPAN_SSE2 1
+#elif defined(_M_ARM64) || defined(__aarch64__)
+#include <arm_neon.h>
+#define SPAN_NEON 1
 #endif
 
 #define SPAN_IS_KEY(px) (((px) & 0x00FFFFFF) == 0x00FF00FF)    /* KEY_COLOR as BGRA */
@@ -5557,11 +5570,22 @@ static __forceinline int SpanKeyMask(const DWORD* p)
 }
 #endif
 
+#ifdef SPAN_NEON
+/* all ones in every lane of p[0..3] that is KEY_COLOR */
+static __forceinline uint32x4_t SpanKeyLanes(const DWORD* p)
+{
+    const uint32x4_t v = vandq_u32(vld1q_u32((const uint32_t*)p), vdupq_n_u32(0x00FFFFFF));
+    return vceqq_u32(v, vdupq_n_u32(0x00FF00FF));
+}
+#endif
+
 /* first x in [x, right) that is not KEY_COLOR, else right */
 static __forceinline int SpanSkipKey(const DWORD* p, int x, int right)
 {
 #ifdef SPAN_SSE2
     while (x + 4 <= right && SpanKeyMask(p + x) == 0xF) x += 4;
+#elif defined(SPAN_NEON)
+    while (x + 4 <= right && vminvq_u32(SpanKeyLanes(p + x))) x += 4;
 #endif
     while (x < right && SPAN_IS_KEY(p[x])) x++;
     return x;
@@ -5572,6 +5596,8 @@ static __forceinline int SpanSkipSolid(const DWORD* p, int x, int right)
 {
 #ifdef SPAN_SSE2
     while (x + 4 <= right && !SpanKeyMask(p + x)) x += 4;
+#elif defined(SPAN_NEON)
+    while (x + 4 <= right && !vmaxvq_u32(SpanKeyLanes(p + x))) x += 4;
 #endif
     while (x < right && !SPAN_IS_KEY(p[x])) x++;
     return x;
@@ -9793,10 +9819,10 @@ static BOOL CALLBACK FmmMonEnumCb(HMONITOR hMon, HDC hdc, LPRECT prc, LPARAM lp)
    Black is premultiplied by any alpha, so only the alpha byte matters.
    The feather ring is the one genuinely arithmetic hot loop in the program (up to ~125 passes a
    second while the spotlight follows the cursor), so on x86/x64 the SSE2 body fills four pixels
-   per pass — the squares ride |dx| (safe unsigned widening through _mm_mul_epu32) and the single
-   32x32 multiply runs on its even-lane form twice per group. SSE2 is the architectural baseline
-   of both x86 and x64, so no CPUID dispatch is needed and no CPU is excluded; ARM64 keeps the
-   plain C body below, which the compiler vectorizes to NEON on its own — one source, no forks,
+   per pass — one _mm_madd_epi16 squares the four |dx| and the single 32x32 multiply runs on its
+   even-lane form twice per group. SSE2 is the architectural baseline
+   of both x86 and x64, and NEON that of ARM64 (Build 4.47), so no CPUID dispatch is needed and no
+   CPU is excluded; the plain C tail finishes each span. Intrinsics only: one source, no forks,
    no assembler. The results are bit-identical to the scalar body. */
 static void FmmFeather(DWORD* row, int W, int xa, int xb, int cx, int dy2, int R2, unsigned K)
 {
@@ -9804,35 +9830,46 @@ static void FmmFeather(DWORD* row, int W, int xa, int xb, int cx, int dy2, int R
     if (xa < 0) xa = 0;
     if (xb >= W) xb = W - 1;
 #if defined(_M_IX86) || defined(_M_X64)
-    if (W <= 32768) {                              /* |dx| must fit the 16-bit-safe square */
+    if (xa - cx >= -32767 && xb - cx <= 32767) {    /* |dx| fits 16 bits: _mm_madd_epi16 squares it */
         const __m128i vK    = _mm_set1_epi32((int)K);
         const __m128i vT2   = _mm_set1_epi32(t2);
+        const __m128i v4    = _mm_set1_epi32(4);
+        const __m128i vA    = _mm_set1_epi32((int)0xFF000000);
+        const int dx0       = xa - cx;
+        __m128i d           = _mm_setr_epi32(dx0, dx0 + 1, dx0 + 2, dx0 + 3);   /* stepped, not rebuilt */
         while (xb - xa + 1 >= 4) {
-            int dx0 = xa - cx;
-            __m128i d   = _mm_setr_epi32(dx0, dx0 + 1, dx0 + 2, dx0 + 3);
             __m128i sra = _mm_srai_epi32(d, 31);
             __m128i da  = _mm_sub_epi32(_mm_xor_si128(d, sra), sra);   /* |dx|: the square is
                                                                           unsigned-safe */
-            __m128i sqE = _mm_mul_epu32(da, da);           /* [dx0^2, (dx0+2)^2] as 64-bit */
-            __m128i daS = _mm_srli_si128(da, 4);
-            __m128i sqO = _mm_mul_epu32(daS, daS);         /* [(dx0+1)^2, (dx0+3)^2] */
-            __m128i tE  = _mm_add_epi32(sqE, vT2);         /* low dwords = dx^2 + dy2 - R2 */
-            __m128i tO  = _mm_add_epi32(sqO, vT2);
-            __m128i aE  = _mm_srli_epi64(_mm_mul_epu32(tE, vK), 16);   /* *K >> 16, 64-bit exact;
-                                                                          alpha in dwords 0 and 2 */
-            __m128i aO  = _mm_srli_epi64(_mm_mul_epu32(tO, vK), 16);
-            aE = _mm_shuffle_epi32(aE, _MM_SHUFFLE(2, 0, 2, 0));      /* [a0, a2, a0, a2] */
-            aO = _mm_shuffle_epi32(aO, _MM_SHUFFLE(2, 0, 2, 0));      /* [a1, a3, a1, a3] */
-            __m128i a   = _mm_slli_epi32(_mm_unpacklo_epi32(aE, aO), 24);   /* [a0, a1, a2, a3] */
+            __m128i t   = _mm_add_epi32(_mm_madd_epi16(da, da), vT2);  /* upper halves are zero: dx*dx */
+            __m128i aE  = _mm_mul_epu32(t, vK);                     /* lanes 0 and 2 */
+            __m128i aO  = _mm_mul_epu32(_mm_srli_si128(t, 4), vK);  /* lanes 1 and 3 */
+            aE = _mm_shuffle_epi32(aE, _MM_SHUFFLE(2, 0, 2, 0));
+            aO = _mm_shuffle_epi32(aO, _MM_SHUFFLE(2, 0, 2, 0));
+            /* bits 16..23 of the low product are the alpha byte */
+            __m128i a   = _mm_and_si128(_mm_slli_epi32(_mm_unpacklo_epi32(aE, aO), 8), vA);
             _mm_storeu_si128((__m128i*)(row + xa), a);
+            d = _mm_add_epi32(d, v4);
             xa += 4;
         }
     }
 #endif
-#if defined(_M_ARM64)
-    /* Every iteration reads only scalar inputs and writes a distinct DWORD. Make that
-       independence explicit so MSVC's ARM64 optimizer can vectorize the whole loop to NEON. */
-#pragma loop(ivdep)
+#ifdef SPAN_NEON
+    {
+        const int dx0 = xa - cx;
+        const int32_t lanes[4] = { dx0, dx0 + 1, dx0 + 2, dx0 + 3 };
+        const int32x4_t vT2 = vdupq_n_s32(t2);
+        const int32x4_t v4 = vdupq_n_s32(4);
+        const uint32x4_t vK = vdupq_n_u32(K);
+        int32x4_t d = vld1q_s32(lanes);
+        while (xb - xa + 1 >= 4) {
+            const uint32x4_t t = vreinterpretq_u32_s32(vmlaq_s32(vT2, d, d));
+            /* the same 32-bit (t * K) >> 16 << 24 as the scalar tail */
+            vst1q_u32((uint32_t*)(row + xa), vshlq_n_u32(vshrq_n_u32(vmulq_u32(t, vK), 16), 24));
+            d = vaddq_s32(d, v4);
+            xa += 4;
+        }
+    }
 #endif
     for (; xa <= xb; xa++) {
         int dx = xa - cx;
@@ -12643,7 +12680,8 @@ static void TuneProcess(void)
 /* ---- /timing: benchmark of the real paths, also the PGO training run of the CI ----
    Opens the panel over TIMING_WINDOWS test windows, cycles, searches and closes it, once with GDI
    and once with Direct2D (software D2D is allowed here only, so a runner without a GPU still
-   trains that code). No hook, tray, updater or INI writes. Writes 4Tab-timing.txt. */
+   trains that code). No installed hook, tray, updater or INI writes (TimingTrain calls the hook
+   procedures directly). Writes 4Tab-timing.txt. */
 #define TIMING_WINDOWS 24
 #define TIMING_ROUNDS  40
 #define TIMING_SPOTS   8
@@ -12682,6 +12720,111 @@ static double TimingSince(LARGE_INTEGER* from)
     ms = (double)(now.QuadPart - from->QuadPart) * 1000.0 / (double)g_perfQpf.QuadPart;
     *from = now;
     return ms;
+}
+
+/* The second half of /timing: what the measured loops above never reach, so PGO does not treat it
+   as cold code. The real collector thread (titles, icons, virtual desktops, audio), a list long
+   enough to scroll, keys through the keyboard hook's own procedure (no hook is installed), hover
+   and wheel, the switch to the chosen window and the mouse hook of Find My Mouse. It runs after
+   the other measurements, which stay comparable with earlier builds. */
+#define TIMING_EXTRA  72
+#define TIMING_TRAINS 3
+
+static void TimingWait(DWORD ms)                      /* pumps, so the collector's messages are answered */
+{
+    const DWORD t0 = GetTickCount();
+    DWORD gone = 0;
+    while (gone < ms) {
+        MsgWaitForMultipleObjects(0, NULL, FALSE, ms - gone, QS_ALLINPUT);
+        TimingPump();
+        gone = GetTickCount() - t0;
+    }
+}
+
+static void TimingKey(UINT vk)
+{
+    KBDLLHOOKSTRUCT k = { 0 };
+    k.vkCode = vk;
+    LLKeyboardProc(HC_ACTION, WM_KEYDOWN, (LPARAM)&k);
+    k.flags = LLKHF_UP;
+    LLKeyboardProc(HC_ACTION, WM_KEYUP, (LPARAM)&k);
+}
+
+static void TimingTrain(HANDLE out, LPCWSTR className)
+{
+    static const UINT keys[] = { VK_RIGHT, VK_DOWN, VK_LEFT, VK_UP, VK_NEXT, VK_PRIOR, VK_END, VK_HOME, 'T', VK_BACK, 'Z', VK_BACK };
+    static double key[TIMING_TRAINS * ARRAYSIZE(keys)], mouse[TIMING_TRAINS], sw[TIMING_TRAINS];
+    HWND win[TIMING_EXTRA];
+    WCHAR title[64];
+    LARGE_INTEGER t;
+    int i, k, nKey = 0, nDone = 0;
+
+    for (i = 0; i < TIMING_EXTRA; i++) {
+        wsprintfW(title, L"4Tab timing extra %02d", i + 1);
+        win[i] = CreateWindowExW(0, className, title, WS_OVERLAPPEDWINDOW, 60 + (i % 12) * 24, 60 + (i % 12) * 18,
+                                 480, 320, NULL, NULL, g_hInst, NULL);
+        if (win[i]) ShowWindow(win[i], SW_SHOWNOACTIVATE);
+    }
+    TimingPump();
+    if (!g_hColThread) { InterlockedExchange(&g_bRun, 1); StartCollector(); }
+    for (k = 0; k < TIMING_TRAINS; k++) {
+        TimingKey('A');                               /* the hook's everyday path: panel closed, not ours */
+        s_collectTick = 0;
+        ShowSwitcher(0, 2);
+        TimingPump();
+        if (!g_bVisible) continue;
+        EnterCriticalSection(&g_csWin);               /* give the collector a full pass to do */
+        for (i = 0; i < g_cWin; i++) { g_win[i].haveIcon = 0; g_win[i].dirty = 1; }
+        LeaveCriticalSection(&g_csWin);
+        InterlockedIncrement(&g_colGen);
+        if (g_hColWake) SetEvent(g_hColWake);
+        TimingWait(600);                              /* long enough for the visible-panel audio tick */
+        for (i = 0; i < (int)ARRAYSIZE(keys) && g_bVisible; i++) {
+            QueryPerformanceCounter(&t);
+            TimingKey(keys[i]);
+            TimingPump();
+            key[nKey++] = TimingSince(&t);
+        }
+        if (g_bVisible && g_cOv) {
+            const HWND h = g_ov[0].hFront;
+            RECT rc;
+            GetClientRect(h, &rc);
+            QueryPerformanceCounter(&t);
+            for (i = 0; i < 48; i++) {
+                POINT pt = { rc.right * (i % 12) / 12 + 8, rc.bottom * (i / 12) / 4 + 40 };
+                SendMessageW(h, WM_MOUSEMOVE, 0, MAKELPARAM(pt.x, pt.y));
+                if (!(i % 12)) {
+                    ClientToScreen(h, &pt);
+                    SendMessageW(h, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA), MAKELPARAM(pt.x, pt.y));
+                }
+                TimingPump();
+            }
+            mouse[nDone] = TimingSince(&t);
+        }
+        TimingWait(200);                              /* let the scroll glide finish */
+        QueryPerformanceCounter(&t);
+        HideSwitcher(1);                              /* close AND switch, the Alt release */
+        sw[nDone++] = TimingSince(&t);
+        TimingPump();
+        FmmShow();
+        for (i = 0; i < 12 && g_bFmmOn; i++) {
+            MSLLHOOKSTRUCT m = { 0 };
+            m.pt.x = 200 + i * 40; m.pt.y = 200 + i * 20;
+            FmmMouseProc(HC_ACTION, WM_MOUSEMOVE, (LPARAM)&m);
+            TimingWait(10);
+        }
+        FmmHide();
+        TimingPump();
+    }
+    StopCollector();
+    if (!g_hColThread) InterlockedExchange(&g_bRun, 1);   /* joined: the next round starts it again */
+    TimingPump();
+    TimingLine(out, "key on a long list", key, nKey);
+    TimingLine(out, "48 mouse moves and wheel", mouse, nDone);
+    TimingLine(out, "close and switch", sw, nDone);
+    for (i = 0; i < TIMING_EXTRA; i++)
+        if (win[i]) DestroyWindow(win[i]);
+    TimingPump();
 }
 
 static int TimingRun(int quiet)
@@ -12835,6 +12978,14 @@ static int TimingRun(int quiet)
         TimingLine(out, "  settings: create", dlgMake, TIMING_DIALOGS);
         TimingLine(out, "  settings: first paint", dlgShow, TIMING_DIALOGS);
         TimingLine(out, "  settings: apply", dlgApply, TIMING_DIALOGS);
+    }
+    for (pass = 0; pass < 2; pass++) {                /* after every measurement: nothing above changes */
+        const char* name = pass ? "training, Direct2D\r\n" : "training, GDI\r\n";
+        g_cfg.fmmD2D = pass;
+        FmmRendererReset();
+        TimingPump();
+        WriteFile(out, name, (DWORD)lstrlenA(name), &done, NULL);
+        TimingTrain(out, wc.lpszClassName);
     }
     CloseHandle(out);
     DestroyOverlayWindows();

@@ -60,6 +60,20 @@ jobs:
           if (Test-Path '4TabUpdate.c') { throw "stale 4TabUpdate.c present — project is C++ now" }
           Write-Host "sources OK (C++23)"
 
+      - name: Check the version is the same everywhere
+        shell: pwsh
+        run: |
+          $h = [regex]::Match((Get-Content 4Tab.h -Raw), 'APP_VERSION\s+L"(\d+)\.(\d+)"')
+          if (-not $h.Success) { throw "APP_VERSION not found in 4Tab.h" }
+          $major = [int]$h.Groups[1].Value
+          $minor = [int]$h.Groups[2].Value
+          $man = [regex]::Match((Get-Content 4Tab.manifest -Raw), 'name="4Tab" version="([\d.]+)"').Groups[1].Value
+          if ($man -ne "$major.0.$minor.0") { throw "4Tab.manifest says '$man', expected $major.0.$minor.0" }
+          $rc = Get-Content 4Tab.rc -Raw
+          foreach ($k in 'FILEVERSION', 'PRODUCTVERSION') {
+            if ($rc -notmatch "(?m)^\s*$k\s+$major,0,$minor,0\b") { throw "4Tab.rc $k is not $major,0,$minor,0" }
+          }
+
       - name: Build ${{ matrix.platform }} (Release, PGO on all three platforms)
         shell: pwsh
         run: |

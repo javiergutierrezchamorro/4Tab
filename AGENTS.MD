@@ -30,7 +30,7 @@ Source is built with the latest Visual C++ 2026 compiler for x86, x64 and ARM pl
 
 - All functions and globals are `static`; `g_` prefix for globals; 4-space indent; the prototype block sits at the top of `4Tab.cpp` (column 0) — declare every function before first use.
 - Windows 8.1 is the official floor: guard any newer API behind the `PFN_*` typedef + `LoadLibrary`/`GetProcAddress` pattern already used throughout, with graceful fallbacks (UIPI, missing DWM features, missing shell interfaces). Keep the load-time import set free of anything newer than Vista (shcore's GetDpiForMonitor is run-time bound with a GetDeviceCaps fallback; `PSAPI_VERSION=1` routes psapi through psapi.dll) — the same binaries then also start on Windows 8, 7 SP1 and Vista SP2 and degrade gracefully.
-- Version bumps touch exactly: `APP_VERSION` (`4Tab.h`), `FILEVERSION`/`PRODUCTVERSION` (`4Tab.rc`), the build log in the `4Tab.cpp` header comment, and `_DoIt.bat` if packaging changes.
+- Version bumps touch exactly: `APP_VERSION` (`4Tab.h`), `FILEVERSION`/`PRODUCTVERSION` and the two string values (`4Tab.rc`), the `assemblyIdentity` version (`4Tab.manifest`, checked by CI), the source version line in `README.md`, the build log in the `4Tab.cpp` header comment, and `_DoIt.bat` if packaging changes.
 - Review every new call site for swapped same-arity pointer arguments (C4133 — e.g. `int*` vs `WinIdent*` arrays). The prototype block at the top of 4Tab.cpp is the guard; the code compiles warning-clean at the project's settings — keep it that way.
 
 ## Architecture invariants (do not break)

@@ -32,7 +32,7 @@ The goal is not to turn Alt+Tab into a separate task manager or compete on visua
 
 ## Download
 
-Current source version: **4.49**.
+Current source version: **4.50**.
 
 `4Tab.exe /timing` measures opening, cycling, searching and closing the panel with GDI and Direct2D and writes `4Tab-timing.txt`. The CI build uses the same run for profile-guided optimisation. Download the latest continuous build for the architecture you use:
 

@@ -1,4 +1,7 @@
-/* 4Tab.cpp — Build 4.49
+/* 4Tab.cpp — Build 4.50
+   Build 4.50: a GDI full rescan that finds the applied shape no longer builds an HRGN only to
+   delete it. /timing adds "of it, init code" under "settings: create", which separates
+   WM_INITDIALOG from the creation of the Settings controls.
    Build 4.49: /timing, which is also the PGO training run, now reaches the collector thread, a
    scrolling list, the keyboard and mouse hook procedures, hover, wheel and the switch to the
    chosen window; it reports three new lines. The earlier measurements run first, as before.
@@ -1580,7 +1583,7 @@ static BYTE       s_wtsRegistered;            /* pair WTSRegisterSessionNotifica
 static int       g_bTiming;             /* "/timing": benchmark run, our own test windows are tiles */
 static DWORD     g_dwPid;               /* our own process id, read once: CanBeTile runs for every window */
 /* /timing only: where an operation's time goes. Outside a benchmark a scope is one test. */
-enum { TIMED_FILTER, TIMED_PAINT, TIMED_SHAPE, TIMED_THUMBS, TIMED_CLOAK, TIMED_ENUM, TIMED_COUNT };
+enum { TIMED_FILTER, TIMED_PAINT, TIMED_SHAPE, TIMED_THUMBS, TIMED_CLOAK, TIMED_ENUM, TIMED_DLGINIT, TIMED_COUNT };
 static LONGLONG s_timedTicks[TIMED_COUNT];
 static int      s_timedCalls[TIMED_COUNT];
 struct TimingScope {
@@ -5650,12 +5653,16 @@ static HRGN GdiSpans(const DIBSECTION* ds, const RECT* clip, ULONGLONG* hash)
         }
         prev = row;
     }
-    if (!n) return CreateRectRgn(0, 0, 0, 0);
+    if (!n) {
+        if (hash) *hash = 0;
+        return CreateRectRgn(0, 0, 0, 0);
+    }
     if (hash) {
         ULONGLONG h = 14695981039346656037ULL;
         rc = (RECT*)rgn->Buffer;
         for (i = 0; i < n; i++)
             h = (((h ^ (ULONGLONG)(UINT)(rc[i].left | (rc[i].top << 16))) * 1099511628211ULL) ^ (ULONGLONG)(UINT)(rc[i].right | (rc[i].bottom << 16))) * 1099511628211ULL;
+        if (h == *hash) return NULL;                  /* the applied shape: do not build it again */
         *hash = h;
     }
     rgn->rdh.dwSize = sizeof(RGNDATAHEADER);
@@ -5710,9 +5717,9 @@ static void PanelGdiShape(Overlay* o, const RECT* dirty, int nDirty)
     }
     if (cur) DeleteObject(cur);                       /* no region yet: build the whole one */
 
+    hash = o->gpuRegionHash;                          /* in: applied shape; NULL back if unchanged */
     part = GdiSpans(&ds, &all, &hash);
     if (!part) return;
-    if (hash && hash == o->gpuRegionHash) { DeleteObject(part); return; }
     o->gpuRegionHash = hash;                          /* before SetWindowRgn: it can re-enter WM_PAINT */
     if (!SetWindowRgn(o->hFront, part, TRUE)) { DeleteObject(part); o->gpuRegionHash = 0; }
 }
@@ -11700,6 +11707,7 @@ static INT_PTR CALLBACK PrefsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return FALSE;
     }
     if (msg == WM_INITDIALOG) {
+        TimingScope timed(TIMED_DLGINIT);             /* the rest of "settings: create" is the controls */
         g_hPrefs = h;
         s_hTrayDlg = h;
         SendMessageW(h, WM_SETICON, ICON_BIG, (LPARAM)LoadIconW(g_hInst, MAKEINTRESOURCEW(IDI_4TAB)));   /* the tile's icon */
@@ -12831,7 +12839,7 @@ static int TimingRun(int quiet)
 {
     static double collect[TIMING_ROUNDS], cold[TIMING_ROUNDS], warm[TIMING_ROUNDS], cycle[TIMING_ROUNDS * 8],
                   search[TIMING_ROUNDS], hide[TIMING_ROUNDS], prep[TIMING_ROUNDS], spot[TIMING_SPOTS * 16],
-                  dlg[TIMING_DIALOGS], dlgMake[TIMING_DIALOGS], dlgShow[TIMING_DIALOGS], dlgApply[TIMING_DIALOGS];
+                  dlg[TIMING_DIALOGS], dlgMake[TIMING_DIALOGS], dlgInit[TIMING_DIALOGS], dlgShow[TIMING_DIALOGS], dlgApply[TIMING_DIALOGS];
     HWND win[TIMING_WINDOWS];
     WCHAR path[MAX_PATH];
     char line[160];
@@ -12904,14 +12912,14 @@ static int TimingRun(int quiet)
                   PanelUseGpuD2D() ? "Direct2D GPU panel" : PanelUseD2D() ? "Direct2D DC" : "GDI");
         WriteFile(out, line, (DWORD)lstrlenA(line), &done, NULL);
         {                                             /* totals of the loop above, per call */
-            static const char* const part[TIMED_COUNT] = { "window filter", "chrome paint", "GDI window shape", "thumbnails", "DWM cloak query", "EnumWindows + filter" };
-            double part_us[TIMED_COUNT];
-            int part_n[TIMED_COUNT];
-            for (i = 0; i < TIMED_COUNT; i++) {
+            static const char* const part[TIMED_DLGINIT] = { "window filter", "chrome paint", "GDI window shape", "thumbnails", "DWM cloak query", "EnumWindows + filter" };
+            double part_us[TIMED_DLGINIT];
+            int part_n[TIMED_DLGINIT];
+            for (i = 0; i < TIMED_DLGINIT; i++) {
                 part_n[i] = s_timedCalls[i];
                 part_us[i] = part_n[i] ? (double)s_timedTicks[i] * 1000000.0 / (double)g_perfQpf.QuadPart / part_n[i] : 0.0;
             }
-            for (i = 0; i < TIMED_COUNT; i++) {
+            for (i = 0; i < TIMED_DLGINIT; i++) {
                 wsprintfA(line, "  part: %-22s %6d us  x %d calls\r\n", part[i], (int)part_us[i], part_n[i]);
                 WriteFile(out, line, (DWORD)lstrlenA(line), &done, NULL);
             }
@@ -12950,10 +12958,12 @@ static int TimingRun(int quiet)
             LARGE_INTEGER part;
             QueryPerformanceCounter(&t);
             part = t;
-            dlgMake[k] = dlgShow[k] = dlgApply[k] = 0.0;
+            dlgMake[k] = dlgInit[k] = dlgShow[k] = dlgApply[k] = 0.0;
+            s_timedTicks[TIMED_DLGINIT] = 0;
             dh = CreateDialogParamW(g_hInst, MAKEINTRESOURCEW(IDD_PREFERENCES), NULL, PrefsProc, 0);
             if (dh) {
                 dlgMake[k] = TimingSince(&part);      /* controls created, WM_INITDIALOG done */
+                dlgInit[k] = (double)s_timedTicks[TIMED_DLGINIT] * 1000000.0 / (double)g_perfQpf.QuadPart;
                 TimingPump();
                 dlgShow[k] = TimingSince(&part);      /* shown, painted, raised */
                 SendMessageW(dh, WM_COMMAND, IDC_PREF_APPLY, 0);
@@ -12976,6 +12986,7 @@ static int TimingRun(int quiet)
         TimingLine(out, "find my mouse: follow", spot, nc2);
         TimingLine(out, "settings open and apply", dlg, TIMING_DIALOGS);
         TimingLine(out, "  settings: create", dlgMake, TIMING_DIALOGS);
+        TimingLine(out, "    of it, init code", dlgInit, TIMING_DIALOGS);
         TimingLine(out, "  settings: first paint", dlgShow, TIMING_DIALOGS);
         TimingLine(out, "  settings: apply", dlgApply, TIMING_DIALOGS);
     }
